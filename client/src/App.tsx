@@ -2373,8 +2373,8 @@ export function App() {
     [bumpOverlay],
   );
   /* ------------------------- mobile sidebar drawer ------------------------ */
-  // Below lg the sidebar lives in a right-side drawer. A left swipe on the
-  // message area drags it in behind the finger; releasing past the travel
+  // Below lg the sidebar lives in a right-side drawer. A left swipe from the
+  // right edge drags it in behind the finger; releasing past the travel
   // threshold opens it, otherwise it springs back. A right swipe on the
   // drawer or its backdrop — or a tap on the backdrop — closes it. Desktop
   // keeps the pinned, collapsible sidebar and never sees the drawer.
@@ -2421,10 +2421,19 @@ export function App() {
     setDrawerDrag(v);
   };
 
+  const onSwipeCancel = () => {
+    gestureRef.current = null;
+    setDrag(null);
+  };
+
   const onSwipeStart = (e: RTouchEvent) => {
-    if (typeof window !== "undefined" && window.innerWidth >= 1024) return;
+    if (e.touches.length !== 1) {
+      onSwipeCancel();
+      return;
+    }
+    if (window.innerWidth >= 1024) return;
     const t = e.touches[0];
-    if (!t) return;
+    if (!t || (!drawerOpen && t.clientX < window.innerWidth - 32)) return;
     gestureRef.current = {
       startX: t.clientX,
       startY: t.clientY,
@@ -2439,11 +2448,14 @@ export function App() {
     const dx = t.clientX - g.startX;
     const dy = t.clientY - g.startY;
     if (!g.active) {
-      // Only a clearly horizontal drag engages the drawer; vertical
-      // movement stays with the message list's own scrolling.
-      if (Math.abs(dx) < 10 || Math.abs(dx) <= Math.abs(dy) * 1.2) return;
-      if (!g.closing && dx > 0) return;
-      if (g.closing && dx < 0) return;
+      const horizontal = Math.abs(dx);
+      const vertical = Math.abs(dy);
+      if (Math.max(horizontal, vertical) < 10) return;
+      // Decide once, so a vertical pan can't turn into a drawer drag.
+      if (horizontal <= vertical * 1.2 || (g.closing ? dx < 0 : dx > 0)) {
+        gestureRef.current = null;
+        return;
+      }
       g.active = true;
     }
     const next = g.closing ? dx : drawerW + dx;
@@ -3177,7 +3189,7 @@ export function App() {
                 onTouchStart={onSwipeStart}
                 onTouchMove={onSwipeMove}
                 onTouchEnd={onSwipeEnd}
-                onTouchCancel={onSwipeEnd}
+                onTouchCancel={onSwipeCancel}
               >
                 {sidebarCollapsed && (
                   <button
@@ -3587,7 +3599,7 @@ export function App() {
         className="fixed inset-0 z-40 lg:hidden"
         style={{
           visibility: drawerOpen || drawerDrag != null || drawerClosing ? "visible" : "hidden",
-          pointerEvents: drawerOpen || drawerDrag != null ? "auto" : "none",
+          pointerEvents: drawerOpen ? "auto" : "none",
         }}
         aria-hidden={!drawerOpen && drawerDrag == null && !drawerClosing}
       >
@@ -3606,7 +3618,7 @@ export function App() {
           onTouchStart={onSwipeStart}
           onTouchMove={onSwipeMove}
           onTouchEnd={onSwipeEnd}
-          onTouchCancel={onSwipeEnd}
+          onTouchCancel={onSwipeCancel}
         />
         <aside
           className="absolute right-0 top-0 h-full"
@@ -3620,7 +3632,7 @@ export function App() {
           onTouchStart={onSwipeStart}
           onTouchMove={onSwipeMove}
           onTouchEnd={onSwipeEnd}
-          onTouchCancel={onSwipeEnd}
+          onTouchCancel={onSwipeCancel}
         >
           {sidebar}
         </aside>
