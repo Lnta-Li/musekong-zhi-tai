@@ -3215,11 +3215,12 @@ export function App() {
                     scroll container. overflow-y: auto + touch-action:
                     pan-y keep vertical panning (with momentum) fully
                     native; overflow-x: hidden on the container itself
-                    is the horizontal lock for the list. */}
+                    is the horizontal lock for the list. Stop boundary
+                    chaining and bounce on the scroller itself. */}
                 <div
                   ref={scrollRef}
                   className="no-scrollbar h-full overflow-x-hidden overflow-y-auto py-2 pt-safe"
-                  style={{ touchAction: "pan-y", overscrollBehaviorX: "none" }}
+                  style={{ touchAction: "pan-y", overscrollBehavior: "none" }}
                   onScroll={(e) => {
                     const el = e.currentTarget;
                     setFadeTop(el.scrollTop > 10);
