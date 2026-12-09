@@ -3158,10 +3158,22 @@ export function App() {
         <div className="flex min-w-0 flex-1 flex-col">
           <>
               {/* Message stream — no header bar, hidden scrollbar, soft
-                  gradient masks where content continues off-screen. */}
+                  gradient masks where content continues off-screen. The
+                  wrapper carries NO overflow or touch-action of its own:
+                  the scroller inside is the one and only scroll
+                  container, and it declares overflow-x: hidden +
+                  touch-action: pan-y itself. An overflow-x: clip on
+                  this ancestor made WebKit drop touch scrolling on the
+                  scroller entirely (the task-31 regression), so the
+                  horizontal lock lives on the scroller's own
+                  overflow-x: hidden, the page-level overflow: hidden,
+                  and the content width caps instead. The drawer swipe
+                  handlers stay here but only observe the gesture —
+                  they engage solely on a clearly horizontal-dominant
+                  drag and never preventDefault, so vertical scrolling
+                  in the message area is entirely the scroller's. */}
               <div
-                className="relative min-h-0 flex-1 overflow-x-clip"
-                style={{ touchAction: "pan-y" }}
+                className="relative min-h-0 flex-1"
                 onTouchStart={onSwipeStart}
                 onTouchMove={onSwipeMove}
                 onTouchEnd={onSwipeEnd}
@@ -3187,6 +3199,11 @@ export function App() {
                     <PanelLeft size={17} />
                   </button>
                 )}
+                {/* The message scroller: the app's single vertical
+                    scroll container. overflow-y: auto + touch-action:
+                    pan-y keep vertical panning (with momentum) fully
+                    native; overflow-x: hidden on the container itself
+                    is the horizontal lock for the list. */}
                 <div
                   ref={scrollRef}
                   className="no-scrollbar h-full overflow-x-hidden overflow-y-auto py-2 pt-safe"

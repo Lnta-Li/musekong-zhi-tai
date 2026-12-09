@@ -63,15 +63,21 @@ body {
   height: 100%;
   overflow: hidden;
   /* The chat is a vertical-only surface: no horizontal panning, no
-     horizontal rubber-banding, on any axis of the shell. */
-  overflow-x: clip;
+     horizontal rubber-banding, on any axis of the shell. The
+     horizontal lock is layout-level only (overflow: hidden on the
+     page, overflow-x: hidden on ancestors, width caps and wrapping
+     on content) — never gesture interception, and never
+     overflow-x: clip on an ancestor of the message scroller: WebKit
+     drops touch scrolling on a descendant scroller when an ancestor
+     uses overflow: clip, which is what killed vertical scrolling on
+     phones after the horizontal-lock round. */
   overscroll-behavior: none;
 }
 
-/* The SDK root wraps the whole app; clip any stray horizontal overflow
+/* The SDK root wraps the whole app; hide any stray horizontal overflow
    at this level too so nothing inside can widen the page. */
 .hatch-space-root {
-  overflow-x: clip;
+  overflow-x: hidden;
   max-width: 100%;
 }
 
