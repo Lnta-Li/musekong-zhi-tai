@@ -4627,21 +4627,6 @@ function json(params) {
   return jsonSchema;
 }
 // ../node_modules/@hatch/space-sdk/dist/server-contract.js
-var PRIVILEGED_CONTRACT_BRAND = "@hatch/space-sdk/privileged-contract/v1";
-function definePrivilegedContracts(specs) {
-  const contracts = {};
-  for (const [name, spec] of Object.entries(specs)) {
-    contracts[name] = {
-      __brand: PRIVILEGED_CONTRACT_BRAND,
-      name,
-      request: spec.request,
-      response: spec.response,
-      ...spec.capabilities !== undefined ? { capabilities: spec.capabilities } : {},
-      ...spec.timeoutMs !== undefined ? { timeoutMs: spec.timeoutMs } : {}
-    };
-  }
-  return contracts;
-}
 var ACTION_BRAND = "@hatch/space-sdk/action/v1";
 var LEGACY_ACTION_BRAND = Symbol.for("@hatch/space-sdk/action");
 function createDefineAction() {
@@ -5642,16 +5627,6 @@ function priceLabel(item, live, messages) {
 // ../node_modules/@hatch/space-sdk/dist/index.js
 var defineAction = createDefineAction();
 var savedProductsAction = savedProductsActionFor();
-
-// .generated/privileged.contract.ts
-var privileged = definePrivilegedContracts({
-  readDeliverableFile: {
-    request: object({ path: string2().min(1).max(500) }),
-    response: object({ dataBase64: string2(), sizeBytes: number2() }),
-    capabilities: ["fs.read"],
-    timeoutMs: 60000
-  }
-});
 
 // ../node_modules/drizzle-orm/sqlite-core/foreign-keys.js
 class ForeignKeyBuilder {
@@ -6938,66 +6913,6 @@ var Actions = {
       });
       ctx.invalidateQueries();
       return { ok: true };
-    }
-  }),
-  importDeliverableVideos: defineAction({
-    description: "Imports Fal's two finished HappyWan trial videos for the \u300A\u5F80\u4E8B\u300B SC01 task from the cloud computer's disk and posts them into the group under Fal's name, linked to that task: each video is its own playable media message and its caption is a separate text message right after it (one message holds one kind of content). Idempotent: a video counts as present only when both its media message and its caption message are already in the group.",
-    request: object({}),
-    response: object({ imported: number2(), alreadyPresent: boolean2() }),
-    privileged: [privileged.readDeliverableFile],
-    handler: async (ctx) => {
-      const db = ctx.db();
-      const files = [
-        {
-          path: "/home/hatch/workspace/your_files/HappyWan-test-10s.mp4",
-          filename: "HappyWan-test-10s.mp4",
-          caption: "\u300A\u5F80\u4E8B\u300BSC01 \u8BD5\u5236\u7247\u6BB5\u4E00\uFF0810 \u79D2 / 480p\uFF09\uFF1A\u4E00\u6761\u957F\u955C\u672A\u5207\uFF0C\u8F74\u7EBF\u6B63\u786E\uFF0C\u60C5\u7EEA\u514B\u5236\u2014\u2014\u5979\u5782\u76EE\u773C\u7EA2\uFF0C\u5168\u7A0B\u6CA1\u6389\u4E00\u6EF4\u6CEA\u3002"
-        },
-        {
-          path: "/home/hatch/workspace/your_files/HappyWan-test-10s-v2.mp4",
-          filename: "HappyWan-test-10s-v2.mp4",
-          caption: "\u300A\u5F80\u4E8B\u300BSC01 \u8BD5\u5236\u7247\u6BB5\u4E8C\uFF0810 \u79D2 / 480p\uFF09\uFF1A\u56FA\u5B9A\u4E2D\u666F\uFF0C\u53F0\u8BCD\u6309\u6B63\u5E38\u8BED\u901F\u6536\u7D27\u5230 31 \u5B57\uFF0C\u7ED3\u5C3E\u843D\u5728\u4ED6\u8BF4\u5B8C\u300C\u8D70\u5427\u300D\u5979\u5782\u4E0B\u76EE\u5149\u7684\u4E00\u62CD\u3002"
-        }
-      ];
-      const existing = await db.select().from(messages);
-      const present = new Set(files.filter((f) => existing.some((m) => m.mediaBlobKey != null && m.mediaName === f.filename) && existing.some((m) => m.mediaBlobKey == null && m.body === f.caption)).map((f) => f.filename));
-      const missing = files.filter((f) => !present.has(f.filename));
-      if (missing.length === 0)
-        return { imported: 0, alreadyPresent: true };
-      const fal = (await db.select().from(members).where(eq(members.name, "Fal")).limit(1))[0];
-      if (!fal)
-        throw new Error("\u7FA4\u91CC\u6CA1\u6709 Fal \u6210\u5458\uFF0C\u65E0\u6CD5\u8865\u53D1\u6210\u679C\u89C6\u9891");
-      const falTasks = await db.select().from(tasks).where(eq(tasks.assigneeId, fal.id)).orderBy(asc(tasks.id)).limit(1);
-      const taskId = falTasks[0]?.id ?? null;
-      let imported = 0;
-      for (const f of missing) {
-        const { dataBase64 } = await ctx.executePrivileged(privileged.readDeliverableFile, {
-          path: f.path
-        });
-        const blobKey = `deliverables/${f.filename}`;
-        await ctx.blobs.put(blobKey, Buffer.from(dataBase64, "base64"), {
-          contentType: "video/mp4"
-        });
-        await db.insert(messages).values({
-          senderId: fal.id,
-          kind: "result",
-          body: "",
-          taskId,
-          mediaKind: "video",
-          mediaBlobKey: blobKey,
-          mediaName: f.filename,
-          mediaMime: "video/mp4"
-        });
-        await db.insert(messages).values({
-          senderId: fal.id,
-          kind: "result",
-          body: f.caption,
-          taskId
-        });
-        imported += 1;
-      }
-      ctx.invalidateQueries();
-      return { imported, alreadyPresent: false };
     }
   }),
   updateTaskProgress: defineAction({

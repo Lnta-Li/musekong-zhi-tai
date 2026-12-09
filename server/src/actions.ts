@@ -13,7 +13,6 @@
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { asc, desc, eq, gt, inArray } from "drizzle-orm";
-import { privileged } from "@space/privileged";
 import * as schema from "./schema";
 
 type Db = ReturnType<Ctx["db"]>;
@@ -906,85 +905,6 @@ progress: args.progress,
 });
 ctx.invalidateQueries();
 return { ok: true as const};
-},
-}),
-
-importDeliverableVideos: defineAction({
-description:
-"Imports Fal's two finished HappyWan trial videos for the 《往事》 SC01 task from the cloud computer's disk and posts them into the group under Fal's name, linked to that task: each video is its own playable media message and its caption is a separate text message right after it (one message holds one kind of content). Idempotent: a video counts as present only when both its media message and its caption message are already in the group.",
-request: z.object({}),
-response: z.object({ imported: z.number(), alreadyPresent: z.boolean()}),
-privileged: [privileged.readDeliverableFile],
-handler: async (ctx): Promise<{ imported: number; alreadyPresent: boolean}> => {
-const db = ctx.db<typeof schema>();
-const files = [
-{
-path: "/home/hatch/workspace/your_files/HappyWan-test-10s.mp4",
-filename: "HappyWan-test-10s.mp4",
-caption:
-"《往事》SC01 试制片段一（10 秒 / 480p）：一条长镜未切，轴线正确，情绪克制——她垂目眼红，全程没掉一滴泪。",
-},
-{
-path: "/home/hatch/workspace/your_files/HappyWan-test-10s-v2.mp4",
-filename: "HappyWan-test-10s-v2.mp4",
-caption:
-"《往事》SC01 试制片段二（10 秒 / 480p）：固定中景，台词按正常语速收紧到 31 字，结尾落在他说完「走吧」她垂下目光的一拍。",
-},
-];
-const existing = await db.select().from(schema.messages);
-const present = new Set(
-files
-.filter(
-(f) =>
-existing.some((m) => m.mediaBlobKey!= null && m.mediaName === f.filename) &&
-existing.some((m) => m.mediaBlobKey == null && m.body === f.caption),
-)
-.map((f) => f.filename),
-);
-const missing = files.filter((f) =>!present.has(f.filename));
-if (missing.length === 0) return { imported: 0, alreadyPresent: true};
-
-const fal = (
-await db.select().from(schema.members).where(eq(schema.members.name, "Fal")).limit(1)
-)[0];
-if (!fal) throw new Error("群里没有 Fal 成员，无法补发成果视频");
-const falTasks = await db
-.select()
-.from(schema.tasks)
-.where(eq(schema.tasks.assigneeId, fal.id))
-.orderBy(asc(schema.tasks.id))
-.limit(1);
-const taskId = falTasks[0]?.id?? null;
-
-let imported = 0;
-for (const f of missing) {
-const { dataBase64} = await ctx.executePrivileged(privileged.readDeliverableFile, {
-path: f.path,
-});
-const blobKey = `deliverables/${f.filename}`;
-await ctx.blobs.put(blobKey, Buffer.from(dataBase64, "base64"), {
-contentType: "video/mp4",
-});
-await db.insert(schema.messages).values({
-senderId: fal.id,
-kind: "result",
-body: "",
-taskId,
-mediaKind: "video",
-mediaBlobKey: blobKey,
-mediaName: f.filename,
-mediaMime: "video/mp4",
-});
-await db.insert(schema.messages).values({
-senderId: fal.id,
-kind: "result",
-body: f.caption,
-taskId,
-});
-imported += 1;
-}
-ctx.invalidateQueries();
-return { imported, alreadyPresent: false};
 },
 }),
 

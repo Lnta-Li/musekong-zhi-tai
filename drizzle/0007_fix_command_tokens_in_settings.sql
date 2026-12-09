@@ -1,1 +1,7 @@
-UPDATE settings SET value = '[{"token":"\u3010发言\u3011","name":"发言","kind":"chat","description":"在群里自由发言，内容以本人身份完整呈现"},{"token":"\u3010提问\u3011","name":"提问","kind":"question","description":"向 CEO 或总经理提问，等待答复后再继续；可引用具体消息提问"},{"token":"\u3010@成员名\u3011","name":"提及成员","kind":"chat","description":"在发言中 @ 相关群成员，请其关注、答复或协作；也可引用某条消息定向回复"},{"token":"\u3010进度 N%\u3011","name":"进度汇报","kind":"progress","description":"汇报当前任务进度，同步更新任务进度条"},{"token":"\u3010成果\u3011","name":"成果交付","kind":"result","description":"交付工作成果，任务随即进入待验收；成果文件（视频、图片、音频等）随成果一并发到群里"},{"token":"\u3010阻塞\u3011","name":"阻塞说明","kind":"blocked","description":"说明卡点与所需协助，总经理负责协调处理"}]' WHERE key = 'commands';
+-- Seed content removed (2026-12-09, CEO directive): this migration
+-- originally rewrote the seeded `commands` settings row with the fixed
+-- command tokens. The production database already carries the fixed
+-- value and is untouched; a fresh install has no settings row to fix
+-- (the server falls back to its built-in defaults). The migration slot
+-- itself is kept so the applied-migration sequence is unchanged.
+SELECT 1;
