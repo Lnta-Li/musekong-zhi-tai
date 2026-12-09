@@ -1,0 +1,111 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1796793440202,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1796793440202,
+      "tag": "0002_console_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796793624889,
+      "tag": "0003_seed_minimax_fal_quota_and_trial_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1796794520783,
+      "tag": "0004_command_protocol_and_relay_discipline_notice",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796794625601,
+      "tag": "0005_sync_rule_system_notice",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796796883409,
+      "tag": "0006_avatars_media_messages_and_editable_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796796977623,
+      "tag": "0007_fix_command_tokens_in_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796799195787,
+      "tag": "0008_official_logos_ceo_avatar_upload_and_two_state_tasks",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1796801264435,
+      "tag": "0009_split_mixed_messages_one_content_per_message",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1796802644853,
+      "tag": "0010_add_message_mentions",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1796808311117,
+      "tag": "0011_typing_signals_task_card_display_time_persona_discipline",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796812383682,
+      "tag": "0012_codex_avatar_chatgpt_logo",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796812711566,
+      "tag": "0013_task_cards_posted_by_assignee",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1796813771746,
+      "tag": "0014_deepseek_avatar_official_logo",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1796814600314,
+      "tag": "0015_doubao_avatar_official_logo",
+      "breakpoints": true
+    }
+  ]
+}

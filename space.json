@@ -1,0 +1,9 @@
+{
+  "description": "A group-chat style AI team console where a CEO user directs an AI general manager and other connected AI tools as group members, with member lists, per-platform quota bars, and live work status and progress.",
+  "entry": "client/dist/index.html",
+  "managedCronJobs": [],
+  "name": "Muse控制台",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "musekong-zhi-tai"
+}

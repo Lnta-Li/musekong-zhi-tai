@@ -1,0 +1,604 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+}
+
+:root {
+  color-scheme: light dark;
+  /* iOS system palette (light) */
+  --bg: #f2f2f7;
+  --surface: #ffffff;
+  --surface-2: #f2f2f7;
+  --text: #1c1c1e;
+  --dim: #8e8e93;
+  --dim-2: #6e6e73;
+  --border: rgba(60, 60, 67, 0.14);
+  --accent: #0a84ff;
+  --on-accent: #ffffff;
+  --bubble-in: #e9e9eb;
+  --bubble-in-text: #1c1c1e;
+  --green: #34c759;
+  --amber: #ff9f0a;
+  --red: #ff3b30;
+  --header-bg: rgba(249, 249, 249, 0.86);
+  --radius: 18px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #000000;
+    --surface: #1c1c1e;
+    --surface-2: #2c2c2e;
+    --text: #f2f2f7;
+    --dim: #98989f;
+    --dim-2: #aeaeb2;
+    --border: rgba(84, 84, 88, 0.45);
+    --accent: #0a84ff;
+    --bubble-in: #262628;
+    --bubble-in-text: #f2f2f7;
+    --header-bg: rgba(22, 22, 23, 0.86);
+  }
+}
+
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+  /* The chat is a vertical-only surface: no horizontal panning, no
+     horizontal rubber-banding, on any axis of the shell. */
+  overflow-x: clip;
+  overscroll-behavior: none;
+}
+
+/* The SDK root wraps the whole app; clip any stray horizontal overflow
+   at this level too so nothing inside can widen the page. */
+.hatch-space-root {
+  overflow-x: clip;
+  max-width: 100%;
+}
+
+@layer base {
+  button,
+  [role="button"],
+  select,
+  summary,
+  input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}
+
+/* iMessage bubble entrance */
+@keyframes bubble-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.bubble-in {
+  animation: bubble-in 0.28s cubic-bezier(0.2, 0.9, 0.25, 1.2);
+}
+
+/* 进行中 breathing dot — a soft, slow pulse (opacity + scale over ~2s,
+   gentle ease) shared by the task card chip and the sidebar recent-task
+   rows so an in-progress status reads identically everywhere. */
+@keyframes status-breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+.status-dot {
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--amber);
+  animation: status-breathe 2s ease-in-out infinite;
+}
+
+/* Typing indicator — three dots breathing in a slow, staggered rhythm
+   (opacity + a whisper of rise), the way iMessage shows someone
+   composing. Deliberately subtle: small dots, soft easing, no bounce. */
+@keyframes typing-dot {
+  0%,
+  60%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.3;
+  }
+  30% {
+    transform: translateY(-2px);
+    opacity: 0.95;
+  }
+}
+.typing-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--dim-2);
+  animation: typing-dot 1.4s ease-in-out infinite;
+}
+.typing-dot:nth-child(2) {
+  animation-delay: 0.18s;
+}
+.typing-dot:nth-child(3) {
+  animation-delay: 0.36s;
+}
+/* Thinking pause inside the typing rhythm: the dots settle to a faint,
+   still row while the member "thinks", then the breathing resumes. */
+.typing-dots-paused .typing-dot {
+  animation: none;
+  opacity: 0.3;
+  transform: translateY(0);
+}
+
+@keyframes sheet-up {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.sheet-up {
+  animation: sheet-up 0.32s cubic-bezier(0.32, 0.72, 0.24, 1);
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.fade-in {
+  animation: fade-in 0.2s ease-out;
+}
+
+/* Overlay exits: backdrops and panels fade out over ~200ms when their
+   open state turns off (the App keeps them mounted for the duration via
+   its closing set), so every close path — backdrop click, item select,
+   ESC — ends with the same smooth fade, never an abrupt unmount. */
+@keyframes backdrop-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+.backdrop-out {
+  animation: backdrop-out 0.2s ease-in forwards;
+}
+
+@keyframes sheet-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+}
+.sheet-out {
+  animation: sheet-out 0.2s ease-in forwards;
+}
+
+@keyframes menu-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+.menu-out {
+  animation: menu-out 0.18s ease-in forwards;
+}
+
+@keyframes viewer-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+.viewer-out {
+  animation: viewer-out 0.2s ease-in forwards;
+}
+
+/* Overlay backdrops are dim layers bound to open/close state only. The
+   host shell paints a :hover/:active background-image wash onto every
+   <button>; on a full-screen backdrop button that wash reads as a gray
+   overlay that appears only while the pointer hovers the backdrop and
+   vanishes over the panel — the flicker. Backdrops therefore never take
+   any button hover/active image, in any state. */
+.overlay-backdrop,
+.overlay-backdrop:hover,
+.overlay-backdrop:active,
+.overlay-backdrop:focus {
+  background-image: none !important;
+}
+
+/* Hidden scrollbar — the chat stream scrolls without a visible bar */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Custom context menu entrance */
+@keyframes menu-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.92) translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+.menu-pop {
+  animation: menu-pop 0.16s cubic-bezier(0.2, 0.9, 0.3, 1.15);
+  transform-origin: top left;
+}
+
+/* Media viewer (lightbox) entrance */
+@keyframes viewer-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+.viewer-in {
+  animation: viewer-in 0.24s cubic-bezier(0.25, 0.9, 0.3, 1);
+}
+
+/* Brief highlight when jumping to a quoted message */
+@keyframes flash-ring {
+  0% {
+    box-shadow: 0 0 0 3px var(--accent);
+  }
+  100% {
+    box-shadow: 0 0 0 3px transparent;
+  }
+}
+.flash-ring {
+  animation: flash-ring 1.4s ease-out;
+  border-radius: 22px;
+}
+
+/* Task card report area: the earlier GM reports unfold downward with
+   a smooth grid-rows expansion (Apple-style ease) when the card's
+   report line is expanded, and fold back the same way. The latest
+   report stays outside this region as the always-visible summary line. */
+.report-region {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 0.38s cubic-bezier(0.32, 0.72, 0.24, 1),
+    opacity 0.3s ease;
+}
+.report-region-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.report-region-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Sidebar collapse/expand and panel cross-fades */
+.panel-slide {
+  transition:
+    width 0.34s cubic-bezier(0.32, 0.72, 0.24, 1),
+    opacity 0.25s ease,
+    transform 0.34s cubic-bezier(0.32, 0.72, 0.24, 1);
+}
+
+/* Smooth press feedback on rows and buttons */
+.pressable {
+  transition:
+    background-color 0.18s ease,
+    transform 0.12s ease,
+    opacity 0.18s ease;
+}
+.pressable:active {
+  transform: scale(0.985);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bubble-in,
+  .sheet-up,
+  .fade-in,
+  .backdrop-out,
+  .sheet-out,
+  .menu-out,
+  .viewer-out,
+  .typing-dot,
+  .status-dot,
+  .menu-pop,
+  .viewer-in,
+  .flash-ring {
+    animation: none;
+  }
+  .report-region {
+    transition: none;
+  }
+  .panel-slide,
+  .pressable {
+    transition: none;
+  }
+}
+
+/* Long-press targets (message bubbles, avatars, member rows): the
+   system touch callout (iOS's own copy/lookup popover) must not race
+   the app's 500ms long-press menu, and vertical panning stays with the
+   browser so a scroll takeover cancels the press via pointercancel —
+   a normal scroll therefore never trips the menu. Horizontal drags
+   stay script-driven (the drawer swipe), and the press handler itself
+   cancels on any movement past its tolerance. */
+.long-press-target {
+  -webkit-touch-callout: none;
+  touch-action: pan-y;
+}
+
+/* Chat bubble width cap for text and media messages. On phones the cap
+   is 95% of the MIDDLE region: the chat width minus the LEFT avatar
+   column only (36px avatar + 8px gap = 44px) and the row's own 12px
+   side padding. Below lg the CEO's messages render no right-side
+   avatar, so no right avatar column is reserved on phones — bubbles
+   on both sides share this rule and may run close to the chat area's
+   right edge. On desktop the CEO's right-side avatar is back, and the
+   cap is the min(950px, 65%) rule, which is unaffected by the avatar
+   columns. Percentage max-width on the message column resolves
+   against its containing block, the row's content box (chat width −
+   24px row padding), so the phone middle region is (100% − 44px) of
+   that box and the cap is 0.95 × (100% − 44px). */
+.bubble-cap {
+  max-width: calc((100% - 44px) * 0.95);
+}
+@media (min-width: 1024px) {
+  .bubble-cap {
+    max-width: min(950px, 65%);
+  }
+}
+
+/* Task cards size to their content up to 430px. The card lives inside
+   the message column, which .bubble-cap already caps (on phones at 95%
+   of the middle region), so the card only needs its own 430px ceiling
+   against the column width. */
+.task-card-cap {
+  max-width: min(430px, 100%);
+}
+
+/* ------------------------- markdown message bodies ------------------------ */
+/* Rendered by marked + DOMPurify (MarkdownBody in App.tsx). Sizes are in
+   em so the markdown scales with the bubble's own font size (14px on
+   desktop, 16px on phones). Long unbroken strings (URLs, tokens) wrap
+   anywhere; code blocks are the one exception — they keep their lines
+   and scroll inside the bubble instead, never stretching the layout.
+   Translucent currentColor washes keep code readable on both the gray
+   member bubble and the blue CEO bubble, in light and dark mode. */
+.md-body {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.md-body > :first-child {
+  margin-top: 0;
+}
+.md-body > :last-child {
+  margin-bottom: 0;
+}
+.md-body p {
+  margin: 0 0 0.55em;
+}
+.md-body h1,
+.md-body h2,
+.md-body h3,
+.md-body h4,
+.md-body h5,
+.md-body h6 {
+  font-weight: 700;
+  line-height: 1.3;
+  margin: 0.7em 0 0.35em;
+}
+.md-body h1 {
+  font-size: 1.3em;
+}
+.md-body h2 {
+  font-size: 1.2em;
+}
+.md-body h3 {
+  font-size: 1.1em;
+}
+.md-body h4,
+.md-body h5,
+.md-body h6 {
+  font-size: 1em;
+}
+.md-body ul,
+.md-body ol {
+  margin: 0.3em 0 0.55em;
+  padding-left: 1.45em;
+}
+.md-body ul {
+  list-style: disc;
+}
+.md-body ol {
+  list-style: decimal;
+}
+.md-body ul ul {
+  list-style: circle;
+}
+.md-body li {
+  margin: 0.15em 0;
+}
+.md-body li > ul,
+.md-body li > ol {
+  margin: 0.15em 0 0.25em;
+}
+.md-body a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-on-accent a {
+  color: #fff;
+}
+.md-body code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.86em;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border-radius: 5px;
+  padding: 0.1em 0.32em;
+}
+.md-body pre {
+  margin: 0.45em 0 0.6em;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  overflow-x: auto;
+  overflow-wrap: normal;
+  word-break: normal;
+  max-width: 100%;
+  font-size: 0.86em;
+  line-height: 1.5;
+}
+.md-body pre code {
+  background: transparent;
+  border-radius: 0;
+  padding: 0;
+  font-size: 1em;
+  white-space: pre;
+}
+.md-body blockquote {
+  margin: 0.45em 0 0.6em;
+  padding-left: 0.7em;
+  border-left: 3px solid color-mix(in srgb, currentColor 28%, transparent);
+  opacity: 0.88;
+}
+.md-body blockquote > :last-child {
+  margin-bottom: 0;
+}
+.md-body table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0.45em 0 0.6em;
+  font-size: 0.92em;
+  overflow-wrap: normal;
+}
+.md-body th,
+.md-body td {
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  padding: 4px 8px;
+  text-align: left;
+  white-space: nowrap;
+}
+.md-body th {
+  font-weight: 600;
+}
+.md-body hr {
+  border: none;
+  border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  margin: 0.7em 0;
+}
+.md-body img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+.md-body .md-mention {
+  font-weight: 600;
+  color: var(--accent);
+}
+.md-on-accent .md-mention {
+  color: #fff;
+}
+
+/* Phone type scale (below the lg breakpoint): one notch up across the
+   board — bubble body and composer text land on 16px (which also stops
+   iOS focus auto-zoom), and names, card titles, sidebar/drawer text and
+   timestamps scale with them. Desktop sizes are untouched. */
+@media (max-width: 1023.98px) {
+  :root {
+    --text-xs: 13px;
+    --text-xs--line-height: 18px;
+    --text-sm: 16px;
+    --text-sm--line-height: 22px;
+    --text-base: 17px;
+    --text-base--line-height: 25px;
+    --text-lg: 19px;
+    --text-lg--line-height: 28px;
+    --text-xl: 22px;
+    --text-xl--line-height: 30px;
+    --text-2xl: 26px;
+    --text-2xl--line-height: 34px;
+  }
+  .text-sm {
+    font-size: 16px;
+  }
+  .text-xs {
+    font-size: 13px;
+  }
+  .text-base {
+    font-size: 17px;
+  }
+  .text-\[15px\] {
+    font-size: 16px;
+  }
+  .text-\[11px\] {
+    font-size: 12px;
+  }
+  .text-\[10px\] {
+    font-size: 11px;
+  }
+}

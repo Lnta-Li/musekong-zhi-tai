@@ -1,0 +1,45 @@
+{
+  "format": "hatch-space-privileged-contracts-v1",
+  "contracts": [
+    {
+      "name": "readDeliverableFile",
+      "request_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "response_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "dataBase64": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "dataBase64",
+          "sizeBytes"
+        ],
+        "additionalProperties": false
+      },
+      "capabilities": [
+        "fs.read"
+      ],
+      "timeout_ms": 60000,
+      "contract_hash": "5dcfef46709d71a863d3499c910669177708be7c38d4942b5a102ce8e393d4ad"
+    }
+  ]
+}

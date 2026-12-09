@@ -1,0 +1,3668 @@
+// Muse 控制台 — a turn-based group-chat console in the iOS Messages style.
+// The CEO (right side) directs Muse (总经理) and pulled-in AI tools (left
+// side). The app is a faithful ledger: it never speaks for anyone — every
+// message was posted by the CEO in the composer or relayed verbatim by the
+// GM through the member-post actions.
+
+import {
+useCallback,
+useEffect, useLayoutEffect, useMemo, useRef,
+useState,
+type FormEvent,
+  type TouchEvent as RTouchEvent,
+type ReactNode
+} from "react";
+import { marked } from "marked";
+import DOMPurify from "dompurify";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { SafeAreaTopScrim, fileToBase64 } from "@hatch/space-sdk/client";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import {
+ArrowUp,
+AtSign,
+Ban,
+ChevronDown,
+ChevronRight,
+ChevronUp,
+CircleCheck,
+CircleHelp,
+Coins,
+Copy,
+Eye,
+FileText,
+Info,
+KeyRound,
+Maximize2,
+MessageCircle,
+MessagesSquare,
+PanelLeft,
+Paperclip,
+Play,
+RefreshCw,
+Reply,
+ScrollText,
+Settings,
+Trash2,
+TrendingUp,
+Upload,
+UserPlus,
+Users,
+X,
+} from "lucide-react";
+import { api, type ApiResponse } from "./api";
+import type { Actions } from "../../server/src/actions";
+import logoMuse from "./assets/logo-muse.svg";
+import logoGemini from "./assets/logo-gemini.svg";
+import logoFal from "./assets/logo-fal.png";
+import logoMinimax from "./assets/logo-minimax.png";
+import logoChatgpt from "./assets/logo-chatgpt.svg";
+import logoDeepseek from "./assets/logo-deepseek.svg";
+import logoDoubao from "./assets/logo-doubao.png";
+
+const FIELDS = actionFields<typeof Actions>();
+
+type State = ApiResponse<typeof api, "getState">;
+type Member = State["members"][number];
+type Quota = Member["quotas"][number];
+type Task = State["tasks"][number];
+type Message = State["messages"][number];
+type Command = State["commands"][number];
+type Media = NonNullable<Message["media"]>;
+
+// Official platform brand logos, keyed by members.avatar_key. The CEO has
+// no logo — his avatar is his own uploaded photo (member.avatarUrl).
+const AVATAR_IMAGES: Record<string, string> = {
+  "logo-muse": logoMuse,
+  "logo-gemini": logoGemini,
+  "logo-fal": logoFal,
+  "logo-minimax": logoMinimax,
+  "logo-chatgpt": logoChatgpt,
+  "logo-deepseek": logoDeepseek,
+  "logo-doubao": logoDoubao,
+};
+
+/* ---------------------------------- utils --------------------------------- */
+
+function fmtTime(iso: string): string {
+  const d = new Date(iso);
+  return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+function sameDay(a: Date, b: Date): boolean {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+// WeChat-style centered timestamp label for a message: today shows just
+// HH:MM; yesterday prefixes 昨天； within the last week (2–6 days ago) it
+// shows 星期X; anything older falls back to the full YYYY年M月D日 date.
+const WEEKDAY_NAMES = ["日", "一", "二", "三", "四", "五", "六"];
+
+function timeDividerLabel(iso: string): string {
+  const d = new Date(iso);
+  const now = new Date();
+  const time = fmtTime(iso);
+  if (sameDay(d, now)) return time;
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (sameDay(d, yesterday)) return `昨天 ${time}`;
+  const dayStart = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const daysAgo = Math.round((dayStart(now) - dayStart(d)) / 86_400_000);
+  if (daysAgo >= 2 && daysAgo <= 6) return `星期${WEEKDAY_NAMES[d.getDay()]} ${time}`;
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${time}`;
+}
+
+function quotaHealth(quota: Quota): { pct: number; color: string } | null {
+  if (quota.total == null || quota.used == null || quota.total <= 0) return null;
+  const pct = Math.max(0, Math.min(100, ((quota.total - quota.used) / quota.total) * 100));
+  const color = pct > 50 ? "var(--green)" : pct > 20 ? "var(--amber)" : "var(--red)";
+  return { pct, color };
+}
+
+function fmtNum(n: number): string {
+  return Number.isInteger(n) ? String(n) : String(Math.round(n * 10) / 10);
+}
+
+function mediaKindOf(file: File): Media["kind"] {
+  if (file.type.startsWith("image/")) return "image";
+  if (file.type.startsWith("video/")) return "video";
+  if (file.type.startsWith("audio/")) return "audio";
+  return "file";
+}
+
+/* ------------------------------ clipboard --------------------------------- */
+// Clipboard writes must survive the context menu's close (focus moves
+// back to the page) and browsers that gate the async Clipboard API, so
+// text copies try the API first and fall back to a temporary textarea +
+// execCommand, and image copies write a real PNG ClipboardItem — the
+// image then pastes as an image both into this composer and into other
+// apps. Both helpers report success so the UI can confirm honestly.
+
+async function copyTextRobust(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // fall through to the legacy path
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function copyImageRobust(url: string): Promise<boolean> {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return false;
+    let blob = await res.blob();
+    if (blob.type !== "image/png") {
+      // ClipboardItem image data must be PNG in Chromium/WebKit —
+      // re-encode anything else (JPEG/WebP) through a canvas.
+      const bmp = await createImageBitmap(blob);
+      const canvas = document.createElement("canvas");
+      canvas.width = bmp.width;
+      canvas.height = bmp.height;
+      const g = canvas.getContext("2d");
+      if (!g) return false;
+      g.drawImage(bmp, 0, 0);
+      const png = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, "image/png"),
+      );
+      if (!png) return false;
+      blob = png;
+    }
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/* ------------------------------- sound engine ------------------------------ */
+// Soft iMessage-like tones synthesized with WebAudio — no audio assets.
+// The context is created/resumed on the first user gesture, per browser
+// autoplay rules, so sounds only ever play around real interaction.
+
+let audioCtx: AudioContext | null = null;
+
+function ensureAudio(): AudioContext | null {
+  if (typeof window === "undefined") return null;
+  try {
+    if (!audioCtx) {
+      const AC =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AC) return null;
+      audioCtx = new AC();
+    }
+    if (audioCtx.state === "suspended") void audioCtx.resume();
+    return audioCtx;
+  } catch {
+    return null;
+  }
+}
+
+function tone(
+  ctx: AudioContext,
+  freqFrom: number,
+  freqTo: number,
+  startAt: number,
+  duration: number,
+  peak: number,
+) {
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = "sine";
+  osc.frequency.setValueAtTime(freqFrom, startAt);
+  osc.frequency.exponentialRampToValueAtTime(Math.max(freqTo, 1), startAt + duration);
+  gain.gain.setValueAtTime(0.0001, startAt);
+  gain.gain.exponentialRampToValueAtTime(peak, startAt + 0.018);
+  gain.gain.exponentialRampToValueAtTime(0.0001, startAt + duration);
+  osc.connect(gain).connect(ctx.destination);
+  osc.start(startAt);
+  osc.stop(startAt + duration + 0.05);
+}
+
+/** Gentle rising "swoosh-pop" when the CEO sends a message. */
+function playSendSound() {
+  const ctx = ensureAudio();
+  if (!ctx) return;
+  const t = ctx.currentTime;
+  tone(ctx, 520, 940, t, 0.16, 0.055);
+  tone(ctx, 1180, 1320, t + 0.05, 0.1, 0.028);
+}
+
+/** Warm two-note chime when a new message from someone else arrives. */
+function playReceiveSound() {
+  const ctx = ensureAudio();
+  if (!ctx) return;
+  const t = ctx.currentTime;
+  tone(ctx, 880, 880, t, 0.22, 0.045);
+  tone(ctx, 1174.7, 1174.7, t + 0.11, 0.3, 0.04);
+}
+
+/* ------------------------------ long press ------------------------------- */
+// Mobile counterpart of the desktop right-click: pressing a message
+// bubble or a member avatar for ~500ms opens the exact same context
+// menu, anchored at the press point. The press is cancelled the moment
+// the finger moves more than a few pixels (a scroll, a text-selection
+// drag, or the drawer's horizontal swipe all move first), and the
+// browser's own scroll takeover fires pointercancel, which cancels it
+// too — so a normal scroll or swipe can never trip the menu. Desktop
+// mice are excluded (right-click already covers them) except at phone
+// widths, where a held mouse press is how the gesture is simulated.
+const LONG_PRESS_MS = 500;
+const LONG_PRESS_TOLERANCE = 10;
+
+function useLongPress(onLongPress: (clientX: number, clientY: number) => void) {
+  const timerRef = useRef<number | null>(null);
+  const startRef = useRef<{ x: number; y: number } | null>(null);
+  const firedAtRef = useRef(0);
+  const callbackRef = useRef(onLongPress);
+  callbackRef.current = onLongPress;
+
+  const cancel = useCallback(() => {
+    if (timerRef.current != null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    startRef.current = null;
+  }, []);
+
+  useEffect(() => cancel, [cancel]);
+
+  const start = useCallback(
+    (x: number, y: number, pointerType: string) => {
+      if (
+        pointerType === "mouse" &&
+        typeof window !== "undefined" &&
+        window.innerWidth >= 1024
+      ) {
+        return;
+      }
+      if (timerRef.current != null) return;
+      startRef.current = { x, y };
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        const s = startRef.current;
+        startRef.current = null;
+        if (!s) return;
+        firedAtRef.current = Date.now();
+        try {
+          window.getSelection()?.removeAllRanges();
+        } catch {
+          /* selection cleanup is best-effort */
+        }
+        try {
+          navigator.vibrate?.(10);
+        } catch {
+          /* haptics are best-effort */
+        }
+        callbackRef.current(s.x, s.y);
+      }, LONG_PRESS_MS);
+    },
+    [],
+  );
+
+  const move = useCallback(
+    (x: number, y: number) => {
+      const s = startRef.current;
+      if (!s || timerRef.current == null) return;
+      if (Math.hypot(x - s.x, y - s.y) > LONG_PRESS_TOLERANCE) cancel();
+    },
+    [cancel],
+  );
+
+  // True (once) when a click arrives right after a long press fired —
+  // the element's own click handler uses it to swallow that click, so
+  // opening the menu doesn't also trigger the tap action underneath.
+  const consumeLongPressClick = useCallback(() => {
+    if (firedAtRef.current !== 0 && Date.now() - firedAtRef.current < 500) {
+      firedAtRef.current = 0;
+      return true;
+    }
+    return false;
+  }, []);
+
+  const handlers = {
+    onPointerDown: (e: React.PointerEvent) => {
+      start(e.clientX, e.clientY, e.pointerType);
+    },
+    onPointerMove: (e: React.PointerEvent) => {
+      move(e.clientX, e.clientY);
+    },
+    onPointerUp: () => cancel(),
+    onPointerCancel: () => cancel(),
+    onPointerLeave: () => cancel(),
+    onTouchStart: (e: RTouchEvent) => {
+      const t = e.touches[0];
+      if (t) start(t.clientX, t.clientY, "touch");
+    },
+    onTouchMove: (e: RTouchEvent) => {
+      const t = e.touches[0];
+      if (t) move(t.clientX, t.clientY);
+    },
+    onTouchEnd: () => cancel(),
+    onTouchCancel: () => cancel(),
+    // Capture-phase click guard for DESCENDANT click targets (a media
+    // card or quote strip inside a bubble): when the long press just
+    // fired, stop the click before it reaches them.
+    onClickCapture: (e: React.MouseEvent) => {
+      if (
+        firedAtRef.current !== 0 &&
+        Date.now() - firedAtRef.current < 500
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        firedAtRef.current = 0;
+      }
+    },
+  };
+
+  return { handlers, consumeLongPressClick };
+}
+
+/* --------------------------------- avatar --------------------------------- */
+
+function Avatar({
+  member,
+  size = 36,
+  onContextMenu,
+  onLongPress,
+}: {
+  member: Member;
+  size?: number;
+  onContextMenu?: (e: React.MouseEvent) => void;
+  onLongPress?: (clientX: number, clientY: number) => void;
+}) {
+  const longPress = useLongPress((x, y) => onLongPress?.(x, y));
+  const lp = onLongPress ? longPress.handlers : {};
+  // The CEO's own uploaded photo.
+  if (member.avatarUrl) {
+    return (
+      <img
+        src={member.avatarUrl}
+        alt={member.name}
+        draggable={false}
+        onContextMenu={onContextMenu}
+        {...lp}
+        className="long-press-target shrink-0 select-none rounded-full object-cover"
+        style={{ width: size, height: size, background: "var(--surface-2)" }}
+      />
+    );
+  }
+  // A member's platform official logo, letterboxed on a white disc so
+  // transparent marks and full-bleed icons both read cleanly in either
+  // color scheme.
+  const src = member.avatarKey ? AVATAR_IMAGES[member.avatarKey] : undefined;
+  if (src) {
+    return (
+      <span
+        onContextMenu={onContextMenu}
+        {...lp}
+        className="long-press-target flex shrink-0 select-none items-center justify-center overflow-hidden rounded-full"
+        style={{
+          width: size,
+          height: size,
+          background: "#ffffff",
+          border: "1px solid var(--border)",
+        }}
+      >
+        <img
+          src={src}
+          alt={member.name}
+          draggable={false}
+          className="object-contain"
+          style={{ width: size * 0.72, height: size * 0.72 }}
+        />
+      </span>
+    );
+  }
+  // Placeholder for members whose official logo has not been attached yet —
+  // joining is never blocked on the avatar.
+  return (
+    <div
+      aria-hidden
+      onContextMenu={onContextMenu}
+      {...lp}
+      className="long-press-target flex shrink-0 select-none items-center justify-center rounded-full font-semibold text-white"
+      style={{
+        width: size,
+        height: size,
+        background: `linear-gradient(180deg, ${member.color}, ${member.color}cc)`,
+        fontSize: size * 0.42,
+      }}
+    >
+      {member.initials}
+    </div>
+  );
+}
+
+function StatusDot({ status, size = 8 }: { status: Member["status"]; size?: number }) {
+  const color =
+    status === "working" ? "var(--amber)" : status === "idle" ? "var(--green)" : "var(--dim)";
+  return (
+    <span
+      className={`inline-block rounded-full ${status === "working" ? "animate-pulse" : ""}`}
+      style={{ background: color, width: size, height: size }}
+    />
+  );
+}
+
+function statusText(member: Member): string {
+  if (member.status === "offline") return "未接入";
+  if (member.status === "working") {
+    return member.activeTask ? `工作中：${member.activeTask.title}` : "工作中";
+  }
+  return member.role === "ceo" ? "决策与验收" : "空闲待命";
+}
+
+/* -------------------------------- quota bar ------------------------------- */
+
+function QuotaBar({ quota, compact = false }: { quota: Quota; compact?: boolean }) {
+  const health = quotaHealth(quota);
+  return (
+    <div>
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-xs font-medium" style={{ color: "var(--dim-2)" }}>
+          {quota.label}
+          {quota.kind === "credits" && (
+            <span
+              className="ml-1.5 rounded px-1 py-px text-[10px]"
+              style={{ background: "var(--surface-2)", color: "var(--dim)" }}
+            >
+              积分制
+            </span>
+          )}
+        </span>
+        {health ? (
+          <span className="text-xs tabular-nums" style={{ color: "var(--dim)" }}>
+            剩余 {fmtNum((quota.total ?? 0) - (quota.used ?? 0))}
+            {quota.unit} / {fmtNum(quota.total ?? 0)}
+            {quota.unit} · {Math.round(health.pct)}%
+          </span>
+        ) : (
+          <span className="text-xs" style={{ color: "var(--dim)" }}>
+            额度待录入
+          </span>
+        )}
+      </div>
+      <div
+        className="mt-1 overflow-hidden rounded-full"
+        style={{
+          height: compact ? 4 : 6,
+          background: "var(--surface-2)",
+          border: health ? undefined : "1px dashed var(--border)",
+        }}
+      >
+        {health && (
+          <div
+            className="h-full rounded-full transition-all duration-500"
+            style={{ width: `${health.pct}%`, background: health.color }}
+          />
+        )}
+      </div>
+      {!compact && quota.resetNote && (
+        <p className="mt-0.5 text-[11px]" style={{ color: "var(--dim)" }}>
+          {quota.resetNote}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/* --------------------------- markdown rendering ---------------------------- */
+// Message bodies render as Markdown: members like Codex and DeepSeek
+// answer in Markdown, and shown raw it reads as source code. Pipeline:
+// escape raw HTML in the source (anything typed as markup shows as
+// literal text, exactly as the old plain-text renderer showed it) →
+// marked with GFM (tables, strikethrough, bare-URL autolinks) and
+// breaks:true, so the single newlines plain messages have always shown
+// keep breaking lines → DOMPurify sanitize as a second wall (no raw
+// HTML can ever reach the DOM) → @mention highlighting applied to the
+// rendered text nodes, so mentions light up inside paragraphs, headings
+// and list items just like they did before. Element styling lives in
+// theme.css under .md-body; code blocks scroll inside the bubble and
+// never stretch the layout.
+
+function escapeRawHtml(source: string): string {
+  // Only "<" needs escaping: it is the one character that can open a tag
+  // or an angle-bracket autolink. ">" stays untouched so blockquotes
+  // ("> …") keep parsing.
+  return source.replace(/</g, "&lt;");
+}
+
+/** Wraps @成员名 (and @所有人） mentions in the rendered HTML with a
+ *  .md-mention span, walking text nodes so markup structure is kept. */
+function highlightMentions(root: DocumentFragment, names: string[]): void {
+  if (names.length === 0) return;
+  const escaped = names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const re = new RegExp(`@(${escaped.join("|")})`, "g");
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const textNodes: Text[] = [];
+  let node: Node | null;
+  while ((node = walker.nextNode()) != null) textNodes.push(node as Text);
+  for (const textNode of textNodes) {
+    const text = textNode.data;
+    re.lastIndex = 0;
+    const matches = [...text.matchAll(re)];
+    if (matches.length === 0) continue;
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    for (const match of matches) {
+      const at = match.index ?? 0;
+      const full = match[0] ?? "";
+      if (at > last) frag.appendChild(document.createTextNode(text.slice(last, at)));
+      const span = document.createElement("span");
+      span.className = "md-mention";
+      span.textContent = full;
+      frag.appendChild(span);
+      last = at + full.length;
+    }
+    if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+    textNode.parentNode?.replaceChild(frag, textNode);
+  }
+}
+
+function buildMarkdownHtml(body: string, names: string[]): string {
+  const parsed = marked.parse(escapeRawHtml(body), { gfm: true, breaks: true });
+  const rawHtml = typeof parsed === "string" ? parsed : "";
+  const clean = DOMPurify.sanitize(rawHtml);
+  const tpl = document.createElement("template");
+  tpl.innerHTML = clean;
+  // Links open out of the chat (the shell owns the browser), never
+  // navigate the artifact itself away.
+  tpl.content.querySelectorAll("a").forEach((a) => {
+    a.setAttribute("target", "_blank");
+    a.setAttribute("rel", "noopener noreferrer");
+  });
+  highlightMentions(tpl.content, names);
+  return tpl.innerHTML;
+}
+
+function MarkdownBody({
+  body,
+  members,
+  onAccentBg,
+}: {
+  body: string;
+  members: Member[];
+  onAccentBg: boolean;
+}): ReactNode {
+  const html = useMemo(() => {
+    const names = ["所有人", ...members.map((m) => m.name)]
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
+    return buildMarkdownHtml(body, names);
+  }, [body, members]);
+  return (
+    <div
+      className={`md-body${onAccentBg ? " md-on-accent" : ""}`}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+}
+
+/* ------------------------------ context menu ------------------------------- */
+
+export type MenuItem = {
+  label: string;
+  icon?: ReactNode;
+  danger?: boolean;
+  onSelect: () => void;
+};
+
+export type MenuState = { x: number; y: number; items: MenuItem[] } | null;
+
+function ContextMenu({
+  menu,
+  onClose,
+  closing = false,
+}: {
+  menu: NonNullable<MenuState>;
+  onClose: () => void;
+  closing?: boolean;
+}) {
+  const width = 216;
+  const height = menu.items.length * 42 + 12;
+  const left = Math.max(8, Math.min(menu.x, window.innerWidth - width - 8));
+  const top = Math.max(8, Math.min(menu.y, window.innerHeight - height - 8));
+  return (
+    <div className="fixed inset-0 z-[70]">
+      {/* The dim is a deliberate, constant layer bound to the menu's open
+          state only: it fades in on open, stays exactly the same wherever
+          the pointer moves (the .overlay-backdrop rules strip the host's
+          button :hover wash that used to paint this full-screen button
+          only while hovered — the flicker), and fades out on close. */}
+      <button
+        type="button"
+        aria-label="关闭菜单"
+        className={`overlay-backdrop absolute inset-0 h-full w-full cursor-default ${
+          closing ? "backdrop-out" : "fade-in"
+        }`}
+        style={{ background: "rgba(0,0,0,0.14)", backgroundImage: "none" }}
+        onClick={onClose}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          onClose();
+        }}
+      />
+      <div
+        role="menu"
+        className={`${closing ? "menu-out" : "menu-pop"} absolute overflow-hidden rounded-2xl py-1.5 shadow-xl`}
+        style={{
+          left,
+          top,
+          width,
+          background: "var(--surface)",
+          border: "1px solid var(--border)",
+          boxShadow: "0 12px 40px rgba(0,0,0,0.22)",
+          transformOrigin: `${menu.x - left}px ${menu.y - top}px`,
+        }}
+      >
+        {menu.items.map((item, i) => (
+          <button
+            key={i}
+            type="button"
+            role="menuitem"
+            className="pressable flex w-full items-center gap-2.5 px-3.5 text-left text-[15px]"
+            style={{
+              minHeight: 42,
+              color: item.danger ? "var(--red)" : "var(--text)",
+            }}
+            onClick={() => {
+              onClose();
+              item.onSelect();
+            }}
+          >
+            <span className="flex w-5 shrink-0 items-center justify-center" style={{ color: item.danger ? "var(--red)" : "var(--dim-2)" }}>
+              {item.icon}
+            </span>
+            {item.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------ task status ------------------------------- */
+
+// Tasks have exactly three display states, maintained one-way by the GM:
+// 接收中 (queued — the card is posted the moment the task is raised),
+// 进行中 (working — the member/platform has actually picked it up), and
+// 已完成 (done). There is no acceptance step and no percentage anywhere.
+const TASK_STATUS: Record<Task["status"], { label: string; color: string }> = {
+  queued: { label: "接收中", color: "var(--dim-2)" },
+  working: { label: "进行中", color: "var(--amber)" },
+  review: { label: "已完成", color: "var(--green)" },
+  done: { label: "已完成", color: "var(--green)" },
+  cancelled: { label: "已取消", color: "var(--dim)" },
+};
+
+// The single status renderer shared by the chat task card and the
+// sidebar recent-task rows, so a task reads identically everywhere:
+// 进行中 gets an amber dot breathing softly (see .status-dot in
+// theme.css); 接收中 gets a quiet, still dot; 已完成/已取消 stay plain
+// static text.
+function TaskStatusLabel({ status }: { status: Task["status"] }) {
+  const st = TASK_STATUS[status];
+  if (status === "working") {
+    return (
+      <span className="inline-flex items-center gap-1.5" style={{ color: "var(--amber)" }}>
+        <span className="status-dot" aria-hidden="true" />
+        进行中
+      </span>
+    );
+  }
+  if (status === "queued") {
+    return (
+      <span className="inline-flex items-center gap-1.5" style={{ color: st.color }}>
+        <span
+          aria-hidden="true"
+          className="inline-block rounded-full"
+          style={{ width: 6, height: 6, background: "var(--dim)" }}
+        />
+        接收中
+      </span>
+    );
+  }
+  return <span style={{ color: st.color }}>{st.label}</span>;
+}
+
+// The task card is its own message template with a fixed structure and a
+// small, content-sized footprint: task title, assignee · department, and
+// the status chip at the right. It never carries media (deliverables are
+// separate messages), and its width hugs its content instead of
+// stretching to the bubble cap; only an over-long title truncates, at
+// the card's max width.
+//
+// Below the assignee line sits the report area: the GM's report texts
+// for this task （分派 / 进度 / 成果汇报） live here instead of as chat
+// bubbles. Collapsed, it is a single line — the latest report, same
+// size and color as the assignee line, truncated with an ellipsis —
+// with an expand chevron at its right edge. Expanding unfolds the
+// earlier reports above it (chronological order, full text) with a
+// smooth downward animation, and the latest report unwraps to its full
+// text; the chevron flips to collapse and restores the compact card.
+function TaskCard({ task, members }: { task: Task; members: Member[] }) {
+  const assignee = members.find((m) => m.id === task.assigneeId);
+  const st = TASK_STATUS[task.status];
+  const [reportsOpen, setReportsOpen] = useState(false);
+  const reports = task.reports;
+  const latest = reports[reports.length - 1];
+  const earlier = reports.slice(0, -1);
+  return (
+    <div
+      className="task-card-cap w-fit rounded-2xl px-3 py-2.5"
+      style={{
+        background: "var(--surface)",
+        border: "1px solid var(--border)",
+      }}
+    >
+      <div className="flex items-center gap-2.5">
+        <p className="min-w-0 truncate text-sm font-semibold">{task.title}</p>
+        <span
+          className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
+          style={{ background: "var(--surface-2)", color: st.color }}
+        >
+          <TaskStatusLabel status={task.status} />
+        </span>
+      </div>
+      <p className="mt-0.5 truncate text-xs" style={{ color: "var(--dim)" }}>
+        {assignee ? `${assignee.name} · ${assignee.department}` : "待分派"}
+      </p>
+      {latest && (
+        <div className="mt-1">
+          {earlier.length > 0 && (
+            <div
+              className={`report-region ${reportsOpen ? "report-region-open" : ""}`}
+              aria-hidden={!reportsOpen}
+            >
+              <div className="report-region-inner">
+                <div className="flex flex-col gap-1 pb-1.5">
+                  {earlier.map((r) => (
+                    <p
+                      key={r.id}
+                      className="whitespace-pre-wrap break-words text-xs"
+                      style={{ color: "var(--dim)" }}
+                    >
+                      {r.body}
+                    </p>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+          <div className="flex items-start gap-1">
+            <p
+              className={`min-w-0 flex-1 text-xs ${
+                reportsOpen ? "whitespace-pre-wrap break-words" : "truncate"
+              }`}
+              style={{ color: "var(--dim)" }}
+            >
+              {latest.body}
+            </p>
+            <button
+              type="button"
+              aria-label={reportsOpen ? "收起汇报" : "展开全部汇报"}
+              aria-expanded={reportsOpen}
+              onClick={() => setReportsOpen((v) => !v)}
+              className="pressable flex shrink-0 items-center justify-center rounded-full"
+              style={{ width: 20, height: 20, minHeight: 20, color: "var(--dim)" }}
+            >
+              {reportsOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------- typing indicator ---------------------------- */
+// The human-like typing rhythm lives entirely in the app. A signal from
+// the GM only says "this member started on that message at that time";
+// the indicator then alternates on its own: a typing stretch of ~2–4s
+// (three dots breathing), then a thinking pause of at least 3s (dots
+// settled, faint). After more than 3 stop-and-resume cycles it retires
+// for good. A signal is only ever shown when it arrived within 15
+// seconds of the triggering message, and the member's real message
+// removes it instantly (the parent stops rendering it).
+
+type TypingSignal = State["typingSignals"][number];
+
+function TypingIndicator({
+  signal,
+  member,
+  onRetire,
+}: {
+  signal: TypingSignal;
+  member: Member;
+  onRetire: (id: number) => void;
+}) {
+  const [phase, setPhase] = useState<"typing" | "paused">("typing");
+  const stopsRef = useRef(0);
+  const retireRef = useRef(onRetire);
+  retireRef.current = onRetire;
+
+  useEffect(() => {
+    let alive = true;
+    let timer = 0;
+    // Deterministic per-signal variation: typing stretches land in the
+    // 2–4s band, pauses in the 3–4.5s band (never under the 3s floor).
+    const typeMs = 2000 + ((signal.id * 733) % 2000);
+    const pauseMs = 3000 + ((signal.id * 517) % 1500);
+    const cycle = (typing: boolean) => {
+      if (!alive) return;
+      setPhase(typing ? "typing" : "paused");
+      timer = window.setTimeout(
+        () => {
+          if (!alive) return;
+          if (typing) {
+            stopsRef.current += 1;
+            if (stopsRef.current > 3) {
+              retireRef.current(signal.id);
+              return;
+            }
+            cycle(false);
+          } else {
+            cycle(true);
+          }
+        },
+        typing ? typeMs : pauseMs,
+      );
+    };
+    cycle(true);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [signal.id]);
+
+  return (
+    <div className="fade-in flex justify-start px-3 py-0.5">
+      <div className="mr-2 w-9 shrink-0">
+        <Avatar member={member} size={36} />
+      </div>
+      <div className="flex flex-col items-start">
+        <p className="mb-0.5 ml-1 text-xs" style={{ color: "var(--dim)" }}>
+          {member.name} · {member.department} {member.title}
+        </p>
+        <div
+          className="flex items-center gap-1.5 px-3.5"
+          style={{
+            background: "var(--bubble-in)",
+            borderRadius: 20,
+            borderTopLeftRadius: 4,
+            height: 34,
+          }}
+          role="status"
+          aria-label={`${member.name} 正在输入中`}
+        >
+          <span className={`flex items-center gap-1 ${phase === "paused" ? "typing-dots-paused" : ""}`}>
+            <span className="typing-dot" />
+            <span className="typing-dot" />
+            <span className="typing-dot" />
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------------- media display box ---------------------------- */
+// Chat images and videos render inside a display box, the way mature IM
+// apps (WeChat / Telegram / iMessage) handle media: the media keeps its
+// natural aspect ratio — never stretched — clamped to a box ratio range.
+// The widest box ratio is 2.35:1 (cinema width) and the tallest is 1:2, so
+// 21:9 (2.33), 16:9, 4:3 and vertical 9:16 (0.5625) all display in full,
+// while panoramas wider than 2.35:1 and long screenshots taller than 1:2
+// are center-cropped to the box edge (images get a 「查看原图」 hint).
+// Tapping always opens the viewer/player with the complete original.
+const MEDIA_RATIO_MAX = 2.35;
+const MEDIA_RATIO_MIN = 0.5;
+const MEDIA_BOX_MAX_W = 320;
+const MEDIA_BOX_MAX_H = 420;
+
+type NaturalSize = { w: number; h: number };
+
+// Measured natural sizes, cached by media URL for the page's lifetime.
+// A media component that remounts (list churn around it) starts from
+// its true ratio immediately instead of snapping back to the fallback
+// ratio and resizing again when the load event fires — that snap was a
+// visible height flicker in every row below the media.
+const naturalSizeCache = new Map<string, NaturalSize>();
+
+function mediaBox(
+  natural: NaturalSize | null,
+  fallbackRatio: number,
+): { width: number; ratio: number; cropped: boolean } {
+  const ratio =
+    natural && natural.w > 0 && natural.h > 0 ? natural.w / natural.h : fallbackRatio;
+  const clamped = Math.max(MEDIA_RATIO_MIN, Math.min(MEDIA_RATIO_MAX, ratio));
+  let width = Math.min(MEDIA_BOX_MAX_W, natural ? natural.w : MEDIA_BOX_MAX_W);
+  if (width / clamped > MEDIA_BOX_MAX_H) width = Math.round(MEDIA_BOX_MAX_H * clamped);
+  return { width, ratio: clamped, cropped: natural != null && Math.abs(ratio - clamped) > 0.01 };
+}
+
+function ImageMedia({ media, onOpen }: { media: Media; onOpen: (media: Media) => void }) {
+  const [natural, setNatural] = useState<NaturalSize | null>(() =>
+    media.url ? (naturalSizeCache.get(media.url) ?? null) : null,
+  );
+  const box = mediaBox(natural, 4 / 3);
+  return (
+    <button
+      type="button"
+      aria-label={`查看图片 ${media.name}`}
+      className="pressable block overflow-hidden rounded-2xl"
+      style={{
+        border: "1px solid var(--border)",
+        lineHeight: 0,
+        background: "var(--surface-2)",
+        width: box.width,
+        maxWidth: "100%",
+      }}
+      onClick={() => onOpen(media)}
+    >
+      <span className="relative block w-full" style={{ aspectRatio: String(box.ratio) }}>
+        <img
+          src={media.url}
+          alt={media.name}
+          loading="lazy"
+          className="absolute inset-0 h-full w-full object-cover"
+          onLoad={(e) => {
+            const size = {
+              w: e.currentTarget.naturalWidth,
+              h: e.currentTarget.naturalHeight,
+            };
+            if (media.url) naturalSizeCache.set(media.url, size);
+            setNatural(size);
+          }}
+        />
+        {box.cropped && (
+          <span
+            className="absolute bottom-2 right-2 rounded-md px-1.5 py-0.5 text-[11px] text-white"
+            style={{ background: "rgba(0,0,0,0.5)", lineHeight: 1.4 }}
+          >
+            查看原图
+          </span>
+        )}
+      </span>
+    </button>
+  );
+}
+
+function VideoMedia({ media, onOpen }: { media: Media; onOpen: (media: Media) => void }) {
+  const [natural, setNatural] = useState<NaturalSize | null>(() =>
+    media.url ? (naturalSizeCache.get(media.url) ?? null) : null,
+  );
+  const box = mediaBox(natural, 16 / 9);
+  return (
+    <div
+      className="relative overflow-hidden rounded-2xl"
+      style={{
+        border: "1px solid var(--border)",
+        lineHeight: 0,
+        background: "#000",
+        width: box.width,
+        maxWidth: "100%",
+      }}
+    >
+      <div className="relative w-full" style={{ aspectRatio: String(box.ratio) }}>
+        <video
+          src={media.url}
+          preload="metadata"
+          playsInline
+          className="absolute inset-0 h-full w-full object-cover"
+          onLoadedMetadata={(e) => {
+            const size = {
+              w: e.currentTarget.videoWidth,
+              h: e.currentTarget.videoHeight,
+            };
+            if (media.url) naturalSizeCache.set(media.url, size);
+            setNatural(size);
+          }}
+        />
+      </div>
+      <button
+        type="button"
+        aria-label={`播放视频 ${media.name}`}
+        className="absolute inset-0 flex items-center justify-center"
+        onClick={() => onOpen(media)}
+      >
+        <span
+          className="flex items-center justify-center rounded-full"
+          style={{
+            width: 52,
+            height: 52,
+            background: "rgba(0,0,0,0.45)",
+            backdropFilter: "blur(6px)",
+            color: "#fff",
+          }}
+        >
+          <Play size={24} fill="#fff" />
+        </span>
+      </button>
+      <span
+        className="absolute bottom-2 left-2 max-w-[85%] truncate rounded-md px-1.5 py-0.5 text-[11px] text-white"
+        style={{ background: "rgba(0,0,0,0.5)", lineHeight: 1.4 }}
+      >
+        {media.name}
+      </span>
+    </div>
+  );
+}
+
+/* -------------------------------- media card ------------------------------- */
+
+function MediaCard({
+  media,
+  isCeo,
+  onOpen,
+}: {
+  media: Media;
+  isCeo: boolean;
+  onOpen: (media: Media) => void;
+}) {
+  if (media.kind === "image") {
+    return media.url ? (
+      <ImageMedia media={media} onOpen={onOpen} />
+    ) : (
+      <MediaPlaceholder media={media} isCeo={isCeo} />
+    );
+  }
+  if (media.kind === "video") {
+    return media.url ? (
+      <VideoMedia media={media} onOpen={onOpen} />
+    ) : (
+      <MediaPlaceholder media={media} isCeo={isCeo} />
+    );
+  }
+  if (media.kind === "audio") {
+    return media.url ? (
+      <div
+        className="rounded-2xl px-3 py-2.5"
+        style={{
+          background: isCeo ? "rgba(10,132,255,0.12)" : "var(--surface)",
+          border: "1px solid var(--border)",
+          width: 264,
+          maxWidth: "100%",
+        }}
+      >
+        <p className="mb-1.5 flex items-center gap-1.5 truncate text-xs font-medium" style={{ color: "var(--dim-2)" }}>
+          <FileText size={13} /> {media.name}
+        </p>
+        <audio src={media.url} controls preload="metadata" className="w-full" style={{ height: 36 }} />
+      </div>
+    ) : (
+      <MediaPlaceholder media={media} isCeo={isCeo} />
+    );
+  }
+  return (
+    <button
+      type="button"
+      className="pressable flex items-center gap-2.5 rounded-2xl px-3 py-2.5 text-left"
+      style={{
+        background: isCeo ? "rgba(10,132,255,0.12)" : "var(--surface)",
+        border: "1px solid var(--border)",
+        maxWidth: 264,
+      }}
+      onClick={() => onOpen(media)}
+    >
+      <span
+        className="flex shrink-0 items-center justify-center rounded-xl"
+        style={{ width: 38, height: 38, background: "var(--surface-2)", color: "var(--accent)" }}
+      >
+        <FileText size={19} />
+      </span>
+      <span className="min-w-0">
+        <span className="block truncate text-sm font-medium">{media.name}</span>
+        <span className="block text-xs" style={{ color: "var(--dim)" }}>
+          点按打开
+        </span>
+      </span>
+    </button>
+  );
+}
+
+function MediaPlaceholder({ media, isCeo }: { media: Media; isCeo: boolean }) {
+  return (
+    <div
+      className="flex items-center gap-2 rounded-2xl px-3 py-2.5 text-sm"
+      style={{
+        background: isCeo ? "rgba(10,132,255,0.12)" : "var(--surface)",
+        border: "1px dashed var(--border)",
+        color: "var(--dim)",
+        maxWidth: 264,
+      }}
+    >
+      <FileText size={16} /> {media.name}（附件暂不可用）
+    </div>
+  );
+}
+
+/* ------------------------------- message row ------------------------------ */
+
+function MessageRow({
+  message,
+  sender,
+  isCeo,
+  showName,
+  showAvatar,
+  task,
+  members,
+  flash,
+  animateIn,
+  onAvatarMenu,
+  onMessageMenu,
+  onOpenMedia,
+  onJumpTo,
+}: {
+  message: Message;
+  sender: Member | undefined;
+  isCeo: boolean;
+  showName: boolean;
+  showAvatar: boolean;
+  task: Task | undefined;
+  members: Member[];
+  flash: boolean;
+  animateIn: boolean;
+  onAvatarMenu: (e: { clientX: number; clientY: number }, member: Member) => void;
+  onMessageMenu: (e: { clientX: number; clientY: number }, message: Message) => void;
+  onOpenMedia: (media: Media) => void;
+  onJumpTo: (id: number) => void;
+}) {
+  // Long press (mobile) opens the same menu as the desktop right-click,
+  // anchored at the press point.
+  const bubbleLongPress = useLongPress((x, y) =>
+    onMessageMenu({ clientX: x, clientY: y }, message),
+  );
+  // The entrance animation is latched at mount: this instance plays it
+  // only when the row identity is genuinely new (animateIn). The latch
+  // keeps the class stable across this instance's re-renders (removing
+  // it mid-animation would snap the bubble), while a remounted instance
+  // of an already-entered row latches false and renders settled — the
+  // entrance can never replay and flash the row a second time.
+  const [animate] = useState(animateIn);
+  if (message.kind === "system" || !sender) {
+    return (
+      <div className={`${animate ? "fade-in " : ""}px-6 py-1.5 text-center`}>
+        <p className="text-xs" style={{ color: "var(--dim)" }}>
+          {message.body}
+        </p>
+      </div>
+    );
+  }
+  // One message holds exactly one kind of content: an assignment message
+  // is the task card itself (title / assignee / status only); every other
+  // message is a single media item or a single text bubble — media and
+  // text never share a bubble.
+  const isTaskCard = message.kind === "assignment" && task != null;
+  // WeChat-style row: the avatar is pinned at the top of its side, and to
+  // its side a vertical column — sender name on top, the message content
+  // (text bubble / task card / media) below it. CEO rows are mirrored on
+  // the right. The CEO's right-side avatar is hidden ONLY on phones
+  // (below lg), where hiding it widens the chat area (see .bubble-cap in
+  // theme.css, which reserves only the left avatar column); on desktop
+  // it renders exactly like a member's avatar, in a right-side column.
+  return (
+    <div
+      id={`msg-${message.id}`}
+      className={`flex px-3 ${isCeo ? "justify-end" : "justify-start"} py-0.5 ${flash ? "flash-ring" : ""}`}
+    >
+      {!isCeo && (
+        <div className="mr-2 w-9 shrink-0">
+          {showAvatar ? (
+            <Avatar
+              member={sender}
+              size={36}
+              onContextMenu={(e) => onAvatarMenu(e, sender)}
+              onLongPress={(x, y) => onAvatarMenu({ clientX: x, clientY: y }, sender)}
+            />
+          ) : null}
+        </div>
+      )}
+      {/* Every message column — text/media bubbles AND the task card —
+          is capped by .bubble-cap: on phones 95% of the middle region
+          (the row content box minus only the LEFT avatar column; CEO
+          rows render no right avatar below lg), on desktop the smaller
+          of 950px and 65% of the chat column width. The task card adds
+          its own 430px ceiling inside the column (.task-card-cap). */}
+      <div
+        className={`min-w-0 ${isCeo ? "items-end" : "items-start"} bubble-cap flex flex-col`}
+      >
+        {showName && (
+          <p className={`mb-0.5 text-xs ${isCeo ? "mr-1" : "ml-1"}`} style={{ color: "var(--dim)" }}>
+            {sender.name} · {sender.department} {sender.title}
+          </p>
+        )}
+        {message.replyTo && (
+          <button
+            type="button"
+            className="pressable mb-1 max-w-full truncate rounded-xl px-2.5 py-1.5 text-left text-xs"
+            style={{
+              background: "var(--surface-2)",
+              color: "var(--dim-2)",
+            }}
+            onClick={() => onJumpTo(message.replyTo!.id)}
+            aria-label={`跳转到被引用的消息：${message.replyTo.senderName} 说 ${message.replyTo.snippet}`}
+          >
+            <span className="font-semibold">{message.replyTo.senderName}</span>
+            <span style={{ color: "var(--dim)" }}>：{message.replyTo.snippet}</span>
+          </button>
+        )}
+        <div
+          className={`${animate ? "bubble-in " : ""}long-press-target flex w-full min-w-0 flex-col gap-1.5`}
+          style={{ alignItems: isCeo ? "flex-end" : "flex-start" }}
+          onContextMenu={(e) => onMessageMenu(e, message)}
+          {...bubbleLongPress.handlers}
+        >
+          {isTaskCard ? (
+            <TaskCard task={task} members={members} />
+          ) : (
+            <>
+              {message.media && (
+                <MediaCard media={message.media} isCeo={isCeo} onOpen={onOpenMedia} />
+              )}
+              {message.body && (
+                <div
+                  className="min-w-0 max-w-full px-3.5 py-2 text-sm leading-snug"
+                  style={{
+                    background: isCeo
+                      ? "linear-gradient(180deg, #2f9bff, #0a84ff)"
+                      : "var(--bubble-in)",
+                    color: isCeo ? "#fff" : "var(--bubble-in-text)",
+                    borderRadius: 20,
+                    // The bubble's one small corner (its "tail") sits at
+                    // the top, next to the sender name: top-left for
+                    // members, top-right for the CEO.
+                    borderTopLeftRadius: isCeo ? 20 : 4,
+                    borderTopRightRadius: isCeo ? 4 : 20,
+                  }}
+                >
+                  <MarkdownBody body={message.body} members={members} onAccentBg={isCeo} />
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+      {isCeo && (
+        // Desktop only: the CEO's own avatar column, mirroring the
+        // members' left column. Below lg it renders nothing at all
+        // (display:none), so no width is reserved on phones and the
+        // phone bubble cap keeps counting only the left column.
+        <div className="ml-2 hidden w-9 shrink-0 lg:block">
+          {showAvatar ? (
+            <Avatar
+              member={sender}
+              size={36}
+              onContextMenu={(e) => onAvatarMenu(e, sender)}
+              onLongPress={(x, y) => onAvatarMenu({ clientX: x, clientY: y }, sender)}
+            />
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------- media viewer ------------------------------ */
+
+function MediaViewer({
+  media,
+  onClose,
+  closing = false,
+}: {
+  media: Media;
+  onClose: () => void;
+  closing?: boolean;
+}) {
+  return (
+    <div className="fixed inset-0 z-[80] flex items-center justify-center p-4">
+      <button
+        type="button"
+        aria-label="关闭预览"
+        className={`overlay-backdrop absolute inset-0 ${closing ? "backdrop-out" : "fade-in"}`}
+        style={{ background: "rgba(0,0,0,0.82)", backgroundImage: "none" }}
+        onClick={onClose}
+      />
+      <div
+        className={`${closing ? "viewer-out" : "viewer-in"} relative flex max-h-[92dvh] w-full max-w-3xl flex-col items-center`}
+      >
+        <button
+          type="button"
+          aria-label="关闭"
+          onClick={onClose}
+          className="absolute -top-1 right-0 z-10 flex items-center justify-center rounded-full text-white"
+          style={{ width: 36, height: 36, background: "rgba(255,255,255,0.18)" }}
+        >
+          <X size={18} />
+        </button>
+        {media.kind === "image" && media.url && (
+          <img
+            src={media.url}
+            alt={media.name}
+            className="max-h-[86dvh] w-auto max-w-full rounded-xl object-contain"
+          />
+        )}
+        {media.kind === "video" && media.url && (
+          <video
+            src={media.url}
+            controls
+            autoPlay
+            playsInline
+            className="max-h-[86dvh] w-full rounded-xl"
+            style={{ background: "#000" }}
+          />
+        )}
+        {media.kind === "audio" && media.url && (
+          <div className="w-full max-w-md rounded-2xl p-5" style={{ background: "var(--surface)" }}>
+            <p className="mb-3 flex items-center gap-2 text-sm font-medium">
+              <FileText size={16} /> {media.name}
+            </p>
+            <audio src={media.url} controls autoPlay className="w-full" />
+          </div>
+        )}
+        {(media.kind === "file" || !media.url) && (
+          <div className="w-full max-w-md rounded-2xl p-5 text-center" style={{ background: "var(--surface)" }}>
+            <FileText size={36} className="mx-auto" style={{ color: "var(--accent)" }} />
+            <p className="mt-2 break-all text-sm font-medium">{media.name}</p>
+            {media.url ? (
+              <a
+                href={media.url}
+                target="_blank"
+                rel="noreferrer"
+                className="mt-4 inline-block rounded-full px-5 py-2 text-sm font-semibold text-white"
+                style={{ background: "var(--accent)", minHeight: 38 }}
+              >
+                打开文件
+              </a>
+            ) : (
+              <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
+                附件暂不可用
+              </p>
+            )}
+          </div>
+        )}
+        {media.kind !== "file" && media.url && (
+          <p className="mt-3 max-w-full truncate text-xs text-white/70">{media.name}</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* --------------------------------- sidebar -------------------------------- */
+// Sidebar rows are uniform: avatar, name + department/title, and current
+// status only. Quotas live in the member's detail sheet, so every member
+// card keeps the same height and layout.
+
+function MemberRow({
+  member,
+  onOpen,
+  onMenu,
+}: {
+  member: Member;
+  onOpen: (m: Member) => void;
+  onMenu: (
+    e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
+    m: Member,
+  ) => void;
+}) {
+  // Long press anywhere on the row (the avatar included) opens the same
+  // menu as the desktop right-click; the tap that follows a fired long
+  // press is swallowed so it doesn't also open the profile sheet.
+  const rowLongPress = useLongPress((x, y) =>
+    onMenu({ clientX: x, clientY: y }, member),
+  );
+  const { onClickCapture: _lpClickCapture, ...rowLpHandlers } = rowLongPress.handlers;
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        if (rowLongPress.consumeLongPressClick()) return;
+        onOpen(member);
+      }}
+      onContextMenu={(e) => onMenu(e, member)}
+      {...rowLpHandlers}
+      className="pressable long-press-target flex w-full items-center gap-3 px-4 py-2.5 text-left"
+      style={{ minHeight: 64 }}
+    >
+      <div className="relative shrink-0">
+        <Avatar member={member} size={44} />
+        {/* Plain solid status dot — deliberately no ring, border, or halo. */}
+        <span className="absolute -bottom-0.5 -right-0.5 flex">
+          <StatusDot status={member.status} size={11} />
+        </span>
+      </div>
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-[15px] font-semibold leading-snug">
+          {member.name}
+          <span className="ml-2 text-xs font-normal" style={{ color: "var(--dim)" }}>
+            {member.department}
+            {member.title ? ` · ${member.title}` : ""}
+          </span>
+        </p>
+        <p className="mt-0.5 truncate text-xs leading-snug" style={{ color: "var(--dim)" }}>
+          {statusText(member)}
+        </p>
+      </div>
+      <ChevronRight size={16} style={{ color: "var(--dim)" }} className="shrink-0" />
+    </button>
+  );
+}
+
+function Sidebar({
+  state,
+  onOpenMember,
+  onMemberMenu,
+  onAddMember,
+  onOpenSettings,
+  onCollapse,
+}: {
+  state: State;
+  onOpenMember: (m: Member) => void;
+  onMemberMenu: (
+    e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
+    m: Member,
+  ) => void;
+  onAddMember: () => void;
+  onOpenSettings: () => void;
+  onCollapse?: () => void;
+}) {
+  const recentTasks = state.tasks.slice(0, 6);
+  return (
+    <div className="flex h-full flex-col" style={{ background: "var(--surface)" }}>
+      <div className="flex items-center justify-between px-4 pb-1 pt-4">
+        <h2 className="text-xl font-bold">成员</h2>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onAddMember}
+            aria-label="拉入新成员"
+            title="拉入新成员"
+            className="pressable flex items-center justify-center rounded-full text-white"
+            style={{ background: "var(--accent)", width: 34, height: 34 }}
+          >
+            <UserPlus size={16} />
+          </button>
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label="设置"
+            title="设置"
+            className="pressable flex items-center justify-center rounded-full"
+            style={{ background: "var(--surface-2)", color: "var(--dim-2)", width: 34, height: 34 }}
+          >
+            <Settings size={16} />
+          </button>
+          {onCollapse && (
+            <button
+              type="button"
+              onClick={onCollapse}
+              aria-label="折叠侧边栏"
+              title="折叠侧边栏"
+              className="pressable hidden items-center justify-center rounded-full lg:flex"
+              style={{ background: "var(--surface-2)", color: "var(--dim-2)", width: 34, height: 34 }}
+            >
+              <PanelLeft size={16} />
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="no-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+        <div className="divide-y" style={{ borderColor: "var(--border)" }}>
+          {state.members.map((m) => (
+            <div key={m.id} style={{ borderColor: "var(--border)" }}>
+              <MemberRow member={m} onOpen={onOpenMember} onMenu={onMemberMenu} />
+            </div>
+          ))}
+        </div>
+        {recentTasks.length > 0 && (
+          <div className="px-4 pb-8 pt-5">
+            <h3 className="mb-2 text-sm font-semibold" style={{ color: "var(--dim-2)" }}>
+              最近任务
+            </h3>
+            <div className="space-y-2">
+              {recentTasks.map((t) => {
+                const assignee = state.members.find((m) => m.id === t.assigneeId);
+                return (
+                  <div
+                    key={t.id}
+                    className="rounded-2xl px-3 py-2.5"
+                    style={{ background: "var(--surface-2)" }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="min-w-0 flex-1 truncate text-sm font-medium">{t.title}</p>
+                      <span className="shrink-0 text-xs font-medium">
+                        <TaskStatusLabel status={t.status} />
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>
+                      {assignee ? `${assignee.name} 负责` : "待分派"} ·{" "}
+                      {new Date(t.createdAt).toLocaleDateString("zh-CN")}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------------------- sheet ---------------------------------- */
+
+function Sheet({
+  title,
+  onClose,
+  closing = false,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  closing?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center">
+      <button
+        type="button"
+        aria-label="关闭"
+        className={`overlay-backdrop absolute inset-0 ${closing ? "backdrop-out" : "fade-in"}`}
+        style={{ background: "rgba(0,0,0,0.4)", backgroundImage: "none" }}
+        onClick={onClose}
+      />
+      <div
+        className={`${closing ? "sheet-out" : "sheet-up"} relative flex max-h-[88dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-3xl sm:rounded-3xl`}
+        style={{ background: "var(--surface)" }}
+        role="dialog"
+        aria-label={title}
+      >
+        <div className="flex items-center justify-between px-5 pb-2 pt-4">
+          <h3 className="text-lg font-bold">{title}</h3>
+          <button
+            type="button"
+            aria-label="关闭面板"
+            onClick={onClose}
+            className="pressable flex items-center justify-center rounded-full"
+            style={{ background: "var(--surface-2)", width: 32, height: 32 }}
+          >
+            <X size={16} />
+          </button>
+        </div>
+        <div className="no-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-5 pb-6">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+// One body text size across every sheet: field values, textareas and
+// inputs all render at the card body size (text-sm) — nothing in a card
+// is set larger than the text around it.
+const inputCls =
+  "w-full rounded-xl px-3 py-2 text-sm outline-none transition-shadow focus:ring-2";
+const inputStyle = { background: "var(--surface-2)", color: "var(--text)" } as const;
+
+function FieldLabel({ children }: { children: ReactNode }) {
+  return (
+    <p className="mb-1 mt-4 text-xs font-medium" style={{ color: "var(--dim)" }}>
+      {children}
+    </p>
+  );
+}
+
+/* ------------------------------ member sheet ------------------------------ */
+// Every member shares one minimum profile template (employee card +
+// credential status + quotas). On top of that, the 个性化资料 block reflects
+// how this specific member is actually connected — API key recorded,
+// browser login, subscription, official logo attached or still pending.
+
+function MemberSheet({
+  member,
+  onClose,
+  closing = false,
+}: {
+  member: Member;
+  onClose: () => void;
+  closing?: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const [name, setName] = useState(member.name);
+  const [department, setDepartment] = useState(member.department);
+  const [title, setTitle] = useState(member.title);
+  const [capabilities, setCapabilities] = useState(member.capabilities);
+  const [error, setError] = useState("");
+  const [removeNotice, setRemoveNotice] = useState(false);
+  const [quotaNotice, setQuotaNotice] = useState(false);
+  const [avatarError, setAvatarError] = useState("");
+  const avatarInputRef = useRef<HTMLInputElement>(null);
+
+  const uploadAvatar = useMutation({
+    mutationFn: async (file: File) => {
+      const encoded = await fileToBase64(file);
+      return await api.setCeoAvatar({
+        file: {
+          dataBase64: encoded.dataBase64,
+          mimeType: encoded.mimeType || file.type || "application/octet-stream",
+          filename: file.name,
+        },
+      });
+    },
+    onSuccess: () => {
+      setAvatarError("");
+      queryClient.invalidateQueries({ queryKey: ["state"] });
+    },
+    onError: (e) => setAvatarError(e instanceof Error ? e.message : "头像上传失败，请重试"),
+  });
+
+  // Only the identity fields are the CEO's to edit here. 接入情况 /
+  // 接入状态 / 登录凭证 / 额度 are maintained by the GM and render
+  // read-only below.
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.updateMember({
+        id: member.id,
+        name: name.trim(),
+        department: department.trim(),
+        title: title.trim(),
+        capabilities: capabilities.trim(),
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["state"] });
+      onClose();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "保存失败，请重试"),
+  });
+
+  return (
+    <Sheet title={member.role === "ceo" ? "我的资料" : "成员资料"} onClose={onClose} closing={closing}>
+      <div className="flex items-center gap-3 pt-1">
+        <Avatar member={member} size={56} />
+        <div>
+          <p className="text-lg font-bold">{member.name}</p>
+          <p className="flex items-center gap-1.5 text-sm" style={{ color: "var(--dim)" }}>
+            <StatusDot status={member.status} />
+            {statusText(member)}
+          </p>
+        </div>
+      </div>
+
+      {member.role === "ceo" && (
+        <div className="mt-4">
+          <input
+            ref={avatarInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            aria-label="选择头像图片"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (!file) return;
+              if (!file.type.startsWith("image/")) {
+                setAvatarError("请选择图片文件作为头像");
+                return;
+              }
+              if (file.size > 30 * 1024 * 1024) {
+                setAvatarError("图片超过 30MB，暂时无法上传");
+                return;
+              }
+              uploadAvatar.mutate(file);
+            }}
+          />
+          <button
+            type="button"
+            className="flex items-center gap-1.5 rounded-full px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+            style={{ background: "var(--accent)", minHeight: 38 }}
+            disabled={uploadAvatar.isPending}
+            onClick={() => avatarInputRef.current?.click()}
+          >
+            <Upload size={15} /> {uploadAvatar.isPending ? "上传中…" : member.avatarUrl ? "更换头像" : "上传头像"}
+          </button>
+          {avatarError && (
+            <p className="mt-2 text-sm" style={{ color: "var(--red)" }}>
+              {avatarError}
+            </p>
+          )}
+        </div>
+      )}
+
+      {member.role !== "ceo" && (
+        <div className="mt-5 rounded-2xl p-3" style={{ background: "var(--surface-2)" }}>
+          <p className="flex items-center gap-1.5 text-sm font-semibold">
+            <ScrollText size={14} /> 员工卡
+          </p>
+          <dl className="mt-2 space-y-1 text-sm">
+            <div className="flex gap-2">
+              <dt className="w-10 shrink-0" style={{ color: "var(--dim)" }}>名称</dt>
+              <dd className="font-medium">{member.name}</dd>
+            </div>
+            <div className="flex gap-2">
+              <dt className="w-10 shrink-0" style={{ color: "var(--dim)" }}>部门</dt>
+              <dd>{member.department || "—"}</dd>
+            </div>
+            <div className="flex gap-2">
+              <dt className="w-10 shrink-0" style={{ color: "var(--dim)" }}>职位</dt>
+              <dd>{member.title || "—"}</dd>
+            </div>
+            <div className="flex gap-2">
+              <dt className="w-10 shrink-0" style={{ color: "var(--dim)" }}>能力</dt>
+              <dd className="leading-relaxed">{member.capabilities || "—"}</dd>
+            </div>
+          </dl>
+        </div>
+      )}
+
+      <div className="mt-5 rounded-2xl p-3" style={{ background: "var(--surface-2)" }}>
+        <p className="flex items-center gap-1.5 text-sm font-semibold">
+          <KeyRound size={14} /> 个性化资料
+        </p>
+        <dl className="mt-2 space-y-1.5 text-sm">
+          <div className="flex gap-2">
+            <dt className="w-16 shrink-0" style={{ color: "var(--dim)" }}>接入情况</dt>
+            <dd className="leading-relaxed">{member.profileNote || "待完善"}</dd>
+          </div>
+          <div className="flex gap-2">
+            <dt className="w-16 shrink-0" style={{ color: "var(--dim)" }}>接入状态</dt>
+            <dd className="flex items-center gap-1.5">
+              <StatusDot status={member.status} />
+              {statusText(member)}
+            </dd>
+          </div>
+          <div className="flex gap-2">
+            <dt className="w-16 shrink-0" style={{ color: "var(--dim)" }}>登录凭证</dt>
+            <dd>
+              {member.credentialStatus === "saved" ? "已保存至安全凭证库" : "未配置"}
+              {member.credentialNote ? (
+                <span style={{ color: "var(--dim)" }}> · {member.credentialNote}</span>
+              ) : null}
+            </dd>
+          </div>
+          <div className="flex gap-2">
+            <dt className="w-16 shrink-0" style={{ color: "var(--dim)" }}>专属头像</dt>
+            <dd>
+              {member.role === "ceo"
+                ? member.avatarUrl
+                  ? "已上传本人头像"
+                  : "由本人上传设置（当前为占位头像）"
+                : member.avatarKey
+                  ? "平台官方 logo"
+                  : "待接入平台官方 logo（当前为占位头像）"}
+            </dd>
+          </div>
+        </dl>
+      </div>
+
+      {member.role !== "ceo" && (
+        <div className="mt-5 rounded-2xl p-3" style={{ background: "var(--surface-2)" }}>
+          <div className="flex items-center justify-between">
+            <p className="flex items-center gap-1.5 text-sm font-semibold">
+              <Coins size={14} /> 额度
+            </p>
+            <button
+              type="button"
+              className="flex items-center gap-1 rounded-full px-2.5 py-1 text-sm font-medium"
+              style={{ color: "var(--accent)", background: "var(--surface)", minHeight: 30 }}
+              onClick={() => setQuotaNotice(true)}
+            >
+              <RefreshCw size={13} /> 更新
+            </button>
+          </div>
+          <div className="mt-2.5 space-y-3">
+            {member.quotas.length === 0 && (
+              <p className="text-sm" style={{ color: "var(--dim)" }}>
+                还没有额度记录，由总经理维护录入。
+              </p>
+            )}
+            {member.quotas.map((q) => (
+              <QuotaBar key={q.id} quota={q} />
+            ))}
+          </div>
+          {quotaNotice && (
+            <p className="fade-in mt-2.5 flex items-center gap-1.5 text-sm" style={{ color: "var(--dim-2)" }}>
+              <Info size={13} className="shrink-0" /> 额度由总经理维护更新
+            </p>
+          )}
+        </div>
+      )}
+
+      <FieldLabel>名称</FieldLabel>
+      <input
+        {...FIELDS.updateMember.name}
+        aria-label="成员名称"
+        className={inputCls}
+        style={inputStyle}
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+      />
+      {member.role !== "ceo" && (
+        <>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <FieldLabel>部门</FieldLabel>
+              <input
+                {...FIELDS.updateMember.department}
+                aria-label="部门"
+                className={inputCls}
+                style={inputStyle}
+                value={department}
+                onChange={(e) => setDepartment(e.target.value)}
+              />
+            </div>
+            <div>
+              <FieldLabel>职位</FieldLabel>
+              <input
+                {...FIELDS.updateMember.title}
+                aria-label="职位"
+                className={inputCls}
+                style={inputStyle}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+              />
+            </div>
+          </div>
+          <FieldLabel>能力说明（总经理按此分派任务）</FieldLabel>
+          <textarea
+            {...FIELDS.updateMember.capabilities}
+            aria-label="能力说明"
+            className={inputCls}
+            style={inputStyle}
+            rows={3}
+            value={capabilities}
+            onChange={(e) => setCapabilities(e.target.value)}
+          />
+        </>
+      )}
+
+      {error && (
+        <p className="mt-3 text-sm" style={{ color: "var(--red)" }}>
+          {error}
+        </p>
+      )}
+      <button
+        type="button"
+        className="mt-5 w-full rounded-full py-2.5 text-base font-semibold text-white disabled:opacity-50"
+        style={{ background: "var(--accent)", minHeight: 48 }}
+        disabled={save.isPending || !name.trim()}
+        onClick={() => {
+          if (!name.trim()) {
+            setError("名称不能为空");
+            return;
+          }
+          save.mutate();
+        }}
+      >
+        {save.isPending ? "保存中…" : "保存"}
+      </button>
+      {member.role === "tool" && (
+        <>
+          <button
+            type="button"
+            className="mt-3 w-full py-2 text-sm font-medium"
+            style={{ color: "var(--red)" }}
+            onClick={() => setRemoveNotice(true)}
+          >
+            移出群聊
+          </button>
+          {removeNotice && (
+            <p className="fade-in mt-1 flex items-center justify-center gap-1.5 text-center text-sm" style={{ color: "var(--dim-2)" }}>
+              <Info size={13} className="shrink-0" /> 移除成员请联系总经理办理
+            </p>
+          )}
+        </>
+      )}
+    </Sheet>
+  );
+}
+
+/* ----------------------------- add member sheet ---------------------------- */
+// Inviting a member is the GM's job: it configures the platform, fills
+// in the employee card, and pulls the member in through the addMember
+// action. The in-app sheet therefore only explains that — there is no
+// self-service configuration form here anymore.
+
+function AddMemberSheet({ onClose, closing = false }: { onClose: () => void; closing?: boolean }) {
+  return (
+    <Sheet title="拉入新成员" onClose={onClose} closing={closing}>
+      <div className="flex flex-col items-center px-2 pb-2 pt-4 text-center">
+        <span
+          className="flex items-center justify-center rounded-full"
+          style={{ width: 56, height: 56, background: "var(--surface-2)", color: "var(--accent)" }}
+        >
+          <UserPlus size={26} />
+        </span>
+        <p className="mt-4 max-w-xs text-sm leading-relaxed" style={{ color: "var(--dim-2)" }}>
+          邀请新成员请与总经理对话，由总经理完成配置后拉入群。
+        </p>
+        <p className="mt-2 max-w-xs text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+          在群里告诉总经理想接入的平台或工具即可，总经理会为它建好员工卡、接入方式与额度记录，再把它拉进群聊。
+        </p>
+        <button
+          type="button"
+          className="mt-6 w-full rounded-full py-2.5 text-sm font-semibold text-white"
+          style={{ background: "var(--accent)", minHeight: 44 }}
+          onClick={onClose}
+        >
+          知道了
+        </button>
+      </div>
+    </Sheet>
+  );
+}
+
+/* ------------------------------ settings sheet ----------------------------- */
+
+function SettingsSheet({
+  state,
+  onClose,
+  closing = false,
+}: {
+  state: State;
+  onClose: () => void;
+  closing?: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const [discipline, setDiscipline] = useState(state.discipline);
+  const [commands, setCommands] = useState<Command[]>(state.commands);
+  const [patrol, setPatrol] = useState(String(state.patrolIntervalSecs));
+  const [patrolError, setPatrolError] = useState("");
+  const [error, setError] = useState("");
+
+  const patrolValue = Number(patrol);
+  const patrolValid =
+    patrol.trim() !== "" && Number.isInteger(patrolValue) && patrolValue >= 1 && patrolValue <= 86400;
+
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.updateSettings({
+        discipline: discipline.trim(),
+        commands,
+        patrolIntervalSecs: patrolValue,
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["state"] });
+      onClose();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "保存失败，请重试"),
+  });
+
+  return (
+    <Sheet title="设置" onClose={onClose} closing={closing}>
+      <p className="flex items-center gap-1.5 text-sm font-semibold">
+        <ScrollText size={14} /> 中转纪律
+      </p>
+      <textarea
+        {...FIELDS.updateSettings.discipline}
+        aria-label="中转纪律"
+        className={`${inputCls} mt-2 leading-relaxed`}
+        style={inputStyle}
+        rows={11}
+        value={discipline}
+        onChange={(e) => setDiscipline(e.target.value)}
+      />
+      <p className="mb-1 mt-6 flex items-center gap-1.5 text-sm font-semibold">
+        <MessagesSquare size={14} /> 成员口令集
+      </p>
+      {/* One quiet card, hairline-divided rows: an icon, the command
+          token and its name on one line, the editable description as
+          secondary gray text below — no white blocks inside the card. */}
+      <div className="rounded-2xl px-3.5" style={{ background: "var(--surface-2)" }}>
+        {commands.map((c, i) => {
+          const Icon =
+            c.kind === "question"
+              ? CircleHelp
+              : c.kind === "progress"
+                ? TrendingUp
+                : c.kind === "result"
+                  ? CircleCheck
+                  : c.kind === "blocked"
+                    ? Ban
+                    : c.token.includes("@")
+                      ? AtSign
+                      : MessageCircle;
+          return (
+            <div
+              key={c.token}
+              className="py-3"
+              style={i > 0 ? { borderTop: "1px solid var(--border)" } : undefined}
+            >
+              <div className="flex items-center gap-2">
+                <Icon size={15} style={{ color: "var(--accent)" }} className="shrink-0" />
+                <span className="text-sm font-semibold" style={{ color: "var(--accent)" }}>
+                  {c.token}
+                </span>
+                <span className="text-sm font-medium">{c.name}</span>
+              </div>
+              <input
+                aria-label={`${c.name}口令说明`}
+                className="mt-1 w-full bg-transparent text-sm outline-none"
+                style={{ color: "var(--dim-2)", paddingLeft: 23 }}
+                value={c.description}
+                onChange={(e) =>
+                  setCommands((prev) =>
+                    prev.map((p, j) => (j === i ? { ...p, description: e.target.value } : p)),
+                  )
+                }
+              />
+            </div>
+          );
+        })}
+      </div>
+      <p className="mb-1 mt-6 flex items-center gap-1.5 text-sm font-semibold">巡查间隔</p>
+      <div className="flex items-center gap-2">
+        <input
+          {...FIELDS.updateSettings.patrolIntervalSecs}
+          type="number"
+          inputMode="numeric"
+          aria-label="巡查间隔（秒）"
+          className="w-28 rounded-xl px-3 py-2 text-sm outline-none"
+          style={inputStyle}
+          value={patrol}
+          onChange={(e) => {
+            setPatrol(e.target.value);
+            setPatrolError("");
+          }}
+        />
+        <span className="text-sm" style={{ color: "var(--dim-2)" }}>
+          秒
+        </span>
+        <div className="ml-1 flex flex-wrap gap-1.5">
+          {[5, 10, 30, 60, 300].map((s) => (
+            <button
+              key={s}
+              type="button"
+              aria-label={`巡查间隔 ${s} 秒`}
+              aria-pressed={patrolValid && patrolValue === s}
+              className="pressable rounded-full px-3 py-1.5 text-sm font-medium"
+              style={{
+                background: patrolValid && patrolValue === s ? "var(--accent)" : "var(--surface-2)",
+                color: patrolValid && patrolValue === s ? "#fff" : "var(--text)",
+                minHeight: 32,
+              }}
+              onClick={() => {
+                setPatrol(String(s));
+                setPatrolError("");
+              }}
+            >
+              {s} 秒
+            </button>
+          ))}
+        </div>
+      </div>
+      <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+        巡查每隔该秒数检查一次群里有没有 CEO 的新消息，有就唤醒总经理处理。间隔可低至 1
+        秒（仅在输入框里填写），但尽量不要低于 5 秒——过于频繁的巡查会增加总经理的处理负担。
+      </p>
+      {patrolError && (
+        <p className="mt-2 text-sm" style={{ color: "var(--red)" }}>
+          {patrolError}
+        </p>
+      )}
+      {error && (
+        <p className="mt-3 text-sm" style={{ color: "var(--red)" }}>
+          {error}
+        </p>
+      )}
+      <button
+        type="button"
+        className="mt-5 w-full rounded-full py-2.5 text-base font-semibold text-white disabled:opacity-50"
+        style={{ background: "var(--accent)", minHeight: 48 }}
+        disabled={save.isPending || !discipline.trim()}
+        onClick={() => {
+          if (!discipline.trim()) {
+            setError("中转纪律不能为空");
+            return;
+          }
+          if (!patrolValid) {
+            setPatrolError("巡查间隔需为不小于 1 秒的整数（秒）");
+            return;
+          }
+          save.mutate();
+        }}
+      >
+        {save.isPending ? "保存中…" : "保存设置"}
+      </button>
+    </Sheet>
+  );
+}
+
+/* ---------------------------------- app ----------------------------------- */
+
+type PendingFile = { file: File; previewUrl: string; kind: Media["kind"] };
+
+type SendVars = {
+  body: string;
+  replyToId?: number;
+  files?: PendingFile[];
+  quoteSnapshot?: Message | null;
+  mentions?: { all: boolean; ids: number[] };
+};
+
+/** One row of the composer's @ picker: a member, or 所有人 (id null). */
+type AtCandidate = { id: number | null; name: string; member: Member | null };
+
+/**
+ * Finds an in-progress @ mention at the cursor: an "@" at the very start
+ * of the text or right after whitespace, with no whitespace between it
+ * and the cursor. Deleting the "@" (or typing a space) ends the mention,
+ * which is what closes the picker — the mature-IM convention.
+ */
+function detectMention(text: string, cursor: number): { start: number; query: string } | null {
+  let i = cursor - 1;
+  while (i >= 0) {
+    const ch = text.charAt(i);
+    if (ch === "@") {
+      if (i === 0 || /\s/.test(text.charAt(i - 1))) {
+        return { start: i, query: text.slice(i + 1, cursor) };
+      }
+      return null;
+    }
+    if (/\s/.test(ch)) return null;
+    i -= 1;
+  }
+  return null;
+}
+
+export function App() {
+  const queryClient = useQueryClient();
+  const state = useQuery({
+    queryKey: ["state"],
+    queryFn: () => api.getState({}),
+    refetchInterval: 5000,
+  });
+  
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [quote, setQuote] = useState<Message | null>(null);
+  const [pendings, setPendings] = useState<PendingFile[]>([]);
+  const [sendError, setSendError] = useState("");
+  const [menu, setMenu] = useState<MenuState>(null);
+  const [viewer, setViewer] = useState<Media | null>(null);
+  const [flashId, setFlashId] = useState<number | null>(null);
+  const [memberSheet, setMemberSheet] = useState<Member | null>(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // GM-handled operations the CEO taps in the UI (removing a member)
+  // surface as this notice sheet instead of executing — the action
+  // itself stays available to the GM.
+  const [gmNotice, setGmNotice] = useState<string | null>(null);
+  // Brief confirmation pill for clipboard results （已复制 / 复制失败）.
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const showToast = useCallback((text: string) => {
+    setToast(text);
+    if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 1800);
+  }, []);
+  // Typing signals whose rhythm has retired (more than 3 stop-resume
+  // cycles) never show again.
+  const [retiredTyping, setRetiredTyping] = useState<ReadonlySet<number>>(new Set());
+  const retireTyping = useCallback((id: number) => {
+    setRetiredTyping((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+  /* --------------------------- @ mention picker -------------------------- */
+  const [atPopup, setAtPopup] = useState<{ start: number; query: string } | null>(null);
+  const [atIndex, setAtIndex] = useState(0);
+  // Picker selections, kept so the sent message can record exactly who
+  // was mentioned as data (a pick counts only while its "@名称 " token is
+  // still present in the final body).
+  const [atPicks, setAtPicks] = useState<{ id: number | null; token: string }[]>([]);
+  const [fadeTop, setFadeTop] = useState(false);
+  const [fadeBottom, setFadeBottom] = useState(false);
+  // The @ picker's own edge fades: same no-scrollbar + gradient-mask
+  // treatment as the main chat stream, driven by the list's scroll
+  // position (see updateAtFades below).
+  const [atFadeTop, setAtFadeTop] = useState(false);
+  const [atFadeBottom, setAtFadeBottom] = useState(false);
+  const atListRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  // Previous stream offsets per row key, for the task-card FLIP glide.
+  const rowPosRef = useRef(new Map<number, number>());
+  // Stable row identity across the optimistic → confirmed swap: when a
+  // send succeeds, each confirmed message id is mapped to the temporary
+  // id its optimistic row was rendered with, and the stream keeps using
+  // that temporary id as the row's key. The row is therefore reconciled
+  // in place — never remounted — so its entrance animation does not
+  // replay and its media keeps the size it already measured. Without
+  // this, every sent message visibly blinked (unmount at the temp id,
+  // remount + bubble-in replay at the real id).
+  const rowKeyByIdRef = useRef(new Map<number, number>());
+  // Monotonic source of optimistic temp ids (negative, never colliding
+  // with real ids or with each other).
+  const tempSeqRef = useRef(0);
+  // Row keys that have already had their one entrance animation. A row
+  // animates in exactly once per identity; any later remount of the
+  // same row (list churn, cap changes) renders it settled.
+  const enteredKeysRef = useRef(new Set<number>());
+  // The stream's row-order signature at the last commit. The FLIP glide
+  // runs only when the ORDER actually changed (a task card re-sorting
+  // to the newest end) — a pure height change above a row (a media box
+  // settling to its natural ratio, a name line toggling) must move the
+  // rows below instantly with normal reflow, never glide them.
+  const orderSigRef = useRef("");
+  // While a FLIP glide is running, scroll corrections land instantly so
+  // the viewport settles first and the glide plays inside a stable
+  // viewport, instead of a smooth scroll and the glide fighting.
+  const glideUntilRef = useRef(0);
+  // False until the stream has been positioned at the bottom once
+  // since mount. That first positioning is always instant — a smooth
+  // scroll on mount/recovery starts at scrollTop 0 and visibly sweeps
+  // the whole history down to the newest message.
+  const scrollSettledRef = useRef(false);
+  const typingKeyRef = useRef("");
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const lastSeenRef = useRef<number | null>(null);
+  /* ---------------------- overlay close-with-fade ---------------------- */
+  // Every popup (context menu, sheets, media viewer) closes through
+  // beginClose: the overlay enters the closing set — its backdrop and
+  // panel switch to their fade-out animations — and only unmounts
+  // ~200ms later, so every close path (backdrop click, item select,
+  // ESC) fades out just like it faded in. Opening an overlay bumps its
+  // generation and cancels any in-flight close, so a reopened overlay is
+  // never unmounted by a stale timer.
+  const CLOSE_FADE_MS = 200;
+  const [closingOverlays, setClosingOverlays] = useState<ReadonlySet<string>>(new Set());
+  const overlayGenRef = useRef(new Map<string, number>());
+  const overlayTimerRef = useRef(new Map<string, number>());
+
+  const bumpOverlay = useCallback((key: string) => {
+    overlayGenRef.current.set(key, (overlayGenRef.current.get(key) ?? 0) + 1);
+    const t = overlayTimerRef.current.get(key);
+    if (t != null) {
+      window.clearTimeout(t);
+      overlayTimerRef.current.delete(key);
+    }
+    setClosingOverlays((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  }, []);
+
+  const beginClose = useCallback((key: string, close: () => void) => {
+    const gen = overlayGenRef.current.get(key) ?? 0;
+    setClosingOverlays((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+    const old = overlayTimerRef.current.get(key);
+    if (old != null) window.clearTimeout(old);
+    overlayTimerRef.current.set(
+      key,
+      window.setTimeout(() => {
+        overlayTimerRef.current.delete(key);
+        if ((overlayGenRef.current.get(key) ?? 0) === gen) close();
+        setClosingOverlays((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }, CLOSE_FADE_MS),
+    );
+  }, []);
+
+  const closeMenu = useCallback(() => beginClose("menu", () => setMenu(null)), [beginClose]);
+  const closeViewer = useCallback(() => beginClose("viewer", () => setViewer(null)), [beginClose]);
+  const closeMemberSheet = useCallback(
+    () => beginClose("member", () => setMemberSheet(null)),
+    [beginClose],
+  );
+  const closeAddSheet = useCallback(() => beginClose("add", () => setAddOpen(false)), [beginClose]);
+  const closeSettingsSheet = useCallback(
+    () => beginClose("settings", () => setSettingsOpen(false)),
+    [beginClose],
+  );
+  const closeGmNotice = useCallback(
+    () => beginClose("gmnotice", () => setGmNotice(null)),
+    [beginClose],
+  );
+
+  const showMenu = useCallback(
+    (m: NonNullable<MenuState>) => {
+      bumpOverlay("menu");
+      setMenu(m);
+    },
+    [bumpOverlay],
+  );
+  const showViewer = useCallback(
+    (media: Media) => {
+      bumpOverlay("viewer");
+      setViewer(media);
+    },
+    [bumpOverlay],
+  );
+  const showMemberSheet = useCallback(
+    (m: Member) => {
+      bumpOverlay("member");
+      setMemberSheet(m);
+    },
+    [bumpOverlay],
+  );
+  const showGmNotice = useCallback(
+    (text: string) => {
+      bumpOverlay("gmnotice");
+      setGmNotice(text);
+    },
+    [bumpOverlay],
+  );
+  /* ------------------------- mobile sidebar drawer ------------------------ */
+  // Below lg the sidebar lives in a right-side drawer. A left swipe on the
+  // message area drags it in behind the finger; releasing past the travel
+  // threshold opens it, otherwise it springs back. A right swipe on the
+  // drawer or its backdrop — or a tap on the backdrop — closes it. Desktop
+  // keeps the pinned, collapsible sidebar and never sees the drawer.
+  const drawerW = Math.min(
+    320,
+    Math.round((typeof window !== "undefined" ? window.innerWidth : 390) * 0.86),
+  );
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  // Stays true for one slide-out transition after the drawer closes, so
+  // the backdrop/panel fade-and-slide-out is actually visible instead of
+  // being cut off by the container's visibility switch.
+  const [drawerClosing, setDrawerClosing] = useState(false);
+  const drawerTimerRef = useRef<number | null>(null);
+  const [drawerDrag, setDrawerDrag] = useState<number | null>(null);
+
+  const openDrawer = useCallback(() => {
+    if (drawerTimerRef.current != null) {
+      window.clearTimeout(drawerTimerRef.current);
+      drawerTimerRef.current = null;
+    }
+    setDrawerClosing(false);
+    setDrawerOpen(true);
+  }, []);
+
+  const closeDrawer = useCallback(() => {
+    setDrawerOpen(false);
+    setDrawerClosing(true);
+    if (drawerTimerRef.current != null) window.clearTimeout(drawerTimerRef.current);
+    drawerTimerRef.current = window.setTimeout(() => {
+      drawerTimerRef.current = null;
+      setDrawerClosing(false);
+    }, 300);
+  }, []);
+  const gestureRef = useRef<{
+    startX: number;
+    startY: number;
+    closing: boolean;
+    active: boolean;
+  } | null>(null);
+  const dragRef = useRef<number | null>(null);
+
+  const setDrag = (v: number | null) => {
+    dragRef.current = v;
+    setDrawerDrag(v);
+  };
+
+  const onSwipeStart = (e: RTouchEvent) => {
+    if (typeof window !== "undefined" && window.innerWidth >= 1024) return;
+    const t = e.touches[0];
+    if (!t) return;
+    gestureRef.current = {
+      startX: t.clientX,
+      startY: t.clientY,
+      closing: drawerOpen,
+      active: false,
+    };
+  };
+  const onSwipeMove = (e: RTouchEvent) => {
+    const g = gestureRef.current;
+    const t = e.touches[0];
+    if (!g || !t) return;
+    const dx = t.clientX - g.startX;
+    const dy = t.clientY - g.startY;
+    if (!g.active) {
+      // Only a clearly horizontal drag engages the drawer; vertical
+      // movement stays with the message list's own scrolling.
+      if (Math.abs(dx) < 10 || Math.abs(dx) <= Math.abs(dy) * 1.2) return;
+      if (!g.closing && dx > 0) return;
+      if (g.closing && dx < 0) return;
+      g.active = true;
+    }
+    const next = g.closing ? dx : drawerW + dx;
+    setDrag(Math.max(0, Math.min(drawerW, next)));
+  };
+  const onSwipeEnd = () => {
+    const g = gestureRef.current;
+    gestureRef.current = null;
+    const drag = dragRef.current;
+    setDrag(null);
+    if (!g || !g.active || drag == null) return;
+    // Release threshold: 70px of travel decides open vs. spring-back.
+    const shouldOpen = g.closing ? drag <= 70 : drag <= drawerW - 70;
+    if (shouldOpen) openDrawer();
+    else closeDrawer();
+  };
+
+
+  const data = state.data;
+  const ceo = data?.members.find((m) => m.role === "ceo");
+
+  /* ---------------------------- @ mention picker ---------------------------- */
+
+  const atCandidates: AtCandidate[] = (() => {
+    if (!atPopup) return [];
+    const q = atPopup.query.trim().toLowerCase();
+    const list: AtCandidate[] = [];
+    if (q === "" || "所有人".includes(q)) list.push({ id: null, name: "所有人", member: null });
+    for (const m of data?.members ?? []) {
+      if (q === "" || m.name.toLowerCase().includes(q)) {
+        list.push({ id: m.id, name: m.name, member: m });
+      }
+    }
+    return list;
+  })();
+  const atOpen = atPopup != null && atCandidates.length > 0;
+
+  // Recomputes the @ picker's top/bottom gradient masks from the list's
+  // live scroll position: a mask shows only while more rows are hidden
+  // on that side, and disappears at the very top / bottom edge.
+  const updateAtFades = useCallback(() => {
+    const el = atListRef.current;
+    if (!el) return;
+    setAtFadeTop(el.scrollTop > 4);
+    setAtFadeBottom(el.scrollHeight - el.scrollTop - el.clientHeight > 4);
+  }, []);
+
+  // Refresh the masks whenever the picker (re)opens or the filtered
+  // candidate set changes size — the list remounts at scrollTop 0, but
+  // whether a bottom mask is needed depends on the new content height.
+  useEffect(() => {
+    if (!atOpen) return;
+    const raf = requestAnimationFrame(updateAtFades);
+    return () => cancelAnimationFrame(raf);
+  }, [atOpen, atCandidates.length, updateAtFades]);
+
+  // Keyboard ↑↓ moves the highlight; scroll the highlighted row into
+  // view inside the list (without scrolling the page) and refresh the
+  // masks for the new position.
+  useEffect(() => {
+    if (!atOpen) return;
+    const list = atListRef.current;
+    const row = list?.querySelector<HTMLElement>(`[data-at-index="${atIndex}"]`);
+    if (list && row) {
+      const listRect = list.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      if (rowRect.top < listRect.top) {
+        list.scrollTop -= listRect.top - rowRect.top;
+      } else if (rowRect.bottom > listRect.bottom) {
+        list.scrollTop += rowRect.bottom - listRect.bottom;
+      }
+    }
+    updateAtFades();
+  }, [atIndex, atOpen, updateAtFades]);
+
+  const autosizeComposer = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight + 2, 300)}px`;
+  }, []);
+
+  const syncAtPopup = (text: string, cursor: number | null) => {
+    if (cursor == null) {
+      setAtPopup(null);
+      return;
+    }
+    const found = detectMention(text, cursor);
+    setAtPopup(found);
+    if (found) setAtIndex(0);
+  };
+
+  const selectAtCandidate = (c: AtCandidate) => {
+    if (!atPopup) return;
+    const cursor = textareaRef.current?.selectionStart ?? draft.length;
+    const token = `@${c.name} `;
+    const next = draft.slice(0, atPopup.start) + token + draft.slice(cursor);
+    const pos = atPopup.start + token.length;
+    setDraft(next);
+    setAtPicks((prev) => [...prev, { id: c.id, token }]);
+    setAtPopup(null);
+    setAtIndex(0);
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      ta.focus();
+      ta.setSelectionRange(pos, pos);
+      autosizeComposer();
+    });
+  };
+
+  /* ------------------------------- send flow ------------------------------- */
+
+  const send = useMutation({
+    mutationFn: async (vars: SendVars) => {
+      const attachments: { dataBase64: string; mimeType: string; filename: string }[] = [];
+      for (const p of vars.files ?? []) {
+        const encoded = await fileToBase64(p.file);
+        attachments.push({
+          dataBase64: encoded.dataBase64,
+          mimeType: encoded.mimeType || p.file.type || "application/octet-stream",
+          filename: p.file.name,
+        });
+      }
+      return await api.sendMessage({
+        body: vars.body,
+        ...(vars.replyToId ? { replyToId: vars.replyToId } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
+        ...(vars.mentions ? { mentions: vars.mentions } : {}),
+      });
+    },
+    onMutate: async (vars) => {
+      setSendError("");
+      await queryClient.cancelQueries({ queryKey: ["state"] });
+      const prev = queryClient.getQueryData<State>(["state"]);
+      if (prev && ceo) {
+        const files = vars.files ?? [];
+        const replyTo: Message["replyTo"] =
+          vars.quoteSnapshot?.replyTo ??
+          (vars.quoteSnapshot
+            ? {
+                id: vars.quoteSnapshot.id,
+                senderName:
+                  prev.members.find((m) => m.id === vars.quoteSnapshot!.senderId)?.name ?? "成员",
+                snippet: vars.quoteSnapshot.body.slice(0, 60) || vars.quoteSnapshot.media?.name || "",
+              }
+            : null);
+        // The optimistic rows mirror the server's storage shape exactly
+        // — the text as its own row first, then one media row per
+        // attachment — so the confirmed data swaps in without the layout
+        // reshaping (previously the first attachment rode inside the
+        // text row and jumped out into its own row on confirmation).
+        const tempIds: number[] = [];
+        const optimistic: Message[] = [];
+        const pushTemp = (row: Omit<Message, "id" | "createdAt">) => {
+          tempSeqRef.current -= 1;
+          tempIds.push(tempSeqRef.current);
+          optimistic.push({
+            ...row,
+            id: tempSeqRef.current,
+            createdAt: new Date().toISOString(),
+          });
+        };
+        if (vars.body) {
+          pushTemp({
+            senderId: ceo.id,
+            kind: "chat",
+            body: vars.body,
+            mentions: vars.mentions ?? { all: false, ids: [] },
+            taskId: null,
+            media: null,
+            replyTo,
+          });
+        }
+        files.forEach((p, i) => {
+          pushTemp({
+            senderId: ceo.id,
+            kind: "chat",
+            body: "",
+            mentions: { all: false, ids: [] },
+            taskId: null,
+            media: { kind: p.kind, name: p.file.name, mime: p.file.type, url: p.previewUrl },
+            replyTo: !vars.body && i === 0 ? replyTo : null,
+          });
+        });
+        queryClient.setQueryData<State>(["state"], {
+          ...prev,
+          messages: [...prev.messages, ...optimistic],
+        });
+        return { prev, tempIds };
+      }
+      return { prev, tempIds: [] as number[] };
+    },
+    onSuccess: (result, _vars, context) => {
+      // Map each confirmed id onto the temp id its optimistic row used,
+      // so the stream keeps rendering those rows under the temp key and
+      // React reconciles them in place (see rowKeyByIdRef).
+      if (context?.tempIds) {
+        result.messageIds.forEach((realId, i) => {
+          const tempId = context.tempIds[i];
+          if (tempId != null) rowKeyByIdRef.current.set(realId, tempId);
+        });
+      }
+    },
+    onError: (e, _vars, context) => {
+      if (context?.prev) queryClient.setQueryData(["state"], context.prev);
+      setSendError(e instanceof Error ? e.message : "发送失败，请重试");
+    },
+    onSettled: (_res, _err, vars) => {
+      for (const p of vars.files ?? []) URL.revokeObjectURL(p.previewUrl);
+      queryClient.invalidateQueries({ queryKey: ["state"] });
+    },
+  });
+
+  const submit = (e?: FormEvent) => {
+    e?.preventDefault();
+    const body = draft.trim();
+    if ((!body && pendings.length === 0) || send.isPending) return;
+    playSendSound();
+    // Mentions go out as data, not just "@名称" text: picker selections
+    // whose token survived editing, merged with a plain body scan (which
+    // also catches mentions typed fully by hand and @所有人).
+    const mentionIds = new Set<number>();
+    let mentionAll = body.includes("@所有人");
+    for (const p of atPicks) {
+      if (!body.includes(p.token.trim())) continue;
+      if (p.id == null) mentionAll = true;
+      else mentionIds.add(p.id);
+    }
+    if (data) {
+      for (const m of data.members) {
+        if (body.includes(`@${m.name}`)) mentionIds.add(m.id);
+      }
+    }
+    const mentions = { all: mentionAll, ids: [...mentionIds] };
+    const vars: SendVars = {
+      body,
+      ...(quote ? { replyToId: quote.id, quoteSnapshot: quote } : {}),
+      ...(pendings.length > 0 ? { files: pendings } : {}),
+      ...(mentions.all || mentions.ids.length > 0 ? { mentions } : {}),
+    };
+    setDraft("");
+    setQuote(null);
+    setPendings([]);
+    setAtPicks([]);
+    setAtPopup(null);
+    if (textareaRef.current) textareaRef.current.style.height = "auto";
+    send.mutate(vars);
+  };
+
+  const pickFiles = (files: File[]) => {
+    const accepted: PendingFile[] = [];
+    for (const file of files) {
+      if (file.size > 30 * 1024 * 1024) {
+        setSendError(`「${file.name}」超过 30MB，暂时无法发送`);
+        continue;
+      }
+      accepted.push({ file, previewUrl: URL.createObjectURL(file), kind: mediaKindOf(file) });
+    }
+    if (accepted.length > 0) {
+      setSendError("");
+      setPendings((prev) => [...prev, ...accepted].slice(0, 9));
+    }
+    textareaRef.current?.focus();
+  };
+
+  const removePending = (index: number) => {
+    setPendings((prev) => {
+      const target = prev[index];
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((_, i) => i !== index);
+    });
+  };
+
+  /* ------------------------------ side effects ----------------------------- */
+
+  // Unlock the audio context on the first gesture so message sounds can play.
+  useEffect(() => {
+    const unlock = () => ensureAudio();
+    window.addEventListener("pointerdown", unlock, { once: true });
+    return () => window.removeEventListener("pointerdown", unlock);
+  }, []);
+
+  // Receive sound: a genuinely new latest message from someone else.
+  useEffect(() => {
+    if (!data) return;
+    const last = data.messages[data.messages.length - 1];
+    if (!last) return;
+    if (lastSeenRef.current === null) {
+      lastSeenRef.current = last.id;
+      return;
+    }
+    if (last.id > lastSeenRef.current) {
+      lastSeenRef.current = last.id;
+      if (ceo && last.senderId !== ceo.id) playReceiveSound();
+    }
+  }, [data, ceo]);
+
+  // The scroll-to-bottom trigger is the last row's STABLE key: the
+  // optimistic → confirmed swap keeps the key, so confirming a sent
+  // message does not restart a smooth scroll that is already under way
+  // (the old id-based trigger fired twice per send — once for the temp
+  // id, once for the real id — and the second scroll visibly stuttered
+  // the stream mid-animation).
+  const lastMessage = data?.messages[data.messages.length - 1];
+  const lastRowKey = lastMessage
+    ? (rowKeyByIdRef.current.get(lastMessage.id) ?? lastMessage.id)
+    : undefined;
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (!scrollSettledRef.current) {
+      // First positioning after mount (or after any remount of the
+      // stream): land on the newest message instantly. A smooth scroll
+      // here is the visible "jump to top, then scroll all the way
+      // down" sweep.
+      scrollSettledRef.current = true;
+      el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
+      return;
+    }
+    // Keep the user's reading anchor: stick to the bottom only when
+    // they are already near it, or when the newest row is the CEO's
+    // own just-sent message. A background arrival (poll refresh, a
+    // member's post, a card re-sort) never yanks a user who scrolled
+    // up to read history.
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
+    const ownLast = lastMessage != null && ceo != null && lastMessage.senderId === ceo.id;
+    if (!nearBottom && !ownLast) return;
+    // While a task-card glide is running, settle the viewport instantly
+    // first and let the glide play inside it — never scroll and glide
+    // against each other in the same frames.
+    const gliding = Date.now() < glideUntilRef.current;
+    el.scrollTo({ top: el.scrollHeight, behavior: gliding ? "auto" : "smooth" });
+  }, [lastRowKey]);
+
+  // Record every rendered row key as "entered" after the commit, so its
+  // entrance animation can never replay on a later remount.
+  useEffect(() => {
+    if (!data) return;
+    for (const m of data.messages) {
+      enteredKeysRef.current.add(rowKeyByIdRef.current.get(m.id) ?? m.id);
+    }
+  }, [data]);
+
+  /* ------------------------- task card FLIP glide ------------------------ */
+  // When a task's status changes, the server re-sorts its card message
+  // to the newest end of the stream with a fresh display time. FLIP
+  // turns that reorder into a smooth, non-linear glide: a row that
+  // actually moved is first painted at its previous offset, then
+  // transitioned to its real one. Rows that did not move are untouched.
+  // The glide pass runs ONLY when the row order changed: position
+  // bookkeeping below refreshes on every commit, but applying glides
+  // to rows merely pushed by a height change above them (a media box
+  // settling, a name line toggling) made whole columns shimmer after
+  // every new message — those rows now follow plain instant reflow.
+  useLayoutEffect(() => {
+    const container = scrollRef.current;
+    if (!container) return;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const rows = container.querySelectorAll<HTMLElement>("[data-row-id]");
+    const sig = Array.from(rows, (el) => el.dataset.rowId ?? "").join(",");
+    const orderChanged = sig !== orderSigRef.current;
+    orderSigRef.current = sig;
+    rows.forEach((el) => {
+      const id = Number(el.dataset.rowId);
+      if (!Number.isFinite(id)) return;
+      const top = el.offsetTop;
+      const prev = rowPosRef.current.get(id);
+      rowPosRef.current.set(id, top);
+      if (!orderChanged || reduce || prev == null || Math.abs(prev - top) < 2) return;
+      const dy = prev - top;
+      glideUntilRef.current = Date.now() + 620;
+      el.style.transition = "none";
+      el.style.transform = `translateY(${dy}px)`;
+      requestAnimationFrame(() => {
+        el.style.transition = "transform 0.6s cubic-bezier(0.22, 0.9, 0.26, 1)";
+        el.style.transform = "";
+        window.setTimeout(() => {
+          el.style.transition = "";
+        }, 680);
+      });
+    });
+  });
+
+  /* --------------------------- typing presence --------------------------- */
+  // A typing signal is displayable only when it arrived within 15s of
+  // its triggering message, is fresh, has not retired, and the member's
+  // real message has not landed yet (that removes it instantly).
+  const typingActive = useCallback(
+    (s: TypingSignal, messages: Message[]): boolean => {
+      if (retiredTyping.has(s.id)) return false;
+      const signalAt = new Date(s.signalAt).getTime();
+      if (signalAt - new Date(s.triggerAt).getTime() > 15_000) return false;
+      if (Date.now() - signalAt > 60_000) return false;
+      return !messages.some(
+        (m) => m.senderId === s.memberId && new Date(m.createdAt).getTime() > signalAt,
+      );
+    },
+    [retiredTyping],
+  );
+
+  // Keep the typing indicator in view when a new one appears.
+  useEffect(() => {
+    if (!data) return;
+    const key = data.typingSignals
+      .filter((s) => typingActive(s, data.messages))
+      .map((s) => s.id)
+      .join(",");
+    if (key && key !== typingKeyRef.current) {
+      const el = scrollRef.current;
+      // Same anchor rule as the message scroll: only follow the typing
+      // indicator when the user is already near the bottom.
+      if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 160) {
+        const gliding = Date.now() < glideUntilRef.current;
+        el.scrollTo({ top: el.scrollHeight, behavior: gliding ? "auto" : "smooth" });
+      }
+    }
+    typingKeyRef.current = key;
+  }, [data, typingActive]);
+
+  // ESC closes whatever is open, innermost first — popups go through
+  // their fade-out close so ESC looks the same as every other close path.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (atPopup) setAtPopup(null);
+      else if (menu) closeMenu();
+      else if (viewer) closeViewer();
+      else if (memberSheet) closeMemberSheet();
+      else if (gmNotice) closeGmNotice();
+      else if (settingsOpen) closeSettingsSheet();
+      else if (addOpen) closeAddSheet();
+      else if (drawerOpen) closeDrawer();
+      else if (quote) setQuote(null);
+      else if (pendings.length > 0) {
+        for (const p of pendings) URL.revokeObjectURL(p.previewUrl);
+        setPendings([]);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    atPopup,
+    menu,
+    viewer,
+    memberSheet,
+    gmNotice,
+    settingsOpen,
+    addOpen,
+    quote,
+    pendings,
+    drawerOpen,
+    closeMenu,
+    closeViewer,
+    closeMemberSheet,
+    closeGmNotice,
+    closeSettingsSheet,
+    closeAddSheet,
+    closeDrawer,
+  ]);
+
+  /* ------------------------------ menu builders ---------------------------- */
+
+  const focusComposer = useCallback(() => {
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, []);
+
+  const mention = useCallback(
+    (member: Member) => {
+      setDraft((d) => (d.trim() ? `${d.replace(/\s*$/, "")} @${member.name} ` : `@${member.name} `));
+      setAtPicks((prev) => [...prev, { id: member.id, token: `@${member.name} ` }]);
+      focusComposer();
+    },
+    [focusComposer],
+  );
+
+  const jumpTo = useCallback((id: number) => {
+    const el = document.getElementById(`msg-${id}`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      setFlashId(id);
+      window.setTimeout(() => setFlashId((f) => (f === id ? null : f)), 1500);
+    }
+  }, []);
+
+  const openAvatarMenu = useCallback(
+    (
+      e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
+      member: Member,
+    ) => {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      const items: MenuItem[] = [
+        {
+          label: "查看资料",
+          icon: <Eye size={16} />,
+          onSelect: () => showMemberSheet(member),
+        },
+      ];
+      if (member.role !== "ceo") {
+        items.push({
+          label: `@ ${member.name}`,
+          icon: <AtSign size={16} />,
+          onSelect: () => mention(member),
+        });
+      }
+      showMenu({ x: e.clientX, y: e.clientY, items });
+    },
+    [mention, showMenu, showMemberSheet],
+  );
+
+  const openMessageMenu = useCallback(
+    (
+      e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
+      message: Message,
+    ) => {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      const items: MenuItem[] = [
+        {
+          label: "引用",
+          icon: <Reply size={16} />,
+          onSelect: () => {
+            setQuote(message);
+            focusComposer();
+          },
+        },
+      ];
+      if (message.body) {
+        items.push({
+          label: "复制",
+          icon: <Copy size={16} />,
+          onSelect: () => {
+            void copyTextRobust(message.body).then((ok) =>
+              showToast(ok ? "已复制" : "复制失败，请重试"),
+            );
+          },
+        });
+      }
+      const media = message.media;
+      if (media) {
+        if (media.kind === "image" && media.url) {
+          items.push({
+            label: "复制图片",
+            icon: <Copy size={16} />,
+            onSelect: () => {
+              void copyImageRobust(media.url).then((ok) =>
+                showToast(ok ? "图片已复制" : "复制失败，请重试"),
+              );
+            },
+          });
+        }
+        items.push({
+          label: media.kind === "video" ? "播放" : "打开",
+          icon: <Maximize2 size={16} />,
+          onSelect: () => showViewer(media),
+        });
+      }
+      showMenu({ x: e.clientX, y: e.clientY, items });
+    },
+    [focusComposer, showMenu, showViewer, showToast],
+  );
+
+  const openMemberMenu = useCallback(
+    (
+      e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
+      member: Member,
+    ) => {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      const items: MenuItem[] = [
+        {
+          label: "查看资料",
+          icon: <Eye size={16} />,
+          onSelect: () => showMemberSheet(member),
+        },
+      ];
+      if (member.role !== "ceo") {
+        items.push({
+          label: `@ ${member.name}`,
+          icon: <AtSign size={16} />,
+          onSelect: () => mention(member),
+        });
+      }
+      if (member.role === "tool") {
+        items.push({
+          label: "移出群聊",
+          icon: <Trash2 size={16} />,
+          danger: true,
+          onSelect: () => showGmNotice("移除成员请联系总经理办理"),
+        });
+      }
+      showMenu({ x: e.clientX, y: e.clientY, items });
+    },
+    [mention, showMenu, showMemberSheet, showGmNotice],
+  );
+
+  /* --------------------------------- render -------------------------------- */
+
+  if (state.isPending) {
+    return (
+      <div className="flex h-dvh items-center justify-center" style={{ background: "var(--bg)" }}>
+        <p className="text-sm" style={{ color: "var(--dim)" }}>
+          正在进入群聊…
+        </p>
+      </div>
+    );
+  }
+  // The error screen shows only when there is no data to display. A
+  // transient background-refetch failure must NOT swap the whole chat
+  // for this screen: that unmounted the stream (scroll position lost),
+  // and when the next poll recovered, the remounted stream sat at
+  // scrollTop 0 and the scroll-to-bottom effect swept it from the very
+  // top to the newest message — the reported "jump to top, then scroll
+  // down" artifact. With data on hand, the stream stays mounted and
+  // the 5s poll quietly retries.
+  if (!data) {
+    return (
+      <div className="flex h-dvh flex-col items-center justify-center gap-3 px-6 text-center" style={{ background: "var(--bg)" }}>
+        <p className="text-base font-medium">群聊加载失败</p>
+        <p className="text-sm" style={{ color: "var(--dim)" }}>
+          {state.error instanceof Error ? state.error.message : "网络异常"}
+        </p>
+        <button
+          type="button"
+          className="rounded-full px-5 py-2 text-sm font-semibold text-white"
+          style={{ background: "var(--accent)", minHeight: 40 }}
+          onClick={() => state.refetch()}
+        >
+          重新加载
+        </button>
+      </div>
+    );
+  }
+
+  const memberById = new Map(data.members.map((m) => [m.id, m]));
+  const taskById = new Map(data.tasks.map((t) => [t.id, t]));
+  const liveMember = memberSheet
+    ? (data.members.find((m) => m.id === memberSheet.id) ?? null)
+    : null;
+  const quoteSender = quote ? memberById.get(quote.senderId ?? -1) : undefined;
+
+  const grouped = data.messages.map((msg, i) => {
+    const prev = data.messages[i - 1];
+    // WeChat-style timestamp divider: the first message always gets one,
+    // and a new one appears whenever more than 5 minutes pass between
+    // consecutive messages; bursts within 5 minutes share the previous
+    // timestamp. The divider is a standalone centered line — it belongs
+    // to no member and does not count as part of a sender's run (it only
+    // breaks the run, like a system notice does).
+    const showDivider =
+      !prev ||
+      new Date(msg.createdAt).getTime() - new Date(prev.createdAt).getTime() > 5 * 60 * 1000;
+    // WeChat-style rows: the sender name and avatar head the first
+    // message of a sender's run — the name sits above that message's
+    // bubble and the avatar is pinned beside the name line. Later
+    // messages in the run keep the empty avatar gutter for alignment.
+    // This applies to the CEO too (mirrored on the right side).
+    const firstOfRun =
+      msg.kind !== "system" &&
+      (!prev || prev.senderId !== msg.senderId || prev.kind === "system" || showDivider);
+    return { msg, showDivider, showName: firstOfRun, showAvatar: firstOfRun };
+  });
+
+  const sidebar = (
+    <Sidebar
+      state={data}
+      onOpenMember={showMemberSheet}
+      onMemberMenu={openMemberMenu}
+      onAddMember={() => {
+        bumpOverlay("add");
+        setAddOpen(true);
+      }}
+      onOpenSettings={() => {
+        bumpOverlay("settings");
+        setSettingsOpen(true);
+      }}
+      onCollapse={() => setSidebarCollapsed(true)}
+    />
+  );
+
+  return (
+    <div
+      className="fixed inset-0 flex overflow-hidden"
+      style={{ background: "var(--bg)", color: "var(--text)" }}
+      onContextMenu={(e) => {
+        // The app ships its own context menus; the browser's stays off —
+        // except inside text fields, where native editing menus still help.
+        const t = e.target as HTMLElement;
+        if (!t.closest("input, textarea, select")) e.preventDefault();
+      }}
+    >
+      <SafeAreaTopScrim backgroundColor="var(--surface)" />
+      {/* Full-window layout: sidebar pinned left, chat column fills the
+          rest, composer pinned to the chat column's bottom. */}
+      <div className="flex w-full min-w-0" style={{ background: "var(--surface)" }}>
+        {/* Desktop sidebar (collapsible) */}
+        <aside
+          className="panel-slide hidden shrink-0 overflow-hidden lg:block"
+          style={{
+            width: sidebarCollapsed ? 0 : 320,
+            opacity: sidebarCollapsed ? 0 : 1,
+            borderRight: sidebarCollapsed ? "none" : "1px solid var(--border)",
+          }}
+          aria-hidden={sidebarCollapsed}
+        >
+          <div style={{ width: 320 }} className="h-full">
+            {sidebar}
+          </div>
+        </aside>
+
+        <div className="flex min-w-0 flex-1 flex-col">
+          <>
+              {/* Message stream — no header bar, hidden scrollbar, soft
+                  gradient masks where content continues off-screen. */}
+              <div
+                className="relative min-h-0 flex-1 overflow-x-clip"
+                style={{ touchAction: "pan-y" }}
+                onTouchStart={onSwipeStart}
+                onTouchMove={onSwipeMove}
+                onTouchEnd={onSwipeEnd}
+                onTouchCancel={onSwipeEnd}
+              >
+                {sidebarCollapsed && (
+                  <button
+                    type="button"
+                    aria-label="展开侧边栏"
+                    title="展开侧边栏"
+                    onClick={() => setSidebarCollapsed(false)}
+                    className="pressable absolute left-3 top-3 z-20 hidden items-center justify-center rounded-full shadow-md lg:flex"
+                    style={{
+                      width: 36,
+                      height: 36,
+                      background: "var(--header-bg)",
+                      backdropFilter: "blur(14px)",
+                      WebkitBackdropFilter: "blur(14px)",
+                      border: "1px solid var(--border)",
+                      color: "var(--dim-2)",
+                    }}
+                  >
+                    <PanelLeft size={17} />
+                  </button>
+                )}
+                <div
+                  ref={scrollRef}
+                  className="no-scrollbar h-full overflow-x-hidden overflow-y-auto py-2 pt-safe"
+                  style={{ touchAction: "pan-y", overscrollBehaviorX: "none" }}
+                  onScroll={(e) => {
+                    const el = e.currentTarget;
+                    setFadeTop(el.scrollTop > 10);
+                    setFadeBottom(el.scrollHeight - el.scrollTop - el.clientHeight > 10);
+                  }}
+                >
+                  {grouped.map(({ msg, showDivider, showName, showAvatar }) => {
+                    // Rows render under their stable key (the temp id
+                    // for a message the CEO sent this session), so the
+                    // optimistic → confirmed swap reconciles in place.
+                    const rowKey = rowKeyByIdRef.current.get(msg.id) ?? msg.id;
+                    return (
+                      <div key={rowKey} data-row-id={rowKey}>
+                        {showDivider && (
+                          <p className="py-2 text-center text-xs" style={{ color: "var(--dim)" }}>
+                            {timeDividerLabel(msg.createdAt)}
+                          </p>
+                        )}
+                        <MessageRow
+                          message={msg}
+                          sender={msg.senderId != null ? memberById.get(msg.senderId) : undefined}
+                          isCeo={msg.senderId != null && msg.senderId === ceo?.id}
+                          showName={showName}
+                          showAvatar={showAvatar}
+                          task={msg.taskId != null ? taskById.get(msg.taskId) : undefined}
+                          members={data.members}
+                          flash={flashId === msg.id}
+                          animateIn={!enteredKeysRef.current.has(rowKey)}
+                          onAvatarMenu={openAvatarMenu}
+                          onMessageMenu={openMessageMenu}
+                          onOpenMedia={showViewer}
+                          onJumpTo={jumpTo}
+                        />
+                      </div>
+                    );
+                  })}
+                  {data.typingSignals
+                    .filter((s) => typingActive(s, data.messages))
+                    .map((s) => {
+                      const m = memberById.get(s.memberId);
+                      return m ? (
+                        <TypingIndicator key={s.id} signal={s} member={m} onRetire={retireTyping} />
+                      ) : null;
+                    })}
+                  <div className="h-2" />
+                </div>
+                <div
+                  aria-hidden
+                  className="pointer-events-none absolute inset-x-0 top-0 h-12 transition-opacity duration-300"
+                  style={{
+                    background: "linear-gradient(to bottom, var(--surface) 15%, transparent)",
+                    opacity: fadeTop ? 1 : 0,
+                  }}
+                />
+                <div
+                  aria-hidden
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-12 transition-opacity duration-300"
+                  style={{
+                    background: "linear-gradient(to top, var(--surface) 15%, transparent)",
+                    opacity: fadeBottom ? 1 : 0,
+                  }}
+                />
+              </div>
+
+              {/* Composer */}
+              <div
+                className="relative shrink-0 pb-safe"
+                style={{
+                  background: "var(--header-bg)",
+                  backdropFilter: "blur(18px)",
+                  WebkitBackdropFilter: "blur(18px)",
+                  borderTop: "1px solid var(--border)",
+                }}
+              >
+                {/* @ mention picker: floats above the composer while an
+                    @ token is being typed. 所有人 is pinned first, then
+                    every member with avatar + name + department/title. */}
+                {atOpen && (
+                  <div
+                    role="listbox"
+                    aria-label="选择要提及的成员"
+                    className="sheet-up absolute bottom-full left-3 z-40 mb-2 overflow-hidden rounded-2xl shadow-xl"
+                    style={{
+                      background: "var(--surface)",
+                      border: "1px solid var(--border)",
+                      boxShadow: "0 12px 40px rgba(0,0,0,0.22)",
+                      // Sized to fit the member rows, not the composer:
+                      // fit-content shrinks the popup to the widest row
+                      // (avatar + name + department/title), capped at
+                      // 360px and, on phones, at the screen width minus
+                      // the composer's side padding.
+                      width: "fit-content",
+                      maxWidth: "min(360px, calc(100% - 24px))",
+                    }}
+                  >
+                    {/* The list scrolls with no visible scrollbar (same
+                        treatment as the main chat stream); white gradient
+                        masks at the top/bottom edge hint at rows hidden
+                        on that side and vanish at the scroll ends. */}
+                    <div
+                      ref={atListRef}
+                      className="no-scrollbar py-1.5"
+                      style={{ maxHeight: 264, overflowY: "auto" }}
+                      onScroll={updateAtFades}
+                    >
+                    {atCandidates.map((c, i) => (
+                      <button
+                        key={c.id ?? "all"}
+                        type="button"
+                        role="option"
+                        data-at-index={i}
+                        aria-selected={i === atIndex}
+                        aria-label={c.id == null ? "提及所有人" : `提及 ${c.name}`}
+                        className="flex w-full items-center gap-2.5 px-3.5 text-left"
+                        style={{
+                          minHeight: 48,
+                          background: i === atIndex ? "var(--surface-2)" : undefined,
+                        }}
+                        onMouseEnter={() => setAtIndex(i)}
+                        onMouseDown={(e) => {
+                          // mousedown (not click) so the pick lands before
+                          // the textarea's blur closes the picker.
+                          e.preventDefault();
+                          selectAtCandidate(c);
+                        }}
+                      >
+                        {c.member ? (
+                          <Avatar member={c.member} size={30} />
+                        ) : (
+                          <span
+                            className="flex shrink-0 items-center justify-center rounded-full text-white"
+                            style={{ width: 30, height: 30, background: "var(--accent)" }}
+                          >
+                            <Users size={15} />
+                          </span>
+                        )}
+                        <span className="min-w-0">
+                          <span className="block truncate text-sm font-medium">{c.name}</span>
+                          <span className="block truncate text-xs" style={{ color: "var(--dim)" }}>
+                            {c.member
+                              ? `${c.member.department}${c.member.title ? ` · ${c.member.title}` : ""}`
+                              : "提醒全体成员"}
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                    </div>
+                    <div
+                      aria-hidden
+                      className="pointer-events-none absolute inset-x-0 top-0 h-10 transition-opacity duration-300"
+                      style={{
+                        background: "linear-gradient(to bottom, var(--surface) 15%, transparent)",
+                        opacity: atFadeTop ? 1 : 0,
+                      }}
+                    />
+                    <div
+                      aria-hidden
+                      className="pointer-events-none absolute inset-x-0 bottom-0 h-10 transition-opacity duration-300"
+                      style={{
+                        background: "linear-gradient(to top, var(--surface) 15%, transparent)",
+                        opacity: atFadeBottom ? 1 : 0,
+                      }}
+                    />
+                  </div>
+                )}
+                {quote && (
+                  <div
+                    className="fade-in mx-3 mt-2 flex items-center gap-2 rounded-xl px-3 py-2 text-sm"
+                    style={{ background: "var(--surface-2)", color: "var(--dim-2)" }}
+                  >
+                    <Reply size={14} className="shrink-0" style={{ color: "var(--accent)" }} />
+                    <p className="min-w-0 flex-1 truncate">
+                      引用 <span className="font-semibold">{quoteSender?.name ?? "成员"}</span>：
+                      {quote.body || quote.media?.name || ""}
+                    </p>
+                    <button
+                      type="button"
+                      aria-label="取消引用"
+                      className="pressable flex shrink-0 items-center justify-center rounded-full"
+                      style={{ width: 24, height: 24, background: "var(--surface)", color: "var(--dim)" }}
+                      onClick={() => setQuote(null)}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                )}
+                {pendings.length > 0 && (
+                  <div className="fade-in mx-3 mt-2 flex flex-wrap gap-2.5 pt-1.5">
+                    {pendings.map((p, i) => (
+                      <div key={p.previewUrl} className="relative shrink-0">
+                        {p.kind === "image" ? (
+                          <img
+                            src={p.previewUrl}
+                            alt={p.file.name}
+                            className="h-14 w-14 rounded-xl object-cover"
+                            style={{ border: "1px solid var(--border)" }}
+                          />
+                        ) : p.kind === "video" ? (
+                          <video
+                            src={p.previewUrl}
+                            muted
+                            preload="metadata"
+                            className="h-14 w-14 rounded-xl object-cover"
+                            style={{ border: "1px solid var(--border)", background: "#000" }}
+                          />
+                        ) : (
+                          <span
+                            className="flex h-14 max-w-[180px] items-center gap-2 rounded-xl px-3 text-sm"
+                            style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                          >
+                            <FileText size={16} className="shrink-0" style={{ color: "var(--accent)" }} />
+                            <span className="truncate">{p.file.name}</span>
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={`移除附件 ${p.file.name}`}
+                          className="pressable absolute -right-1.5 -top-1.5 flex items-center justify-center rounded-full text-white shadow"
+                          style={{ width: 20, height: 20, minHeight: 20, background: "rgba(60,60,67,0.85)" }}
+                          onClick={() => removePending(i)}
+                        >
+                          <X size={12} strokeWidth={2.6} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {sendError && (
+                  <p className="px-4 pt-2 text-xs" style={{ color: "var(--red)" }}>
+                    {sendError}
+                  </p>
+                )}
+                <form onSubmit={submit} className="flex items-end gap-2 px-3 pb-2 pt-2">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    aria-label="选择要发送的文件"
+                    onChange={(e) => {
+                      pickFiles(Array.from(e.target.files ?? []));
+                      e.target.value = "";
+                    }}
+                  />
+                  {/* The attachment button lives inside the input
+                      field, at its left edge: its left edge shares the
+                      field's own left inset instead of hugging the
+                      screen edge, and the text starts after it. */}
+                  <label htmlFor="composer" className="sr-only">
+                    给群里发消息
+                  </label>
+                  <div className="relative min-w-0 flex-1">
+                    <button
+                      type="button"
+                      aria-label="添加附件"
+                      title="添加附件"
+                      className="pressable absolute bottom-[3px] left-[5px] z-10 flex items-center justify-center rounded-full"
+                      style={{
+                        width: 32,
+                        height: 32,
+                        color: "var(--dim-2)",
+                      }}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      <Paperclip size={17} />
+                    </button>
+                    <textarea
+                    {...FIELDS.sendMessage.body}
+                    id="composer"
+                    ref={textareaRef}
+                    rows={1}
+                    value={draft}
+                    placeholder="发消息…"
+                    className="no-scrollbar block max-h-[300px] min-h-[38px] w-full resize-none rounded-[19px] py-2 pl-11 pr-3.5 text-sm outline-none"
+                    style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text)" }}
+                    onChange={(e) => {
+                      setDraft(e.target.value);
+                      // Grows one line at a time (scrollHeight steps per
+                      // line), capped at the new top tier of 300px.
+                      const el = e.target;
+                      el.style.height = "auto";
+                      el.style.height = `${Math.min(el.scrollHeight + 2, 300)}px`;
+                      // Opens/updates the @ picker as the token is typed;
+                      // deleting the "@" or typing a space closes it.
+                      syncAtPopup(e.target.value, el.selectionStart);
+                    }}
+                    onSelect={(e) => {
+                      // Cursor moved without text changing (arrows, tap):
+                      // keep the picker in sync with the token at the
+                      // cursor — but never reopen it right after a pick
+                      // inserted its trailing space (detectMention already
+                      // returns null there).
+                      if (document.activeElement === e.currentTarget) {
+                        syncAtPopup(e.currentTarget.value, e.currentTarget.selectionStart);
+                      }
+                    }}
+                    onBlur={() => {
+                      // Delayed so a mousedown pick on the popup can land
+                      // first; tapping anywhere else closes the picker.
+                      window.setTimeout(() => setAtPopup(null), 150);
+                    }}
+                    onPaste={(e) => {
+                      // Pasted files can arrive either as clipboardData
+                      // .files or only as items (screenshots and images
+                      // copied from other apps often come through items
+                      // alone) — read both so a pasted image always
+                      // becomes an attachment.
+                      const files: File[] = [];
+                      const seen = new Set<File>();
+                      for (const f of Array.from(e.clipboardData?.files ?? [])) {
+                        if (!seen.has(f)) {
+                          seen.add(f);
+                          files.push(f);
+                        }
+                      }
+                      for (const item of Array.from(e.clipboardData?.items ?? [])) {
+                        if (item.kind !== "file") continue;
+                        const f = item.getAsFile();
+                        if (f && !seen.has(f)) {
+                          seen.add(f);
+                          files.push(f);
+                        }
+                      }
+                      if (files.length > 0) {
+                        e.preventDefault();
+                        pickFiles(files);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (atOpen && !e.nativeEvent.isComposing) {
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          setAtIndex((i) => Math.min(i + 1, atCandidates.length - 1));
+                          return;
+                        }
+                        if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          setAtIndex((i) => Math.max(i - 1, 0));
+                          return;
+                        }
+                        if (e.key === "Enter" || e.key === "Tab") {
+                          const c = atCandidates[atIndex] ?? atCandidates[0];
+                          if (c) {
+                            e.preventDefault();
+                            selectAtCandidate(c);
+                            return;
+                          }
+                        }
+                        // Escape falls through to the window handler,
+                        // which closes the picker first.
+                      }
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        submit();
+                      }
+                    }}
+                  />
+                  </div>
+                  <button
+                    type="submit"
+                    aria-label="发送消息"
+                    disabled={(!draft.trim() && pendings.length === 0) || send.isPending}
+                    className="pressable flex shrink-0 items-center justify-center rounded-full text-white disabled:opacity-30"
+                    style={{ width: 34, height: 34, background: "var(--accent)", marginBottom: 2 }}
+                  >
+                    <ArrowUp size={19} strokeWidth={2.6} />
+                  </button>
+                </form>
+              </div>
+            </>
+        </div>
+      </div>
+
+      {/* Mobile sidebar drawer: backdrop fades with the drag, the panel
+          follows the finger, and it is fully removed from layout on lg. */}
+      <div
+        className="fixed inset-0 z-40 lg:hidden"
+        style={{
+          visibility: drawerOpen || drawerDrag != null || drawerClosing ? "visible" : "hidden",
+          pointerEvents: drawerOpen || drawerDrag != null ? "auto" : "none",
+        }}
+        aria-hidden={!drawerOpen && drawerDrag == null && !drawerClosing}
+      >
+        <button
+          type="button"
+          aria-label="关闭侧边栏"
+          className="overlay-backdrop absolute inset-0 h-full w-full cursor-default"
+          style={{
+            background: "rgba(0,0,0,0.4)",
+            backgroundImage: "none",
+            opacity: drawerDrag != null ? 1 - drawerDrag / drawerW : drawerOpen ? 1 : 0,
+            transition: drawerDrag != null ? "none" : "opacity 0.28s ease",
+            touchAction: "pan-y",
+          }}
+          onClick={closeDrawer}
+          onTouchStart={onSwipeStart}
+          onTouchMove={onSwipeMove}
+          onTouchEnd={onSwipeEnd}
+          onTouchCancel={onSwipeEnd}
+        />
+        <aside
+          className="absolute right-0 top-0 h-full"
+          style={{
+            width: drawerW,
+            transform: `translateX(${drawerDrag != null ? drawerDrag : drawerOpen ? 0 : drawerW}px)`,
+            transition: drawerDrag != null ? "none" : "transform 0.3s cubic-bezier(0.32, 0.72, 0.24, 1)",
+            boxShadow: "-12px 0 32px rgba(0,0,0,0.18)",
+            touchAction: "pan-y",
+          }}
+          onTouchStart={onSwipeStart}
+          onTouchMove={onSwipeMove}
+          onTouchEnd={onSwipeEnd}
+          onTouchCancel={onSwipeEnd}
+        >
+          {sidebar}
+        </aside>
+      </div>
+
+      {/* Overlays — every close goes through the fade-out path and every
+          backdrop carries .overlay-backdrop, so the dim is bound to the
+          open state only and never to pointer position. */}
+      {menu && (
+        <ContextMenu menu={menu} onClose={closeMenu} closing={closingOverlays.has("menu")} />
+      )}
+      {viewer && (
+        <MediaViewer media={viewer} onClose={closeViewer} closing={closingOverlays.has("viewer")} />
+      )}
+      {liveMember && (
+        <MemberSheet
+          key={liveMember.id}
+          member={liveMember}
+          onClose={closeMemberSheet}
+          closing={closingOverlays.has("member")}
+        />
+      )}
+      {addOpen && <AddMemberSheet onClose={closeAddSheet} closing={closingOverlays.has("add")} />}
+      {settingsOpen && (
+        <SettingsSheet
+          state={data}
+          onClose={closeSettingsSheet}
+          closing={closingOverlays.has("settings")}
+        />
+      )}
+      {gmNotice && (
+        <Sheet title="提示" onClose={closeGmNotice} closing={closingOverlays.has("gmnotice")}>
+          <p className="flex items-start gap-2 pt-1 text-sm leading-relaxed">
+            <Info size={16} className="mt-0.5 shrink-0" style={{ color: "var(--accent)" }} />
+            {gmNotice}
+          </p>
+          <button
+            type="button"
+            className="mt-5 w-full rounded-full py-2.5 text-sm font-semibold text-white"
+            style={{ background: "var(--accent)", minHeight: 44 }}
+            onClick={closeGmNotice}
+          >
+            知道了
+          </button>
+        </Sheet>
+      )}
+      {toast && (
+        <div
+          className="fade-in pointer-events-none fixed inset-x-0 bottom-24 z-[90] flex justify-center"
+          role="status"
+        >
+          <span
+            className="rounded-full px-4 py-1.5 text-sm font-medium text-white shadow-lg"
+            style={{ background: "rgba(28,28,30,0.88)" }}
+          >
+            {toast}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
