@@ -6,6 +6,7 @@ DB="file:/home/hatch/workspace/ts-spaces/musekong-zhi-tai/app.db?mode=ro"
 STATE_DIR="$HOME/hooks/state"
 WM_FILE="$STATE_DIR/console-patrol-watermark"
 LAST_FILE="$STATE_DIR/console-patrol-last-check"
+TIMING_FILE="$STATE_DIR/console-patrol-timing.jsonl"
 mkdir -p "$STATE_DIR"
 
 # Effective patrol interval is CEO-adjustable in the console settings page
@@ -72,6 +73,10 @@ if [[ -z "$BATCH" ]]; then
   silent "no new CEO messages" "{\"watermark\": $WATERMARK, \"interval_secs\": $INTERVAL}"
 fi
 
+if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
+  PATROL_HIT_AT="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" || PATROL_HIT_AT=''
+fi
+
 IFS='|' read -r MAX_ID COUNT IDS_CSV TRIGGER_AT MEMBER_ID <<< "$BATCH"
 WAKE_FIELDS="\"new_message_ids\": \"$IDS_CSV\", \"count\": $COUNT, \"watermark\": $MAX_ID, \"triggerAt\": \"$TRIGGER_AT\", \"memberId\": $MEMBER_ID"
 
@@ -81,5 +86,18 @@ if [[ "${HATCH_HOOK_DRY_RUN:-0}" == "1" ]]; then
   silent "dry run: would wake for new CEO messages" "{$WAKE_FIELDS, \"would_wake_ids\": \"$IDS_CSV\"}"
 fi
 
+record_wake_timing() {
+  local wake_emitted_at
+  if [[ -n "$PATROL_HIT_AT" ]] &&
+     wake_emitted_at="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" &&
+     printf '{"message_id":%s,"count":%s,"message_created_at":"%s","patrol_hit_at":"%s","wake_emitted_at":"%s"}\n' \
+       "$MAX_ID" "$COUNT" "$TRIGGER_AT" "$PATROL_HIT_AT" "$wake_emitted_at" >> "$TIMING_FILE"; then
+    return 0
+  fi
+  log "could not record console patrol timing" "{\"message_id\": $MAX_ID}" || true
+}
+
 echo "$MAX_ID" > "$WM_FILE"
+# wake emits its result and exits. Record only after a successful emission.
+trap 'if [[ $? -eq 0 ]]; then record_wake_timing; fi' EXIT
 wake "CEO posted new message(s) in Muse console group" "{$WAKE_FIELDS}"
