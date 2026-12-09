@@ -2230,11 +2230,7 @@ export function App() {
   // was mentioned as data (a pick counts only while its "@名称 " token is
   // still present in the final body).
   const [atPicks, setAtPicks] = useState<{ id: number | null; token: string }[]>([]);
-  const [fadeTop, setFadeTop] = useState(false);
-  const [fadeBottom, setFadeBottom] = useState(false);
-  // The @ picker's own edge fades: same no-scrollbar + gradient-mask
-  // treatment as the main chat stream, driven by the list's scroll
-  // position (see updateAtFades below).
+  // The @ picker edge fades track the list scroll position (see updateAtFades below).
   const [atFadeTop, setAtFadeTop] = useState(false);
   const [atFadeBottom, setAtFadeBottom] = useState(false);
   const atListRef = useRef<HTMLDivElement>(null);
@@ -3221,11 +3217,6 @@ export function App() {
                   ref={scrollRef}
                   className="no-scrollbar h-full overflow-x-hidden overflow-y-auto py-2 pt-safe"
                   style={{ touchAction: "pan-y", overscrollBehavior: "none" }}
-                  onScroll={(e) => {
-                    const el = e.currentTarget;
-                    setFadeTop(el.scrollTop > 10);
-                    setFadeBottom(el.scrollHeight - el.scrollTop - el.clientHeight > 10);
-                  }}
                 >
                   {grouped.map(({ msg, showDivider, showName, showAvatar }) => {
                     // Rows render under their stable key (the temp id
@@ -3267,22 +3258,6 @@ export function App() {
                     })}
                   <div className="h-2" />
                 </div>
-                <div
-                  aria-hidden
-                  className="pointer-events-none absolute inset-x-0 top-0 h-12 transition-opacity duration-300"
-                  style={{
-                    background: "linear-gradient(to bottom, var(--surface) 15%, transparent)",
-                    opacity: fadeTop ? 1 : 0,
-                  }}
-                />
-                <div
-                  aria-hidden
-                  className="pointer-events-none absolute inset-x-0 bottom-0 h-12 transition-opacity duration-300"
-                  style={{
-                    background: "linear-gradient(to top, var(--surface) 15%, transparent)",
-                    opacity: fadeBottom ? 1 : 0,
-                  }}
-                />
               </div>
 
               {/* Composer */}
