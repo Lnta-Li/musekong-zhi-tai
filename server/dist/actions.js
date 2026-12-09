@@ -4322,6 +4322,14 @@ function object(shape, params) {
   };
   return new ZodObject(def);
 }
+function strictObject(shape, params) {
+  return new ZodObject({
+    type: "object",
+    shape,
+    catchall: never(),
+    ...normalizeParams(params)
+  });
+}
 var ZodUnion = /* @__PURE__ */ $constructor("ZodUnion", (inst, def) => {
   $ZodUnion.init(inst, def);
   ZodType.init(inst, def);
@@ -6203,6 +6211,7 @@ var tasks = sqliteTable("tasks", {
   }).notNull().default("queued"),
   progress: integer2("progress").notNull().default(0),
   result: text("result").notNull().default(""),
+  dispatchContext: text("dispatch_context", { mode: "json" }).$type(),
   cardUpdatedAt: integer2("card_updated_at", { mode: "timestamp_ms" }),
   createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date),
   updatedAt: integer2("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
@@ -6359,10 +6368,17 @@ var reportOut = object({
   body: string2(),
   createdAt: string2()
 });
+var dispatchContextSchema = strictObject({
+  context: string2(),
+  employeeCard: string2(),
+  commands: string2(),
+  gmMessage: string2()
+}).refine((pack) => Object.values(pack).some((part) => part.trim()), "\u6D3E\u53D1\u4E0A\u4E0B\u6587\u4E0D\u80FD\u4E3A\u7A7A");
 var taskOut = object({
   id: number2(),
   title: string2(),
   detail: string2(),
+  dispatchContext: dispatchContextSchema.nullable(),
   assigneeId: number2().nullable(),
   status: _enum(["queued", "working", "review", "done", "cancelled"]),
   progress: number2(),
@@ -6384,6 +6400,7 @@ var stateResponse = object({
   commands: array(commandOut),
   discipline: string2(),
   patrolIntervalSecs: number2(),
+  enterToSend: boolean2(),
   typingSignals: array(typingSignalOut)
 });
 var DEFAULT_PATROL_INTERVAL_SECS = 10;
@@ -6445,6 +6462,7 @@ async function loadSettings(db) {
   let commands = DEFAULT_COMMANDS;
   let discipline = DEFAULT_DISCIPLINE;
   let patrolIntervalSecs = DEFAULT_PATROL_INTERVAL_SECS;
+  let enterToSend = false;
   for (const row of rows) {
     if (row.key === "commands") {
       try {
@@ -6455,6 +6473,8 @@ async function loadSettings(db) {
     }
     if (row.key === "discipline" && row.value.trim())
       discipline = row.value;
+    if (row.key === "enter_to_send")
+      enterToSend = row.value === "true";
     if (row.key === "patrol_interval_secs") {
       const n = Number(row.value);
       if (Number.isInteger(n) && n >= MIN_PATROL_INTERVAL_SECS && n <= MAX_PATROL_INTERVAL_SECS) {
@@ -6462,7 +6482,7 @@ async function loadSettings(db) {
       }
     }
   }
-  return { commands, discipline, patrolIntervalSecs };
+  return { commands, discipline, patrolIntervalSecs, enterToSend };
 }
 async function loadState(ctx, db) {
   const memberRows = await db.select().from(members).orderBy(asc(members.sortOrder), asc(members.id));
@@ -6470,7 +6490,7 @@ async function loadState(ctx, db) {
   const taskRows = await db.select().from(tasks).orderBy(desc(tasks.id)).limit(60);
   const messageRows = await db.select().from(messages).orderBy(desc(messages.id)).limit(200);
   const typingRows = await db.select().from(typingSignals).where(gt(typingSignals.createdAt, new Date(Date.now() - 45000))).orderBy(asc(typingSignals.id));
-  const { commands, discipline, patrolIntervalSecs } = await loadSettings(db);
+  const { commands, discipline, patrolIntervalSecs, enterToSend } = await loadSettings(db);
   const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
   const byId = new Map(messageRows.map((r) => [r.id, r]));
   const missingQuoteIds = [
@@ -6560,6 +6580,7 @@ async function loadState(ctx, db) {
     commands,
     discipline,
     patrolIntervalSecs,
+    enterToSend,
     typingSignals: typingRows.map((s) => ({
       id: s.id,
       memberId: s.memberId,
@@ -6597,6 +6618,7 @@ async function loadState(ctx, db) {
       id: t.id,
       title: t.title,
       detail: t.detail,
+      dispatchContext: t.dispatchContext,
       assigneeId: t.assigneeId,
       status: t.status,
       progress: t.progress,
@@ -6780,7 +6802,8 @@ var Actions = {
       title: string2().trim().min(1).max(120),
       detail: string2().trim().max(2000),
       assigneeId: number2().int().positive().optional(),
-      announcement: string2().trim().max(2000).optional()
+      announcement: string2().trim().max(2000).optional(),
+      dispatchContext: dispatchContextSchema.optional()
     }),
     response: object({ id: number2() }),
     handler: async (ctx, args) => {
@@ -6793,6 +6816,7 @@ var Actions = {
       const inserted = await db.insert(tasks).values({
         title: args.title,
         detail: args.detail,
+        dispatchContext: args.dispatchContext,
         assigneeId: args.assigneeId ?? null,
         status: "queued",
         progress: 0,
@@ -6823,6 +6847,22 @@ var Actions = {
         await syncMemberStatus(db, args.assigneeId);
       ctx.invalidateQueries();
       return { id: taskId };
+    }
+  }),
+  setTaskDispatchContext: defineAction({
+    description: "Stores or replaces the exact dispatch text for an existing task. Pass the task ID and the four original text sections. Include credential status only. This action does not post a chat message or move the task card.",
+    request: object({
+      taskId: number2().int().positive(),
+      dispatchContext: dispatchContextSchema
+    }),
+    response: okResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      const [task] = await db.update(tasks).set({ dispatchContext: args.dispatchContext }).where(eq(tasks.id, args.taskId)).returning({ id: tasks.id });
+      if (!task)
+        throw new Error("\u4EFB\u52A1\u4E0D\u5B58\u5728");
+      ctx.invalidateQueries();
+      return { ok: true };
     }
   }),
   memberPost: defineAction({
@@ -6950,11 +6990,12 @@ var Actions = {
     }
   }),
   updateSettings: defineAction({
-    description: "Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and \u2014 when provided \u2014 the GM patrol interval in seconds (settings key patrol_interval_secs, minimum 1; the patrol reads it each round, so saving takes effect immediately).",
+    description: "Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and \u2014 when provided \u2014 the GM patrol interval in seconds (settings key patrol_interval_secs, minimum 1; the patrol reads it each round, so saving takes effect immediately) and the Enter-to-send preference.",
     request: object({
       discipline: string2().trim().min(1).max(8000),
       commands: array(commandOut).min(1).max(12),
-      patrolIntervalSecs: number2().int().min(MIN_PATROL_INTERVAL_SECS).max(MAX_PATROL_INTERVAL_SECS).optional()
+      patrolIntervalSecs: number2().int().min(MIN_PATROL_INTERVAL_SECS).max(MAX_PATROL_INTERVAL_SECS).optional(),
+      enterToSend: boolean2().optional()
     }),
     response: okResponse,
     handler: async (ctx, args) => {
@@ -6968,6 +7009,9 @@ var Actions = {
           key: "patrol_interval_secs",
           value: String(args.patrolIntervalSecs)
         });
+      }
+      if (args.enterToSend !== undefined) {
+        rows.push({ key: "enter_to_send", value: String(args.enterToSend) });
       }
       for (const row of rows) {
         const existing = await db.select().from(settings).where(eq(settings.key, row.key)).limit(1);

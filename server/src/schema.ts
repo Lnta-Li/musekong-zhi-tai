@@ -84,6 +84,12 @@ export const tasks = sqliteTable("tasks", {
   progress: integer("progress").notNull().default(0),
   // The deliverable text the member posted when finishing.
   result: text("result").notNull().default(""),
+  dispatchContext: text("dispatch_context", { mode: "json" }).$type<{
+    context: string;
+    employeeCard: string;
+    commands: string;
+    gmMessage: string;
+  }>(),
   // Display time of this task's card message in the chat stream. Set at
   // creation and bumped to "now" on every status change, so the card
   // re-sorts to the newest position of the stream each time its status

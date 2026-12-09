@@ -9,9 +9,11 @@ useCallback,
 useEffect, useLayoutEffect, useMemo, useRef,
 useState,
 type FormEvent,
+  type PointerEvent as RPointerEvent,
   type TouchEvent as RTouchEvent,
 type ReactNode
 } from "react";
+import { createPortal } from "react-dom";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -41,6 +43,7 @@ Play,
 RefreshCw,
 Reply,
 ScrollText,
+TextCursor,
 Settings,
 Trash2,
 TrendingUp,
@@ -50,6 +53,7 @@ Users,
 X,
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
+import { attachChatOverscroll } from "./chatOverscroll";
 import type { Actions } from "../../server/src/actions";
 import logoMuse from "./assets/logo-muse.svg";
 import logoGemini from "./assets/logo-gemini.svg";
@@ -254,10 +258,18 @@ function playReceiveSound() {
   tone(ctx, 1174.7, 1174.7, t + 0.11, 0.3, 0.04);
 }
 
+/** Short soft "tok" when a task card is tapped to open its details. */
+function playTaskCardClickSound() {
+  const ctx = ensureAudio();
+  if (!ctx) return;
+  const t = ctx.currentTime;
+  tone(ctx, 1500, 1080, t, 0.08, 0.05);
+}
+
 /* ------------------------------ long press ------------------------------- */
 // Mobile counterpart of the desktop right-click: pressing a message
-// bubble or a member avatar for ~500ms opens the exact same context
-// menu, anchored at the press point. The press is cancelled the moment
+// bubble or a member avatar for ~500ms opens its context menu,
+// anchored at the press point. The press is cancelled the moment
 // the finger moves more than a few pixels (a scroll, a text-selection
 // drag, or the drawer's horizontal swipe all move first), and the
 // browser's own scroll takeover fires pointercancel, which cancels it
@@ -380,16 +392,10 @@ function useLongPress(onLongPress: (clientX: number, clientY: number) => void) {
 function Avatar({
   member,
   size = 36,
-  onContextMenu,
-  onLongPress,
 }: {
   member: Member;
   size?: number;
-  onContextMenu?: (e: React.MouseEvent) => void;
-  onLongPress?: (clientX: number, clientY: number) => void;
 }) {
-  const longPress = useLongPress((x, y) => onLongPress?.(x, y));
-  const lp = onLongPress ? longPress.handlers : {};
   // The CEO's own uploaded photo.
   if (member.avatarUrl) {
     return (
@@ -397,8 +403,6 @@ function Avatar({
         src={member.avatarUrl}
         alt={member.name}
         draggable={false}
-        onContextMenu={onContextMenu}
-        {...lp}
         className="long-press-target shrink-0 select-none rounded-full object-cover"
         style={{ width: size, height: size, background: "var(--surface-2)" }}
       />
@@ -411,8 +415,6 @@ function Avatar({
   if (src) {
     return (
       <span
-        onContextMenu={onContextMenu}
-        {...lp}
         className="long-press-target flex shrink-0 select-none items-center justify-center overflow-hidden rounded-full"
         style={{
           width: size,
@@ -436,8 +438,6 @@ function Avatar({
   return (
     <div
       aria-hidden
-      onContextMenu={onContextMenu}
-      {...lp}
       className="long-press-target flex shrink-0 select-none items-center justify-center rounded-full font-semibold text-white"
       style={{
         width: size,
@@ -448,6 +448,56 @@ function Avatar({
     >
       {member.initials}
     </div>
+  );
+}
+
+function ChatAvatar({
+  member,
+  onOpen,
+  onMenu,
+}: {
+  member: Member;
+  onOpen: (member: Member) => void;
+  onMenu: (e: { clientX: number; clientY: number }, member: Member) => void;
+}) {
+  const pressStart = useRef<{ x: number; y: number } | null>(null);
+  const suppressClick = useRef(false);
+  const { handlers } = useLongPress((x, y) => {
+    suppressClick.current = true;
+    onMenu({ clientX: x, clientY: y }, member);
+  });
+
+  return (
+    <button
+      type="button"
+      aria-label={`查看${member.name}的资料`}
+      className="long-press-target block h-9 w-9 cursor-pointer rounded-full"
+      {...handlers}
+      onPointerDown={(e) => {
+        pressStart.current = { x: e.clientX, y: e.clientY };
+        suppressClick.current = false;
+        handlers.onPointerDown(e);
+      }}
+      onPointerMove={(e) => {
+        const start = pressStart.current;
+        if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > LONG_PRESS_TOLERANCE) {
+          suppressClick.current = true;
+        }
+        handlers.onPointerMove(e);
+      }}
+      onClickCapture={undefined}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (e.detail > 0 && suppressClick.current) return;
+        onOpen(member);
+      }}
+      onContextMenu={(e) => {
+        suppressClick.current = true;
+        onMenu(e, member);
+      }}
+    >
+      <Avatar member={member} />
+    </button>
   );
 }
 
@@ -608,12 +658,67 @@ function MarkdownBody({
       .sort((a, b) => b.length - a.length);
     return buildMarkdownHtml(body, names);
   }, [body, members]);
+  // Preserve the text nodes while the menu opens and closes, so stored
+  // ranges and active selections survive those renders.
+  const markup = useMemo(() => ({ __html: html }), [html]);
   return (
     <div
       className={`md-body${onAccentBg ? " md-on-accent" : ""}`}
-      dangerouslySetInnerHTML={{ __html: html }}
+      dangerouslySetInnerHTML={markup}
     />
   );
+}
+
+function messageWordAtPoint(bubble: HTMLElement, x: number, y: number): Range | undefined {
+  const doc = document as Document & {
+    caretPositionFromPoint?(x: number, y: number): { offsetNode: Node; offset: number } | null;
+  };
+  // Resolve the press before the menu covers the message. Some engines
+  // skip unselectable text during caret hit-testing.
+  bubble.setAttribute("data-selecting-message", "");
+  try {
+    const caret = doc.caretPositionFromPoint?.(x, y);
+    const fallback = caret ? null : doc.caretRangeFromPoint?.(x, y);
+    const node = caret?.offsetNode ?? fallback?.startContainer;
+    const offset = caret?.offset ?? fallback?.startOffset;
+    if (!(node instanceof Text) || offset == null || !bubble.contains(node)) return;
+
+    const segments = typeof Intl.Segmenter === "function"
+      ? new Intl.Segmenter("zh", { granularity: "word" }).segment(node.data)
+      : Array.from(node.data.matchAll(/\p{Script=Han}|[\p{L}\p{N}\p{M}_]+|[^\s]/gu),
+          (match) => ({ index: match.index, segment: match[0] }));
+    for (const { index, segment } of segments) {
+      const end = index + segment.length;
+      if (!segment.trim() || offset < index || offset > end) continue;
+      const range = doc.createRange();
+      range.setStart(node, index);
+      range.setEnd(node, end);
+      // A caret on a word boundary can belong to either neighboring word.
+      if (Array.from(range.getClientRects()).some(
+        (rect) => x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom,
+      )) return range;
+    }
+  } finally {
+    bubble.removeAttribute("data-selecting-message");
+  }
+}
+
+function selectMessageWord(bubble: HTMLElement, range: Range) {
+  const selection = window.getSelection();
+  if (!selection || range.collapsed || !bubble.isConnected ||
+      !bubble.contains(range.startContainer) || !bubble.contains(range.endContainer)) return;
+  bubble.setAttribute("data-selecting-message", "");
+  selection.removeAllRanges();
+  selection.addRange(range);
+
+  const resetWhenDeselected = () => {
+    if (bubble.isConnected && !selection.isCollapsed &&
+        (bubble.contains(selection.anchorNode) || bubble.contains(selection.focusNode))) return;
+    bubble.removeAttribute("data-selecting-message");
+    document.removeEventListener("selectionchange", resetWhenDeselected);
+  };
+  document.addEventListener("selectionchange", resetWhenDeselected);
+  resetWhenDeselected();
 }
 
 /* ------------------------------ context menu ------------------------------- */
@@ -758,7 +863,11 @@ function TaskStatusLabel({ status }: { status: Task["status"] }) {
 // earlier reports above it (chronological order, full text) with a
 // smooth downward animation, and the latest report unwraps to its full
 // text; the chevron flips to collapse and restores the compact card.
-function TaskCard({ task, members }: { task: Task; members: Member[] }) {
+function TaskCard({ task, members, onOpen }: {
+  task: Task;
+  members: Member[];
+  onOpen: (taskId: number) => void;
+}) {
   const assignee = members.find((m) => m.id === task.assigneeId);
   const st = TASK_STATUS[task.status];
   const [reportsOpen, setReportsOpen] = useState(false);
@@ -767,12 +876,23 @@ function TaskCard({ task, members }: { task: Task; members: Member[] }) {
   const earlier = reports.slice(0, -1);
   return (
     <div
-      className="task-card-cap w-fit rounded-2xl px-3 py-2.5"
+      data-task-card={task.id}
+      className="task-card-cap relative w-fit rounded-2xl px-3 py-2.5"
       style={{
         background: "var(--surface)",
         border: "1px solid var(--border)",
       }}
     >
+      <button
+        type="button"
+        className="task-card-details-trigger overlay-backdrop absolute inset-0 z-10 w-full rounded-2xl"
+        aria-label={`查看任务详情：${task.title}`}
+        aria-haspopup="dialog"
+        onClick={() => {
+          playTaskCardClickSound();
+          onOpen(task.id);
+        }}
+      />
       <div className="flex items-center gap-2.5">
         <p className="min-w-0 truncate text-sm font-semibold">{task.title}</p>
         <span
@@ -821,7 +941,7 @@ function TaskCard({ task, members }: { task: Task; members: Member[] }) {
               aria-label={reportsOpen ? "收起汇报" : "展开全部汇报"}
               aria-expanded={reportsOpen}
               onClick={() => setReportsOpen((v) => !v)}
-              className="pressable flex shrink-0 items-center justify-center rounded-full"
+              className="pressable relative z-20 flex shrink-0 items-center justify-center rounded-full"
               style={{ width: 20, height: 20, minHeight: 20, color: "var(--dim)" }}
             >
               {reportsOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
@@ -830,6 +950,238 @@ function TaskCard({ task, members }: { task: Task; members: Member[] }) {
         </div>
       )}
     </div>
+  );
+}
+
+const TASK_STEP_LABELS = {
+  chat: "任务沟通",
+  progress: "进度汇报",
+  result: "成果汇报",
+  question: "问题",
+  blocked: "阻塞汇报",
+  assignment: "分派",
+  system: "系统记录",
+} satisfies Record<Message["kind"], string>;
+
+function taskCardElement(taskId: number) {
+  return document.querySelector<HTMLElement>(`[data-task-card="${taskId}"]`);
+}
+
+function taskPanelFrames(panel: HTMLElement, taskId: number): Keyframe[] {
+  const card = taskCardElement(taskId);
+  const source = card?.getBoundingClientRect();
+  const viewport = card?.closest("[data-message-scroll-content]")?.parentElement?.parentElement?.getBoundingClientRect();
+  const target = panel.getBoundingClientRect();
+  if (!source?.width || !source.height ||
+    source.bottom <= Math.max(0, viewport?.top ?? 0) ||
+    source.top >= Math.min(window.innerHeight, viewport?.bottom ?? window.innerHeight)) {
+    return [{ opacity: 0 }, { opacity: 1 }];
+  }
+
+  const x = source.left + (source.width - target.width) / 2 - target.left;
+  const y = source.top + (source.height - target.height) / 2 - target.top;
+  const sx = source.width / target.width;
+  const sy = source.height / target.height;
+  const skew = Math.max(-9, Math.min(9, x / 22));
+  return [
+    { transform: `translate(${x}px, ${y}px) scale(${sx}, ${sy})`, borderRadius: `${16 / sx}px / ${16 / sy}px`, opacity: 0.84 },
+    {
+      offset: 0.36,
+      transform: `translate(${x * 0.42}px, ${y * 0.48}px) skewX(${skew}deg) scale(${0.38 + sx * 0.55}, ${0.60 + sy * 0.35})`,
+      borderRadius: "32px",
+      opacity: 1,
+    },
+    { transform: "none", borderRadius: "26px", opacity: 1 },
+  ];
+}
+
+const BACKDROP_BLUR_MAX_PX = 15;
+
+function animateTaskPanel(
+  panel: HTMLElement,
+  dialog: HTMLDialogElement,
+  frames: Keyframe[],
+  blurFrames: Keyframe[],
+  timing: KeyframeAnimationOptions,
+) {
+  const panelAnimation = panel.animate(frames, timing);
+  const backdropAnimation = dialog.animate(blurFrames, timing);
+  // Share the same timeline origin so the blur follows the eased panel progress.
+  const startTime = document.timeline.currentTime;
+  panelAnimation.startTime = startTime;
+  backdropAnimation.startTime = startTime;
+  return [panelAnimation, backdropAnimation];
+}
+
+function TaskDetails({ task, members, messages, onClose }: {
+  task: Task;
+  members: Member[];
+  messages: Message[];
+  onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const scrim = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const animations = useRef<Animation[]>([]);
+  const closing = useRef(false);
+  const assignee = members.find((member) => member.id === task.assigneeId);
+  const steps = [
+    ...task.reports.map((report) => {
+      const label = report.body.match(/^\s*【(分派|进度|成果|阻塞)(?:汇报)?】/)?.[1];
+      return { ...report, label: label ? `${label}记录` : "任务汇报", sender: "", attachment: "" };
+    }),
+    ...messages
+      .filter((message) => message.taskId === task.id && message.kind !== "assignment" && (message.body.trim() || message.media))
+      .map((message) => ({
+        ...message,
+        label: TASK_STEP_LABELS[message.kind],
+        sender: members.find((member) => member.id === message.senderId)?.name,
+        attachment: message.media?.name,
+      })),
+  ].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id - b.id);
+
+  useLayoutEffect(() => {
+    const modal = dialog.current!;
+    modal.showModal();
+    if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      animations.current = [
+        ...animateTaskPanel(
+          panel.current!, modal, taskPanelFrames(panel.current!, task.id),
+          [{ backdropFilter: "blur(0px)" }, { backdropFilter: `blur(${BACKDROP_BLUR_MAX_PX}px)` }],
+          { duration: 360, easing: "cubic-bezier(0.22, 0.70, 0.24, 1)" },
+        ),
+        content.current!.animate([{ opacity: 0 }, { opacity: 1 }], {
+          delay: 70, duration: 150, easing: "ease-out", fill: "backwards",
+        }),
+      ];
+    }
+    return () => {
+      animations.current.forEach((animation) => animation.cancel());
+      modal.close();
+    };
+  }, [task.id]);
+
+  async function close() {
+    if (closing.current) return;
+    closing.current = true;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!reduced) {
+      const surface = panel.current!;
+      const body = content.current!;
+      const current = getComputedStyle(surface);
+      const start = { transform: current.transform, borderRadius: current.borderRadius, opacity: current.opacity };
+      const modal = dialog.current!;
+      const backdropFilter = getComputedStyle(modal).backdropFilter;
+      const bodyOpacity = getComputedStyle(body).opacity;
+      const interrupted = animations.current[0]?.playState === "running";
+      animations.current.forEach((animation) => animation.cancel());
+      const frames = taskPanelFrames(surface, task.id);
+      const reverseFrames: Keyframe[] = frames.map(({ offset, ...frame }) => ({
+        ...frame, offset: offset == null ? undefined : 1 - offset,
+      })).reverse();
+      reverseFrames[0] = start;
+      if (interrupted && reverseFrames.length === 3) reverseFrames.splice(1, 1);
+      animations.current = [
+        ...animateTaskPanel(
+          surface, modal, reverseFrames,
+          [{ backdropFilter }, { backdropFilter: "blur(0px)" }],
+          { duration: 250, easing: "cubic-bezier(0.40, 0, 0.65, 1)", fill: "forwards" },
+        ),
+        body.animate([{ opacity: bodyOpacity }, { opacity: 0 }], { duration: 120, fill: "forwards" }),
+      ];
+      try {
+        await animations.current[0]!.finished;
+      } catch {
+        return;
+      }
+    }
+    dialog.current?.close();
+    taskCardElement(task.id)?.querySelector<HTMLButtonElement>(".task-card-details-trigger")?.focus({ preventScroll: true });
+    onClose();
+  }
+
+  return createPortal(
+    <dialog
+      ref={dialog}
+      className="task-details-dialog"
+      style={{ backdropFilter: `blur(${BACKDROP_BLUR_MAX_PX}px)` }}
+      aria-labelledby="task-details-title"
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          void close();
+        }
+      }}
+      onCancel={(event) => {
+        event.preventDefault();
+        void close();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget || event.target === scrim.current) void close();
+      }}
+    >
+      <div ref={scrim} className="task-details-scrim" aria-hidden="true" />
+      <section ref={panel} className="task-details-panel">
+        <div ref={content} className="task-details-content">
+          <header className="task-details-header">
+            <span>任务详情</span>
+            <button type="button" className="pressable task-details-close" aria-label="关闭任务详情" autoFocus onClick={() => void close()}>
+              <X size={19} />
+            </button>
+          </header>
+          <div className="task-details-scroll" tabIndex={0} aria-label="任务详情内容">
+            <h2 id="task-details-title">{task.title}</h2>
+            <dl className="task-details-meta">
+              <div><dt>承接部门</dt><dd>{assignee?.department || "暂无记录"}</dd></div>
+              <div><dt>承接人</dt><dd>{assignee?.name ?? (task.assigneeId == null ? "待分派" : "暂无记录")}</dd></div>
+              <div><dt>当前状态</dt><dd><TaskStatusLabel status={task.status} /></dd></div>
+              <div><dt>当前进度</dt><dd>{task.progress}%</dd></div>
+            </dl>
+            <section className="task-details-section">
+              <h3>任务输入</h3>
+              <p className="task-details-text">{task.detail.trim() ? task.detail : "暂无任务说明"}</p>
+            </section>
+            <section className="task-details-section">
+              <h3>派发上下文</h3>
+              {task.dispatchContext ? (
+                <dl className="task-dispatch-context">
+                  <div><dt>相关上下文</dt><dd className="task-details-text">{task.dispatchContext.context}</dd></div>
+                  <div><dt>员工卡</dt><dd className="task-details-text">{task.dispatchContext.employeeCard}</dd></div>
+                  <div><dt>口令集</dt><dd className="task-details-text">{task.dispatchContext.commands}</dd></div>
+                  <div><dt>总经理发言</dt><dd className="task-details-text">{task.dispatchContext.gmMessage}</dd></div>
+                </dl>
+              ) : <p className="task-details-text">暂无记录</p>}
+            </section>
+            <section className="task-details-section">
+              <h3>执行记录</h3>
+              {steps.length === 0 ? <p className="task-details-text">暂无执行记录</p> : (
+                <ol className="task-details-timeline">
+                  {steps.map((step) => (
+                    <li key={step.id}>
+                      <div className="task-details-step">
+                        <strong>{step.label}{step.sender ? ` · ${step.sender}` : ""}</strong>
+                        <time dateTime={step.createdAt}>{new Date(step.createdAt).toLocaleString("zh-CN", { hour12: false })}</time>
+                      </div>
+                      {step.body.trim() && <p className="task-details-text">{step.body}</p>}
+                      {step.attachment && <p className="task-details-text">附件：{step.attachment}</p>}
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </section>
+            {task.result.trim() && !steps.some((step) => step.body.trim() === task.result.trim()) && (
+              <section className="task-details-section">
+                <h3>任务成果</h3>
+                <p className="task-details-text">{task.result}</p>
+              </section>
+            )}
+          </div>
+        </div>
+      </section>
+    </dialog>,
+    document.body,
   );
 }
 
@@ -1167,9 +1519,11 @@ function MessageRow({
   members,
   flash,
   animateIn,
+  onOpenMember,
   onAvatarMenu,
   onMessageMenu,
   onOpenMedia,
+  onOpenTask,
   onJumpTo,
 }: {
   message: Message;
@@ -1181,16 +1535,29 @@ function MessageRow({
   members: Member[];
   flash: boolean;
   animateIn: boolean;
+  onOpenMember: (member: Member) => void;
   onAvatarMenu: (e: { clientX: number; clientY: number }, member: Member) => void;
-  onMessageMenu: (e: { clientX: number; clientY: number }, message: Message) => void;
+  onMessageMenu: (
+    e: { clientX: number; clientY: number },
+    message: Message,
+    selectWord?: () => void,
+  ) => void;
   onOpenMedia: (media: Media) => void;
+  onOpenTask: (taskId: number) => void;
   onJumpTo: (id: number) => void;
 }) {
-  // Long press (mobile) opens the same menu as the desktop right-click,
-  // anchored at the press point.
-  const bubbleLongPress = useLongPress((x, y) =>
-    onMessageMenu({ clientX: x, clientY: y }, message),
-  );
+  // Resolve the optional word from the original press before opening the menu.
+  const textBubbleRef = useRef<HTMLDivElement>(null);
+  const touchPressRef = useRef(false);
+  const bubbleLongPress = useLongPress((x, y) => {
+    const bubble = textBubbleRef.current;
+    const range = bubble && messageWordAtPoint(bubble, x, y);
+    onMessageMenu(
+      { clientX: x, clientY: y },
+      message,
+      bubble && range ? () => selectMessageWord(bubble, range) : undefined,
+    );
+  });
   // The entrance animation is latched at mount: this instance plays it
   // only when the row identity is genuinely new (animateIn). The latch
   // keeps the class stable across this instance's re-renders (removing
@@ -1227,12 +1594,7 @@ function MessageRow({
       {!isCeo && (
         <div className="mr-2 w-9 shrink-0">
           {showAvatar ? (
-            <Avatar
-              member={sender}
-              size={36}
-              onContextMenu={(e) => onAvatarMenu(e, sender)}
-              onLongPress={(x, y) => onAvatarMenu({ clientX: x, clientY: y }, sender)}
-            />
+            <ChatAvatar member={sender} onOpen={onOpenMember} onMenu={onAvatarMenu} />
           ) : null}
         </div>
       )}
@@ -1268,11 +1630,25 @@ function MessageRow({
         <div
           className={`${animate ? "bubble-in " : ""}long-press-target flex w-full min-w-0 flex-col gap-1.5`}
           style={{ alignItems: isCeo ? "flex-end" : "flex-start" }}
-          onContextMenu={(e) => onMessageMenu(e, message)}
           {...bubbleLongPress.handlers}
+          onPointerDown={(e) => {
+            touchPressRef.current = e.pointerType === "touch";
+            if (!(e.target as Element).closest("[data-selecting-message]")) {
+              bubbleLongPress.handlers.onPointerDown(e);
+            }
+          }}
+          onTouchStart={(e) => {
+            touchPressRef.current = true;
+            if (!(e.target as Element).closest("[data-selecting-message]")) {
+              bubbleLongPress.handlers.onTouchStart(e);
+            }
+          }}
+          onContextMenu={(e) => {
+            if (!touchPressRef.current) onMessageMenu(e, message);
+          }}
         >
           {isTaskCard ? (
-            <TaskCard task={task} members={members} />
+            <TaskCard task={task} members={members} onOpen={onOpenTask} />
           ) : (
             <>
               {message.media && (
@@ -1280,6 +1656,7 @@ function MessageRow({
               )}
               {message.body && (
                 <div
+                  ref={textBubbleRef}
                   className="min-w-0 max-w-full px-3.5 py-2 text-sm leading-snug"
                   style={{
                     background: isCeo
@@ -1308,12 +1685,7 @@ function MessageRow({
         // phone bubble cap keeps counting only the left column.
         <div className="ml-2 hidden w-9 shrink-0 lg:block">
           {showAvatar ? (
-            <Avatar
-              member={sender}
-              size={36}
-              onContextMenu={(e) => onAvatarMenu(e, sender)}
-              onLongPress={(x, y) => onAvatarMenu({ clientX: x, clientY: y }, sender)}
-            />
+            <ChatAvatar member={sender} onOpen={onOpenMember} onMenu={onAvatarMenu} />
           ) : null}
         </div>
       )}
@@ -1982,6 +2354,7 @@ function SettingsSheet({
   const queryClient = useQueryClient();
   const [discipline, setDiscipline] = useState(state.discipline);
   const [commands, setCommands] = useState<Command[]>(state.commands);
+  const [enterToSend, setEnterToSend] = useState(state.enterToSend);
   const [patrol, setPatrol] = useState(String(state.patrolIntervalSecs));
   const [patrolError, setPatrolError] = useState("");
   const [error, setError] = useState("");
@@ -1991,13 +2364,17 @@ function SettingsSheet({
     patrol.trim() !== "" && Number.isInteger(patrolValue) && patrolValue >= 1 && patrolValue <= 86400;
 
   const save = useMutation({
-    mutationFn: async () =>
+    mutationFn: async (enterToSend: boolean) =>
       await api.updateSettings({
         discipline: discipline.trim(),
         commands,
         patrolIntervalSecs: patrolValue,
+        enterToSend,
       }),
-    onSuccess: () => {
+    onSuccess: (_, savedEnterToSend) => {
+      queryClient.setQueryData<State>(["state"], (current) =>
+        current && { ...current, enterToSend: savedEnterToSend },
+      );
       queryClient.invalidateQueries({ queryKey: ["state"] });
       onClose();
     },
@@ -2006,6 +2383,24 @@ function SettingsSheet({
 
   return (
     <Sheet title="设置" onClose={onClose} closing={closing}>
+      <label
+        className="mb-6 flex min-h-11 cursor-pointer items-center justify-between gap-3 rounded-2xl px-3.5 text-sm font-semibold"
+        style={{ background: "var(--surface-2)" }}
+      >
+        回车键发送
+        <input
+          type="checkbox"
+          role="switch"
+          className="peer sr-only"
+          checked={enterToSend}
+          disabled={save.isPending}
+          onChange={(e) => setEnterToSend(e.target.checked)}
+        />
+        <span
+          aria-hidden="true"
+          className="relative h-6 w-11 shrink-0 rounded-full bg-[var(--dim)] transition-colors after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform peer-checked:bg-[var(--accent)] peer-checked:after:translate-x-5 peer-focus-visible:outline peer-focus-visible:outline-offset-2"
+        />
+      </label>
       <p className="flex items-center gap-1.5 text-sm font-semibold">
         <ScrollText size={14} /> 中转纪律
       </p>
@@ -2135,7 +2530,7 @@ function SettingsSheet({
             setPatrolError("巡查间隔需为不小于 1 秒的整数（秒）");
             return;
           }
-          save.mutate();
+          save.mutate(enterToSend);
         }}
       >
         {save.isPending ? "保存中…" : "保存设置"}
@@ -2195,6 +2590,7 @@ export function App() {
   const [pendings, setPendings] = useState<PendingFile[]>([]);
   const [sendError, setSendError] = useState("");
   const [menu, setMenu] = useState<MenuState>(null);
+  const [detailTaskId, setDetailTaskId] = useState<number | null>(null);
   const [viewer, setViewer] = useState<Media | null>(null);
   const [flashId, setFlashId] = useState<number | null>(null);
   const [memberSheet, setMemberSheet] = useState<Member | null>(null);
@@ -2235,8 +2631,19 @@ export function App() {
   const [atFadeBottom, setAtFadeBottom] = useState(false);
   const atListRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  // Previous stream offsets per row key, for the task-card FLIP glide.
-  const rowPosRef = useRef(new Map<number, number>());
+  const bindMessageScroller = useCallback((scroller: HTMLDivElement | null) => {
+    if (!scroller) return;
+    scrollRef.current = scroller;
+    const content = scroller.querySelector<HTMLElement>("[data-message-scroll-content]");
+    const detach = content && attachChatOverscroll(scroller, content);
+    return () => {
+      detach?.();
+      scrollRef.current = null;
+    };
+  }, []);
+  const committedMessagesRef = useRef<Message[]>([]);
+  const replacementKeysRef = useRef(new Map<number, string>());
+  const taskGlidesRef = useRef(new WeakMap<HTMLElement, Animation>());
   // Stable row identity across the optimistic → confirmed swap: when a
   // send succeeds, each confirmed message id is mapped to the temporary
   // id its optimistic row was rendered with, and the stream keeps using
@@ -2253,12 +2660,6 @@ export function App() {
   // animates in exactly once per identity; any later remount of the
   // same row (list churn, cap changes) renders it settled.
   const enteredKeysRef = useRef(new Set<number>());
-  // The stream's row-order signature at the last commit. The FLIP glide
-  // runs only when the ORDER actually changed (a task card re-sorting
-  // to the newest end) — a pure height change above a row (a media box
-  // settling to its natural ratio, a name line toggling) must move the
-  // rows below instantly with normal reflow, never glide them.
-  const orderSigRef = useRef("");
   // While a FLIP glide is running, scroll corrections land instantly so
   // the viewport settles first and the glide plays inside a stable
   // viewport, instead of a smooth scroll and the glide fighting.
@@ -2385,6 +2786,19 @@ export function App() {
   const [drawerClosing, setDrawerClosing] = useState(false);
   const drawerTimerRef = useRef<number | null>(null);
   const [drawerDrag, setDrawerDrag] = useState<number | null>(null);
+  const drawerOffset = drawerDrag ?? (drawerOpen ? 0 : drawerW);
+  const drawerProgress = drawerW > 0 ? 1 - drawerOffset / drawerW : 0;
+  const drawerSlideTiming = "0.3s cubic-bezier(0.32, 0.72, 0.24, 1)";
+  const drawerGestureThreshold = 10;
+  const backdropPressRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
+
+  const trackBackdropPress = (e: RPointerEvent<HTMLButtonElement>) => {
+    const press = backdropPressRef.current;
+    if (!e.isPrimary || !press) return;
+    if (Math.max(Math.abs(e.clientX - press.x), Math.abs(e.clientY - press.y)) >= drawerGestureThreshold) {
+      press.moved = true;
+    }
+  };
 
   const openDrawer = useCallback(() => {
     if (drawerTimerRef.current != null) {
@@ -2446,7 +2860,7 @@ export function App() {
     if (!g.active) {
       const horizontal = Math.abs(dx);
       const vertical = Math.abs(dy);
-      if (Math.max(horizontal, vertical) < 10) return;
+      if (Math.max(horizontal, vertical) < drawerGestureThreshold) return;
       // Decide once, so a vertical pan can't turn into a drawer drag.
       if (horizontal <= vertical * 1.2 || (g.closing ? dx < 0 : dx > 0)) {
         gestureRef.current = null;
@@ -2796,45 +3210,82 @@ export function App() {
     }
   }, [data]);
 
-  /* ------------------------- task card FLIP glide ------------------------ */
-  // When a task's status changes, the server re-sorts its card message
-  // to the newest end of the stream with a fresh display time. FLIP
-  // turns that reorder into a smooth, non-linear glide: a row that
-  // actually moved is first painted at its previous offset, then
-  // transitioned to its real one. Rows that did not move are untouched.
-  // The glide pass runs ONLY when the row order changed: position
-  // bookkeeping below refreshes on every commit, but applying glides
-  // to rows merely pushed by a height change above them (a media box
-  // settling, a name line toggling) made whole columns shimmer after
-  // every new message — those rows now follow plain instant reflow.
+  const messages = data?.messages;
+  const detailTask = data?.tasks.find((task) => task.id === detailTaskId);
+  // Measure the old rows before React replaces or reorders them.
+  const taskMoves = useMemo(() => {
+    const container = scrollRef.current;
+    const nextById = new Map(messages?.map((message) => [message.id, message]));
+    const moved = new Map<number, string>();
+    for (const message of committedMessagesRef.current.slice(0, -1)) {
+      const next = nextById.get(message.id);
+      if (message.kind === "assignment" && message.taskId != null &&
+          next && next.createdAt > message.createdAt) {
+        moved.set(message.id, next.createdAt);
+      }
+    }
+    const glide = new Map<number, number>();
+    const replace = new Map<number, string>();
+    let anchor: { id: number; top: number } | undefined;
+    if (container && moved.size > 0) {
+      const viewportTop = container.getBoundingClientRect().top + container.clientTop;
+      const viewportBottom = viewportTop + container.clientHeight;
+      for (const row of Array.from(container.querySelectorAll<HTMLElement>("[data-message-id]"))) {
+        const id = Number(row.dataset.messageId);
+        const rect = row.getBoundingClientRect();
+        const visible = rect.bottom > viewportTop && rect.top < viewportBottom;
+        const moveTime = moved.get(id);
+        if (moveTime) {
+          if (visible) glide.set(id, rect.top - viewportTop);
+          else replace.set(id, moveTime);
+        } else if (visible && !anchor && nextById.has(id)) {
+          anchor = { id, top: rect.top - viewportTop };
+        }
+      }
+    }
+    return { glide, replace, anchor };
+  }, [messages]);
+
   useLayoutEffect(() => {
+    committedMessagesRef.current = messages ?? [];
+    for (const [id, key] of taskMoves.replace) {
+      replacementKeysRef.current.set(id, key);
+    }
+
     const container = scrollRef.current;
     if (!container) return;
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const rows = container.querySelectorAll<HTMLElement>("[data-row-id]");
-    const sig = Array.from(rows, (el) => el.dataset.rowId ?? "").join(",");
-    const orderChanged = sig !== orderSigRef.current;
-    orderSigRef.current = sig;
-    rows.forEach((el) => {
-      const id = Number(el.dataset.rowId);
-      if (!Number.isFinite(id)) return;
-      const top = el.offsetTop;
-      const prev = rowPosRef.current.get(id);
-      rowPosRef.current.set(id, top);
-      if (!orderChanged || reduce || prev == null || Math.abs(prev - top) < 2) return;
-      const dy = prev - top;
+    const { anchor, glide, replace } = taskMoves;
+    const rowFor = (id: number) =>
+      container.querySelector<HTMLElement>(`[data-message-id="${id}"]`);
+    const relativeTop = (row: HTMLElement) =>
+      row.getBoundingClientRect().top - container.getBoundingClientRect().top - container.clientTop;
+    if (replace.size > 0 && anchor) {
+      const row = rowFor(anchor.id);
+      if (row) {
+        // Compensate only for displacement still present after native
+        // scroll anchoring, before the browser paints the new order.
+        const delta = relativeTop(row) - anchor.top;
+        if (Math.abs(delta) >= 1) {
+          container.scrollTo({ top: container.scrollTop + delta, behavior: "instant" });
+        }
+      }
+    }
+
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    for (const [id, previousTop] of glide) {
+      const row = rowFor(id);
+      if (!row) continue;
+      taskGlidesRef.current.get(row)?.cancel();
+      const dy = previousTop - relativeTop(row);
+      if (Math.abs(dy) < 2) continue;
       glideUntilRef.current = Date.now() + 620;
-      el.style.transition = "none";
-      el.style.transform = `translateY(${dy}px)`;
-      requestAnimationFrame(() => {
-        el.style.transition = "transform 0.6s cubic-bezier(0.22, 0.9, 0.26, 1)";
-        el.style.transform = "";
-        window.setTimeout(() => {
-          el.style.transition = "";
-        }, 680);
-      });
-    });
-  });
+      const animation = row.animate(
+        [{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }],
+        { duration: 600, easing: "cubic-bezier(0.22, 0.9, 0.26, 1)" },
+      );
+      taskGlidesRef.current.set(row, animation);
+    }
+  }, [messages, taskMoves]);
 
   /* --------------------------- typing presence --------------------------- */
   // A typing signal is displayable only when it arrived within 15s of
@@ -2967,6 +3418,7 @@ export function App() {
     (
       e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
       message: Message,
+      selectWord?: () => void,
     ) => {
       e.preventDefault?.();
       e.stopPropagation?.();
@@ -2990,6 +3442,9 @@ export function App() {
             );
           },
         });
+      }
+      if (selectWord) {
+        items.push({ label: "选词", icon: <TextCursor size={16} />, onSelect: selectWord });
       }
       const media = message.media;
       if (media) {
@@ -3135,13 +3590,17 @@ export function App() {
 
   return (
     <div
-      className="fixed inset-0 flex overflow-hidden"
+      className="muse-app fixed inset-0 flex overflow-hidden"
       style={{ background: "var(--bg)", color: "var(--text)" }}
-      onContextMenu={(e) => {
-        // The app ships its own context menus; the browser's stays off —
-        // except inside text fields, where native editing menus still help.
-        const t = e.target as HTMLElement;
-        if (!t.closest("input, textarea, select")) e.preventDefault();
+      onPointerDownCapture={(e) => {
+        // Pointer type follows the current gesture on devices with both touch and a mouse.
+        document.documentElement.dataset.musePointer = e.pointerType;
+      }}
+      onContextMenuCapture={(e) => {
+        if (e.target instanceof Element &&
+            !e.target.closest("input, textarea, select, :read-write, [data-selecting-message]")) {
+          e.preventDefault();
+        }
       }}
     >
       <SafeAreaTopScrim backgroundColor="var(--surface)" />
@@ -3165,8 +3624,7 @@ export function App() {
 
         <div className="flex min-w-0 flex-1 flex-col">
           <>
-              {/* Message stream — no header bar, hidden scrollbar, soft
-                  gradient masks where content continues off-screen. The
+              {/* Message stream — no header bar and a hidden scrollbar. The
                   wrapper carries NO overflow or touch-action of its own:
                   the scroller inside is the one and only scroll
                   container, and it declares overflow-x: hidden +
@@ -3212,51 +3670,65 @@ export function App() {
                     pan-y keep vertical panning (with momentum) fully
                     native; overflow-x: hidden on the container itself
                     is the horizontal lock for the list. Stop boundary
-                    chaining and bounce on the scroller itself. */}
+                    chaining on the scroller and translate only its
+                    content for the visual rebound. */}
                 <div
-                  ref={scrollRef}
+                  ref={bindMessageScroller}
                   className="no-scrollbar h-full overflow-x-hidden overflow-y-auto py-2 pt-safe"
                   style={{ touchAction: "pan-y", overscrollBehavior: "none" }}
                 >
-                  {grouped.map(({ msg, showDivider, showName, showAvatar }) => {
-                    // Rows render under their stable key (the temp id
-                    // for a message the CEO sent this session), so the
-                    // optimistic → confirmed swap reconciles in place.
-                    const rowKey = rowKeyByIdRef.current.get(msg.id) ?? msg.id;
-                    return (
-                      <div key={rowKey} data-row-id={rowKey}>
-                        {showDivider && (
-                          <p className="py-2 text-center text-xs" style={{ color: "var(--dim)" }}>
-                            {timeDividerLabel(msg.createdAt)}
-                          </p>
-                        )}
-                        <MessageRow
-                          message={msg}
-                          sender={msg.senderId != null ? memberById.get(msg.senderId) : undefined}
-                          isCeo={msg.senderId != null && msg.senderId === ceo?.id}
-                          showName={showName}
-                          showAvatar={showAvatar}
-                          task={msg.taskId != null ? taskById.get(msg.taskId) : undefined}
-                          members={data.members}
-                          flash={flashId === msg.id}
-                          animateIn={!enteredKeysRef.current.has(rowKey)}
-                          onAvatarMenu={openAvatarMenu}
-                          onMessageMenu={openMessageMenu}
-                          onOpenMedia={showViewer}
-                          onJumpTo={jumpTo}
-                        />
-                      </div>
-                    );
-                  })}
-                  {data.typingSignals
-                    .filter((s) => typingActive(s, data.messages))
-                    .map((s) => {
-                      const m = memberById.get(s.memberId);
-                      return m ? (
-                        <TypingIndicator key={s.id} signal={s} member={m} onRetire={retireTyping} />
-                      ) : null;
-                    })}
-                  <div className="h-2" />
+                  {/* Clip translated overflow to keep scrollHeight stable. The
+                      relative layer keeps row offsetTop stable during rebound. */}
+                  <div className="overflow-clip">
+                    <div className="relative" data-message-scroll-content>
+                      {grouped.map(({ msg, showDivider, showName, showAvatar }) => {
+                        // Rows render under their stable key (the temp id
+                        // for a message the CEO sent this session), so the
+                        // optimistic → confirmed swap reconciles in place.
+                        const rowKey = rowKeyByIdRef.current.get(msg.id) ?? msg.id;
+                        const replacementKey = taskMoves.replace.get(msg.id) ?? replacementKeysRef.current.get(msg.id);
+                        return (
+                          <div
+                            key={replacementKey ? `${rowKey}:${replacementKey}` : rowKey}
+                            data-row-id={rowKey}
+                            data-message-id={msg.id}
+                          >
+                            {showDivider && (
+                              <p className="py-2 text-center text-xs" style={{ color: "var(--dim)" }}>
+                                {timeDividerLabel(msg.createdAt)}
+                              </p>
+                            )}
+                            <MessageRow
+                              message={msg}
+                              sender={msg.senderId != null ? memberById.get(msg.senderId) : undefined}
+                              isCeo={msg.senderId != null && msg.senderId === ceo?.id}
+                              showName={showName}
+                              showAvatar={showAvatar}
+                              task={msg.taskId != null ? taskById.get(msg.taskId) : undefined}
+                              members={data.members}
+                              flash={flashId === msg.id}
+                              animateIn={!enteredKeysRef.current.has(rowKey)}
+                              onOpenMember={showMemberSheet}
+                              onAvatarMenu={openAvatarMenu}
+                              onMessageMenu={openMessageMenu}
+                              onOpenMedia={showViewer}
+                              onOpenTask={setDetailTaskId}
+                              onJumpTo={jumpTo}
+                            />
+                          </div>
+                        );
+                      })}
+                      {data.typingSignals
+                        .filter((s) => typingActive(s, data.messages))
+                        .map((s) => {
+                          const m = memberById.get(s.memberId);
+                          return m ? (
+                            <TypingIndicator key={s.id} signal={s} member={m} onRetire={retireTyping} />
+                          ) : null;
+                        })}
+                      <div className="h-2" />
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -3547,7 +4019,12 @@ export function App() {
                         // Escape falls through to the window handler,
                         // which closes the picker first.
                       }
-                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      if (
+                        data.enterToSend &&
+                        e.key === "Enter" &&
+                        !e.shiftKey &&
+                        !e.nativeEvent.isComposing
+                      ) {
                         e.preventDefault();
                         submit();
                       }
@@ -3569,7 +4046,7 @@ export function App() {
         </div>
       </div>
 
-      {/* Mobile sidebar drawer: backdrop fades with the drag, the panel
+      {/* Mobile sidebar drawer: backdrop blur follows the drag, the panel
           follows the finger, and it is fully removed from layout on lg. */}
       <div
         className="fixed inset-0 z-40 lg:hidden"
@@ -3584,13 +4061,20 @@ export function App() {
           aria-label="关闭侧边栏"
           className="overlay-backdrop absolute inset-0 h-full w-full cursor-default"
           style={{
-            background: "rgba(0,0,0,0.4)",
-            backgroundImage: "none",
-            opacity: drawerDrag != null ? 1 - drawerDrag / drawerW : drawerOpen ? 1 : 0,
-            transition: drawerDrag != null ? "none" : "opacity 0.28s ease",
+            backgroundColor: "transparent",
+            backdropFilter: drawerProgress ? `blur(${BACKDROP_BLUR_MAX_PX * drawerProgress}px)` : "none",
+            transition: drawerDrag != null ? "none" : `backdrop-filter ${drawerSlideTiming}`,
             touchAction: "pan-y",
           }}
-          onClick={closeDrawer}
+          onPointerDown={(e) => {
+            if (e.isPrimary) backdropPressRef.current = { x: e.clientX, y: e.clientY, moved: false };
+          }}
+          onPointerMove={trackBackdropPress}
+          onPointerUp={trackBackdropPress}
+          onClick={(e) => {
+            // A browser can synthesize a click after a short drag.
+            if (e.detail === 0 || !backdropPressRef.current?.moved) closeDrawer();
+          }}
           onTouchStart={onSwipeStart}
           onTouchMove={onSwipeMove}
           onTouchEnd={onSwipeEnd}
@@ -3600,8 +4084,8 @@ export function App() {
           className="absolute right-0 top-0 h-full"
           style={{
             width: drawerW,
-            transform: `translateX(${drawerDrag != null ? drawerDrag : drawerOpen ? 0 : drawerW}px)`,
-            transition: drawerDrag != null ? "none" : "transform 0.3s cubic-bezier(0.32, 0.72, 0.24, 1)",
+            transform: `translateX(${drawerOffset}px)`,
+            transition: drawerDrag != null ? "none" : `transform ${drawerSlideTiming}`,
             boxShadow: "-12px 0 32px rgba(0,0,0,0.18)",
             touchAction: "pan-y",
           }}
@@ -3619,6 +4103,15 @@ export function App() {
           open state only and never to pointer position. */}
       {menu && (
         <ContextMenu menu={menu} onClose={closeMenu} closing={closingOverlays.has("menu")} />
+      )}
+      {detailTask && (
+        <TaskDetails
+          key={detailTask.id}
+          task={detailTask}
+          members={data.members}
+          messages={data.messages}
+          onClose={() => setDetailTaskId(null)}
+        />
       )}
       {viewer && (
         <MediaViewer media={viewer} onClose={closeViewer} closing={closingOverlays.has("viewer")} />

@@ -382,16 +382,33 @@ body {
   }
 }
 
-/* Long-press targets (message bubbles, avatars, member rows): the
-   system touch callout (iOS's own copy/lookup popover) must not race
-   the app's 500ms long-press menu, and vertical panning stays with the
-   browser so a scroll takeover cancels the press via pointercancel —
-   a normal scroll therefore never trips the menu. Horizontal drags
-   stay script-driven (the drawer swipe), and the press handler itself
-   cancels on any movement past its tolerance. */
+/* Let vertical scrolling cancel the app's long-press timer. */
 .long-press-target {
-  -webkit-touch-callout: none;
   touch-action: pan-y;
+}
+
+/* Task details are portaled to body, outside the main app element. */
+:is(.muse-app, .task-details-dialog) {
+  -webkit-touch-callout: none;
+}
+
+@media (pointer: coarse) {
+  html:not([data-muse-pointer]) :is(.muse-app, .task-details-dialog) {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
+html[data-muse-pointer="touch"] :is(.muse-app, .task-details-dialog) {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Native editing and the message menu's explicit selection. */
+:is(.muse-app, .task-details-dialog) :is(input, textarea, select, :read-write, [data-selecting-message]) {
+  -webkit-touch-callout: default;
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 /* Chat bubble width cap for text and media messages. On phones the cap
@@ -607,4 +624,177 @@ body {
   .text-\[10px\] {
     font-size: 11px;
   }
+}
+
+.task-card-details-trigger {
+  background: transparent !important;
+  border: 0;
+  min-height: 0;
+  cursor: pointer;
+}
+
+.task-card-details-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.task-details-dialog {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  overflow: hidden;
+}
+
+.task-details-dialog[open] {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+}
+
+.task-details-dialog::backdrop {
+  background: transparent;
+}
+
+.task-details-scrim {
+  position: absolute;
+  inset: 0;
+  background: transparent;
+}
+
+.task-details-panel {
+  position: relative;
+  width: min(100%, 620px);
+  min-height: 0;
+  max-height: 100%;
+  display: flex;
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 26px;
+  box-shadow: 0 24px 85px rgba(0, 0, 0, 0.28), 0 4px 16px rgba(0, 0, 0, 0.12);
+}
+
+.task-details-content {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: 100%;
+}
+
+.task-details-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px clamp(16px, 4vw, 28px);
+  gap: 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--dim-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.task-details-close {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--surface-2);
+}
+
+.task-details-scroll {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 20px clamp(16px, 4vw, 28px) 26px;
+  overflow-wrap: anywhere;
+}
+
+.task-details-scroll h2 {
+  font-size: clamp(20px, 4vw, 27px);
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.task-details-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  margin-top: 16px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--surface-2);
+  font-size: 14px;
+}
+
+.task-details-meta dt,
+.task-details-step time {
+  color: var(--dim-2);
+  font-size: 12px;
+}
+
+.task-details-meta dd {
+  margin-top: 3px;
+  font-weight: 600;
+}
+
+.task-details-section {
+  margin-top: 20px;
+}
+
+.task-details-section h3 {
+  margin-bottom: 8px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.task-details-text {
+  white-space: pre-wrap;
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.task-dispatch-context {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+}
+
+.task-dispatch-context dt {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.task-dispatch-context dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.task-details-timeline {
+  display: grid;
+  list-style: none;
+  gap: 12px;
+}
+
+.task-details-timeline li {
+  border-inline-start: 2px solid var(--border);
+  padding-inline-start: 12px;
+}
+
+.task-details-step {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  margin-bottom: 4px;
+  font-size: 13px;
 }

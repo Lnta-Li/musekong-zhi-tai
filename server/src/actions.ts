@@ -156,10 +156,18 @@ body: z.string(),
 createdAt: z.string(),
 });
 
+const dispatchContextSchema = z.strictObject({
+context: z.string(),
+employeeCard: z.string(),
+commands: z.string(),
+gmMessage: z.string(),
+}).refine((pack) => Object.values(pack).some((part) => part.trim()), "派发上下文不能为空");
+
 const taskOut = z.object({
 id: z.number(),
 title: z.string(),
 detail: z.string(),
+dispatchContext: dispatchContextSchema.nullable(),
 assigneeId: z.number().nullable(),
 status: z.enum(["queued", "working", "review", "done", "cancelled"]),
 progress: z.number(),
@@ -187,6 +195,7 @@ tasks: z.array(taskOut),
 commands: z.array(commandOut),
 discipline: z.string(),
 patrolIntervalSecs: z.number(),
+enterToSend: z.boolean(),
 typingSignals: z.array(typingSignalOut),
 });
 
@@ -273,11 +282,13 @@ async function loadSettings(db: Db): Promise<{
 commands: z.infer<typeof commandOut>[];
 discipline: string;
 patrolIntervalSecs: number;
+enterToSend: boolean;
 }> {
 const rows = await db.select().from(schema.settings);
 let commands = DEFAULT_COMMANDS;
 let discipline = DEFAULT_DISCIPLINE;
 let patrolIntervalSecs = DEFAULT_PATROL_INTERVAL_SECS;
+let enterToSend = false;
 for (const row of rows) {
 if (row.key === "commands") {
 try {
@@ -288,6 +299,7 @@ if (parsed.success && parsed.data.length > 0) commands = parsed.data;
 }
 }
 if (row.key === "discipline" && row.value.trim()) discipline = row.value;
+if (row.key === "enter_to_send") enterToSend = row.value === "true";
 if (row.key === "patrol_interval_secs") {
 const n = Number(row.value);
 if (
@@ -299,7 +311,7 @@ patrolIntervalSecs = n;
 }
 }
 }
-return { commands, discipline, patrolIntervalSecs};
+return { commands, discipline, patrolIntervalSecs, enterToSend };
 }
 
 async function loadState(ctx: Ctx, db: Db): Promise<StateResponse> {
@@ -328,7 +340,7 @@ const typingRows = await db
 .from(schema.typingSignals)
 .where(gt(schema.typingSignals.createdAt, new Date(Date.now() - 45_000)))
 .orderBy(asc(schema.typingSignals.id));
-const { commands, discipline, patrolIntervalSecs} = await loadSettings(db);
+const { commands, discipline, patrolIntervalSecs, enterToSend } = await loadSettings(db);
 
 const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
 const byId = new Map(messageRows.map((r) => [r.id, r]));
@@ -459,6 +471,7 @@ return {
 commands,
 discipline,
 patrolIntervalSecs,
+enterToSend,
 typingSignals: typingRows.map((s) => ({
 id: s.id,
 memberId: s.memberId,
@@ -498,6 +511,7 @@ tasks: taskRows.map((t) => ({
 id: t.id,
 title: t.title,
 detail: t.detail,
+dispatchContext: t.dispatchContext,
 assigneeId: t.assigneeId,
 status: t.status,
 progress: t.progress,
@@ -754,6 +768,7 @@ title: z.string().trim().min(1).max(120),
 detail: z.string().trim().max(2000),
 assigneeId: z.number().int().positive().optional(),
 announcement: z.string().trim().max(2000).optional(),
+dispatchContext: dispatchContextSchema.optional(),
 }),
 response: z.object({ id: z.number()}),
 handler: async (ctx, args): Promise<{ id: number}> => {
@@ -769,6 +784,7 @@ const inserted = await db
 .values({
 title: args.title,
 detail: args.detail,
+dispatchContext: args.dispatchContext,
 assigneeId: args.assigneeId?? null,
 status: "queued",
 progress: 0,
@@ -807,6 +823,26 @@ taskId,
 if (args.assigneeId!= null) await syncMemberStatus(db, args.assigneeId);
 ctx.invalidateQueries();
 return { id: taskId};
+},
+}),
+
+setTaskDispatchContext: defineAction({
+description:
+"Stores or replaces the exact dispatch text for an existing task. Pass the task ID and the four original text sections. Include credential status only. This action does not post a chat message or move the task card.",
+request: z.object({
+taskId: z.number().int().positive(),
+dispatchContext: dispatchContextSchema,
+}),
+response: okResponse,
+handler: async (ctx, args) => {
+const db = ctx.db<typeof schema>();
+const [task] = await db.update(schema.tasks)
+.set({ dispatchContext: args.dispatchContext })
+.where(eq(schema.tasks.id, args.taskId))
+.returning({ id: schema.tasks.id });
+if (!task) throw new Error("任务不存在");
+ctx.invalidateQueries();
+return { ok: true as const };
 },
 }),
 
@@ -950,7 +986,7 @@ return { ok: true as const};
 
 updateSettings: defineAction({
 description:
-"Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and — when provided — the GM patrol interval in seconds (settings key patrol_interval_secs, minimum 1; the patrol reads it each round, so saving takes effect immediately).",
+"Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and — when provided — the GM patrol interval in seconds (settings key patrol_interval_secs, minimum 1; the patrol reads it each round, so saving takes effect immediately) and the Enter-to-send preference.",
 request: z.object({
 discipline: z.string().trim().min(1).max(8000),
 commands: z.array(commandOut).min(1).max(12),
@@ -960,6 +996,7 @@ patrolIntervalSecs: z
 .min(MIN_PATROL_INTERVAL_SECS)
 .max(MAX_PATROL_INTERVAL_SECS)
 .optional(),
+enterToSend: z.boolean().optional(),
 }),
 response: okResponse,
 handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
@@ -973,6 +1010,9 @@ rows.push({
 key: "patrol_interval_secs",
 value: String(args.patrolIntervalSecs),
 });
+}
+if (args.enterToSend !== undefined) {
+rows.push({ key: "enter_to_send", value: String(args.enterToSend) });
 }
 for (const row of rows) {
 const existing = await db
