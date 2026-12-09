@@ -1,4 +1,30 @@
 // @bun
+var __defProp = Object.defineProperty;
+var __returnValue = (v) => v;
+function __exportSetter(name, newValue) {
+  this[name] = __returnValue.bind(null, newValue);
+}
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, {
+      get: all[name],
+      enumerable: true,
+      configurable: true,
+      set: __exportSetter.bind(all, name)
+    });
+};
+
+// src/schema.ts
+var exports_schema = {};
+__export(exports_schema, {
+  members: () => members,
+  messages: () => messages,
+  quotas: () => quotas,
+  settings: () => settings,
+  tasks: () => tasks,
+  typingSignals: () => typingSignals
+});
+
 // ../node_modules/zod/v4/core/core.js
 var _a;
 function $constructor(name, initializer, params) {
@@ -5262,6 +5288,9 @@ function bindIfParam(value, column) {
 var eq = (left, right) => {
   return sql`${left} = ${bindIfParam(right, left)}`;
 };
+var ne = (left, right) => {
+  return sql`${left} <> ${bindIfParam(right, left)}`;
+};
 var gt = (left, right) => {
   return sql`${left} > ${bindIfParam(right, left)}`;
 };
@@ -6181,6 +6210,7 @@ var members = sqliteTable("members", {
   color: text("color").notNull().default("#8e8e93"),
   avatarKey: text("avatar_key"),
   avatarBlobKey: text("avatar_blob_key"),
+  coverBlobKey: text("cover_blob_key"),
   profileNote: text("profile_note").notNull().default(""),
   status: text("status", { enum: ["idle", "working", "offline"] }).notNull().default("idle"),
   credentialStatus: text("credential_status", {
@@ -6269,6 +6299,7 @@ var memberOut = object({
   color: string2(),
   avatarKey: string2().nullable(),
   avatarUrl: string2().nullable(),
+  coverUrl: string2().nullable(),
   profileNote: string2(),
   status: _enum(["idle", "working", "offline"]),
   credentialStatus: _enum(["saved", "none"]),
@@ -6401,11 +6432,14 @@ var stateResponse = object({
   discipline: string2(),
   patrolIntervalSecs: number2(),
   enterToSend: boolean2(),
+  relayContextCount: number2(),
   typingSignals: array(typingSignalOut)
 });
 var DEFAULT_PATROL_INTERVAL_SECS = 10;
 var MIN_PATROL_INTERVAL_SECS = 1;
 var MAX_PATROL_INTERVAL_SECS = 86400;
+var DEFAULT_RELAY_CONTEXT_COUNT = 10;
+var relayContextCountSchema = int().positive();
 var REPORT_TOKENS = ["\u3010\u5206\u6D3E\u3011", "\u3010\u8FDB\u5EA6\u3011", "\u3010\u6210\u679C\u3011"];
 function isGmTaskReport(row, gmId) {
   if (gmId == null || row.senderId !== gmId)
@@ -6463,6 +6497,7 @@ async function loadSettings(db) {
   let discipline = DEFAULT_DISCIPLINE;
   let patrolIntervalSecs = DEFAULT_PATROL_INTERVAL_SECS;
   let enterToSend = false;
+  let relayContextCount = DEFAULT_RELAY_CONTEXT_COUNT;
   for (const row of rows) {
     if (row.key === "commands") {
       try {
@@ -6473,6 +6508,11 @@ async function loadSettings(db) {
     }
     if (row.key === "discipline" && row.value.trim())
       discipline = row.value;
+    if (row.key === "relay_context_count") {
+      const parsed = relayContextCountSchema.safeParse(Number(row.value));
+      if (parsed.success)
+        relayContextCount = parsed.data;
+    }
     if (row.key === "enter_to_send")
       enterToSend = row.value === "true";
     if (row.key === "patrol_interval_secs") {
@@ -6482,15 +6522,15 @@ async function loadSettings(db) {
       }
     }
   }
-  return { commands, discipline, patrolIntervalSecs, enterToSend };
+  return { commands, discipline, patrolIntervalSecs, enterToSend, relayContextCount };
 }
 async function loadState(ctx, db) {
   const memberRows = await db.select().from(members).orderBy(asc(members.sortOrder), asc(members.id));
   const quotaRows = await db.select().from(quotas).orderBy(asc(quotas.sortOrder), asc(quotas.id));
   const taskRows = await db.select().from(tasks).orderBy(desc(tasks.id)).limit(60);
   const messageRows = await db.select().from(messages).orderBy(desc(messages.id)).limit(200);
-  const typingRows = await db.select().from(typingSignals).where(gt(typingSignals.createdAt, new Date(Date.now() - 45000))).orderBy(asc(typingSignals.id));
-  const { commands, discipline, patrolIntervalSecs, enterToSend } = await loadSettings(db);
+  const typingRows = await db.select().from(typingSignals).where(gt(typingSignals.createdAt, new Date(Date.now() - 600000))).orderBy(asc(typingSignals.id));
+  const { commands, discipline, patrolIntervalSecs, enterToSend, relayContextCount } = await loadSettings(db);
   const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
   const byId = new Map(messageRows.map((r) => [r.id, r]));
   const missingQuoteIds = [
@@ -6567,6 +6607,7 @@ async function loadState(ctx, db) {
     });
   }
   const avatarUrlById = new Map;
+  const coverUrlById = new Map;
   for (const m of memberRows) {
     if (m.avatarBlobKey) {
       try {
@@ -6575,11 +6616,19 @@ async function loadState(ctx, db) {
         avatarUrlById.set(m.id, null);
       }
     }
+    if (m.coverBlobKey) {
+      try {
+        coverUrlById.set(m.id, await ctx.blobs.getUrl(m.coverBlobKey));
+      } catch {
+        coverUrlById.set(m.id, null);
+      }
+    }
   }
   return {
     commands,
     discipline,
     patrolIntervalSecs,
+    relayContextCount,
     enterToSend,
     typingSignals: typingRows.map((s) => ({
       id: s.id,
@@ -6598,6 +6647,7 @@ async function loadState(ctx, db) {
       color: m.color,
       avatarKey: m.avatarKey,
       avatarUrl: avatarUrlById.get(m.id) ?? null,
+      coverUrl: coverUrlById.get(m.id) ?? null,
       profileNote: m.profileNote,
       status: m.status,
       credentialStatus: m.credentialStatus,
@@ -6681,7 +6731,7 @@ async function resolveTaskId(db, memberId, kind, taskId) {
 }
 var Actions = {
   getState: defineAction({
-    description: "Returns the full console state: member roster with quotas and live status, recent group-chat messages (with media attachments, quote links, and @-mentions as data; a task card message sorts and timestamps by its task's latest status change), tasks \u2014 each carrying its GM report texts \uFF08\u5206\u6D3E/\u8FDB\u5EA6/\u6210\u679C\u6C47\u62A5\uFF09 as `reports`, folded out of the message stream into the task card's report area \u2014 the member command set, the relay discipline text, the GM patrol interval in seconds, and live typing signals from the last 45 seconds.",
+    description: "Returns the full console state: member roster with quotas and live status, recent group-chat messages (with media attachments, quote links, and @-mentions as data; a task card message sorts and timestamps by its task's latest status change), tasks \u2014 each carrying its GM report texts \uFF08\u5206\u6D3E/\u8FDB\u5EA6/\u6210\u679C\u6C47\u62A5\uFF09 as `reports`, folded out of the message stream into the task card's report area \u2014 the member command set, the relay discipline text, the GM patrol interval in seconds, and live typing signals from the last 10 minutes.",
     request: object({}),
     response: stateResponse,
     async handler(ctx) {
@@ -6796,6 +6846,48 @@ var Actions = {
       return { ok: true };
     }
   }),
+  setCeoCover: defineAction({
+    description: "Stores the CEO's self-uploaded profile cover image and shows it at the top of his profile card immediately. Only the CEO member's cover is changed; tool members' covers are GM-maintained via setMemberCover.",
+    request: object({ file: fileArg }),
+    response: okResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      if (!args.file.mimeType.startsWith("image/"))
+        throw new Error("\u80CC\u666F\u56FE\u5FC5\u987B\u662F\u56FE\u7247\u6587\u4EF6");
+      const ceo = (await db.select().from(members).where(eq(members.role, "ceo")).limit(1))[0];
+      if (!ceo)
+        throw new Error("\u7FA4\u6210\u5458\u6570\u636E\u4E0D\u5B8C\u6574\uFF1A\u7F3A\u5C11 CEO");
+      const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
+      const blobKey = `covers/ceo-${Date.now()}-${safeName}`;
+      await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
+        contentType: args.file.mimeType
+      });
+      await db.update(members).set({ coverBlobKey: blobKey }).where(eq(members.id, ceo.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  setMemberCover: defineAction({
+    description: "Stores a member's profile cover (background poster) image; the profile card shows it immediately as a fixed-height banner whose bottom fades into the card. GM-maintained \u2014 typically set from a portrait the member generated of themselves. Clear it via updateMember with coverBlobKey: null.",
+    request: object({ memberId: number2().int().positive(), file: fileArg }),
+    response: okResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      if (!args.file.mimeType.startsWith("image/"))
+        throw new Error("\u80CC\u666F\u56FE\u5FC5\u987B\u662F\u56FE\u7247\u6587\u4EF6");
+      const member = (await db.select().from(members).where(eq(members.id, args.memberId)).limit(1))[0];
+      if (!member)
+        throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
+      const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
+      const blobKey = `covers/member-${member.id}-${Date.now()}-${safeName}`;
+      await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
+        contentType: args.file.mimeType
+      });
+      await db.update(members).set({ coverBlobKey: blobKey }).where(eq(members.id, member.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
   createTask: defineAction({
     description: "Creates a task in the console (used by the GM when dispatching work to a member). Starts as queued/\u63A5\u6536\u4E2D\uFF1B the assignee's first progress post moves it to working/\u8FDB\u884C\u4E2D and a result post completes it \uFF08\u5DF2\u5B8C\u6210\uFF09 \u2014 every status change bumps the task card to the newest position of the chat stream with a fresh display time. In the group stream the task appears as a standalone task-card message (kind=assignment with an empty body \u2014 the card shows the task title, assignee, status, and below them the GM's report area). The card message is posted by the task's assignee (sender = assignee), not by the GM \u2014 a task assigned to the GM is posted by the GM, and an unassigned task falls back to the GM as sender. The GM's optional announcement wording is posted as its own separate message right after the card, never inside it \u2014 unless the announcement is itself a report text (opens with \u3010\u5206\u6D3E\u3011), in which case it folds into the card's report area like every GM report.",
     request: object({
@@ -6847,6 +6939,53 @@ var Actions = {
         await syncMemberStatus(db, args.assigneeId);
       ctx.invalidateQueries();
       return { id: taskId };
+    }
+  }),
+  getRelayPackage: defineAction({
+    description: "Returns the latest group text verbatim, the target member's public employee card, and the configured command set. Fill gmMessage and pass the result as dispatchContext to createTask or setTaskDispatchContext.",
+    request: object({ memberId: number2().int().positive() }),
+    response: dispatchContextSchema,
+    handler: async (ctx, { memberId }) => {
+      const db = ctx.db();
+      const { members: members2, messages: messages2 } = exports_schema;
+      const [member] = await db.select({
+        name: members2.name,
+        department: members2.department,
+        title: members2.title,
+        capabilities: members2.capabilities,
+        profileNote: members2.profileNote,
+        credentialStatus: members2.credentialStatus
+      }).from(members2).where(eq(members2.id, memberId)).limit(1);
+      if (!member)
+        throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
+      const { commands, relayContextCount } = await loadSettings(db);
+      const recent = await db.select({
+        body: messages2.body,
+        createdAt: messages2.createdAt,
+        senderId: messages2.senderId,
+        senderName: members2.name
+      }).from(messages2).leftJoin(members2, eq(messages2.senderId, members2.id)).where(ne(messages2.body, "")).orderBy(desc(messages2.createdAt), desc(messages2.id)).limit(relayContextCount);
+      return {
+        context: recent.reverse().map(({ body, createdAt, senderId, senderName }) => {
+          const sender = senderName ?? (senderId == null ? "\u7CFB\u7EDF" : `\u6210\u5458 #${senderId}`);
+          return `[${createdAt.toISOString()}] ${sender}
+${body}`;
+        }).join(`
+
+`),
+        employeeCard: [
+          `\u540D\u79F0\uFF1A${member.name}`,
+          `\u90E8\u95E8\uFF1A${member.department}`,
+          `\u804C\u79F0\uFF1A${member.title}`,
+          `\u80FD\u529B\u8BF4\u660E\uFF1A${member.capabilities}`,
+          `\u63A5\u5165\uFF0F\u4EBA\u683C\u5907\u6CE8\uFF1A${member.profileNote}`,
+          `\u51ED\u8BC1\u72B6\u6001\uFF1A${member.credentialStatus === "saved" ? "\u5DF2\u8BB0\u5F55" : "\u672A\u8BB0\u5F55"}`
+        ].join(`
+`),
+        commands: commands.map(({ token, name, description }) => `${token} ${name}\uFF1A${description}`).join(`
+`),
+        gmMessage: ""
+      };
     }
   }),
   setTaskDispatchContext: defineAction({
@@ -6990,12 +7129,13 @@ var Actions = {
     }
   }),
   updateSettings: defineAction({
-    description: "Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and \u2014 when provided \u2014 the GM patrol interval in seconds (settings key patrol_interval_secs, minimum 1; the patrol reads it each round, so saving takes effect immediately) and the Enter-to-send preference.",
+    description: "Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and \u2014 when provided \u2014 the GM patrol interval in seconds (settings key patrol_interval_secs, minimum 1; the patrol reads it each round, so saving takes effect immediately) the Enter-to-send preference, and the number of recent messages included in relay packages.",
     request: object({
       discipline: string2().trim().min(1).max(8000),
       commands: array(commandOut).min(1).max(12),
       patrolIntervalSecs: number2().int().min(MIN_PATROL_INTERVAL_SECS).max(MAX_PATROL_INTERVAL_SECS).optional(),
-      enterToSend: boolean2().optional()
+      enterToSend: boolean2().optional(),
+      relayContextCount: relayContextCountSchema.optional()
     }),
     response: okResponse,
     handler: async (ctx, args) => {
@@ -7012,6 +7152,9 @@ var Actions = {
       }
       if (args.enterToSend !== undefined) {
         rows.push({ key: "enter_to_send", value: String(args.enterToSend) });
+      }
+      if (args.relayContextCount !== undefined) {
+        rows.push({ key: "relay_context_count", value: String(args.relayContextCount) });
       }
       for (const row of rows) {
         const existing = await db.select().from(settings).where(eq(settings.key, row.key)).limit(1);
@@ -7068,7 +7211,7 @@ var Actions = {
     }
   }),
   updateMember: defineAction({
-    description: "Edits a member's name, department, title, capabilities, profile note, avatar key, online status, or credential status. Also how the CEO renames himself.",
+    description: "Edits a member's name, department, title, capabilities, profile note, avatar key, cover blob key, online status, or credential status. Also how the CEO renames himself. Passing coverBlobKey: null clears the member's profile cover back to the default.",
     request: object({
       id: number2().int().positive(),
       name: string2().trim().min(1).max(40).optional(),
@@ -7077,6 +7220,7 @@ var Actions = {
       capabilities: string2().trim().max(500).optional(),
       profileNote: string2().trim().max(300).optional(),
       avatarKey: string2().trim().max(40).nullable().optional(),
+      coverBlobKey: string2().trim().max(200).nullable().optional(),
       status: _enum(["idle", "working", "offline"]).optional(),
       credentialStatus: _enum(["saved", "none"]).optional(),
       credentialNote: string2().trim().max(200).optional()
@@ -7100,6 +7244,8 @@ var Actions = {
         patch.profileNote = fields.profileNote;
       if (fields.avatarKey !== undefined)
         patch.avatarKey = fields.avatarKey;
+      if (fields.coverBlobKey !== undefined)
+        patch.coverBlobKey = fields.coverBlobKey;
       if (fields.status !== undefined)
         patch.status = fields.status;
       if (fields.credentialStatus !== undefined)

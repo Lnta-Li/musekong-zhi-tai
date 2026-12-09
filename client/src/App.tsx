@@ -32,6 +32,7 @@ Coins,
 Copy,
 Eye,
 FileText,
+ImagePlus,
 Info,
 KeyRound,
 Maximize2,
@@ -1190,26 +1191,24 @@ function TaskDetails({ task, members, messages, onClose }: {
 // the GM only says "this member started on that message at that time";
 // the indicator then alternates on its own: a typing stretch of ~2–4s
 // (three dots breathing), then a thinking pause of at least 3s (dots
-// settled, faint). After more than 3 stop-and-resume cycles it retires
-// for good. A signal is only ever shown when it arrived within 15
-// seconds of the triggering message, and the member's real message
-// removes it instantly (the parent stops rendering it).
+// settled, faint). The alternation continues until the member's real
+// message lands (CEO rule, 2026-12-10: the signal persists until the
+// reply arrives); a 10-minute safety cap keeps a signal whose reply
+// never comes from hanging forever. A signal is only ever shown when
+// it arrived within 15 seconds of the triggering message, and the
+// member's real message removes it instantly (the parent stops
+// rendering it).
 
 type TypingSignal = State["typingSignals"][number];
 
 function TypingIndicator({
   signal,
   member,
-  onRetire,
 }: {
   signal: TypingSignal;
   member: Member;
-  onRetire: (id: number) => void;
 }) {
   const [phase, setPhase] = useState<"typing" | "paused">("typing");
-  const stopsRef = useRef(0);
-  const retireRef = useRef(onRetire);
-  retireRef.current = onRetire;
 
   useEffect(() => {
     let alive = true;
@@ -1224,16 +1223,10 @@ function TypingIndicator({
       timer = window.setTimeout(
         () => {
           if (!alive) return;
-          if (typing) {
-            stopsRef.current += 1;
-            if (stopsRef.current > 3) {
-              retireRef.current(signal.id);
-              return;
-            }
-            cycle(false);
-          } else {
-            cycle(true);
-          }
+          // No self-retirement: keep alternating until the parent
+          // stops rendering this indicator (the member's reply has
+          // landed, or the signal hit the safety cap in typingActive).
+          cycle(!typing);
         },
         typing ? typeMs : pauseMs,
       );
@@ -1946,13 +1939,39 @@ function Sheet({
   title,
   onClose,
   closing = false,
+  floatingClose = false,
   children,
 }: {
   title: string;
   onClose: () => void;
   closing?: boolean;
+  // floatingClose: no header bar — the sheet's own content provides the
+  // title (the member sheet prints it over its cover banner, where it
+  // scrolls away with the page), and the close button floats fixed at
+  // the sheet's top-right corner above the scrolling content.
+  floatingClose?: boolean;
   children: ReactNode;
 }) {
+  // Same edge treatment as the chat stream: with the app-wide overscroll
+  // lock, a sheet scroller dragged past its top or bottom edge used to
+  // sit dead — no bounce, and later swipes stopped scrolling it at all.
+  // The chat bounce helper gives the pull somewhere to go and rebounds.
+  // The scroller's inner structure mirrors the chat stream exactly (see
+  // the message scroller): the translated content sits inside an
+  // overflow-clip wrapper, so a pull never changes the scroller's
+  // scrollHeight mid-gesture — with the content as the scroller's direct
+  // child, its translated overflow grew/shrank the scrollable area,
+  // WebKit clamped scrollTop mid-touch, and the scroller stopped
+  // answering later swipes (the profile-card regression). The clip
+  // wrapper is INSIDE the scroller, never an ancestor of one.
+  const bindSheetScroller = useCallback((scroller: HTMLDivElement | null) => {
+    if (!scroller) return;
+    const content = scroller.querySelector<HTMLElement>("[data-sheet-scroll-content]");
+    const detach = content && attachChatOverscroll(scroller, content);
+    return () => {
+      detach?.();
+    };
+  }, []);
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center">
       <button
@@ -1968,19 +1987,57 @@ function Sheet({
         role="dialog"
         aria-label={title}
       >
-        <div className="flex items-center justify-between px-5 pb-2 pt-4">
-          <h3 className="text-lg font-bold">{title}</h3>
+        {floatingClose ? (
           <button
             type="button"
             aria-label="关闭面板"
             onClick={onClose}
-            className="pressable flex items-center justify-center rounded-full"
-            style={{ background: "var(--surface-2)", width: 32, height: 32 }}
+            className="pressable absolute flex items-center justify-center rounded-full text-white"
+            style={{
+              right: 16,
+              top: 16,
+              width: 32,
+              height: 32,
+              background: "rgba(0,0,0,0.38)",
+              backdropFilter: "blur(6px)",
+              WebkitBackdropFilter: "blur(6px)",
+              zIndex: 20,
+            }}
           >
             <X size={16} />
           </button>
+        ) : (
+          <div className="flex items-center justify-between px-5 pb-2 pt-4">
+            <h3 className="text-lg font-bold">{title}</h3>
+            <button
+              type="button"
+              aria-label="关闭面板"
+              onClick={onClose}
+              className="pressable flex items-center justify-center rounded-full"
+              style={{ background: "var(--surface-2)", width: 32, height: 32 }}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
+        <div
+          ref={bindSheetScroller}
+          className="no-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-6"
+          style={{ touchAction: "pan-y", overscrollBehavior: "none" }}
+        >
+          {/* Clip translated overflow to keep scrollHeight stable, same
+              as the chat stream. The horizontal padding lives on this
+              wrapper (not the scroller) so the clip box's padding edge
+              is the sheet's full width: sheet content keeps its 20px
+              inset, and the member cover's -mx-5 bleed reaches exactly
+              the padding-box edge and is not clipped. The relative
+              layer keeps child offsets stable during rebound. */}
+          <div className="overflow-clip px-5">
+            <div className="relative" data-sheet-scroll-content>
+              {children}
+            </div>
+          </div>
         </div>
-        <div className="no-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-5 pb-6">{children}</div>
       </div>
     </div>
   );
@@ -2026,6 +2083,8 @@ function MemberSheet({
   const [quotaNotice, setQuotaNotice] = useState(false);
   const [avatarError, setAvatarError] = useState("");
   const avatarInputRef = useRef<HTMLInputElement>(null);
+  const [coverError, setCoverError] = useState("");
+  const coverInputRef = useRef<HTMLInputElement>(null);
 
   const uploadAvatar = useMutation({
     mutationFn: async (file: File) => {
@@ -2043,6 +2102,26 @@ function MemberSheet({
       queryClient.invalidateQueries({ queryKey: ["state"] });
     },
     onError: (e) => setAvatarError(e instanceof Error ? e.message : "头像上传失败，请重试"),
+  });
+
+  // The CEO's own cover upload mirrors his avatar upload; other members'
+  // covers are set by the GM and have no control here.
+  const uploadCover = useMutation({
+    mutationFn: async (file: File) => {
+      const encoded = await fileToBase64(file);
+      return await api.setCeoCover({
+        file: {
+          dataBase64: encoded.dataBase64,
+          mimeType: encoded.mimeType || file.type || "application/octet-stream",
+          filename: file.name,
+        },
+      });
+    },
+    onSuccess: () => {
+      setCoverError("");
+      queryClient.invalidateQueries({ queryKey: ["state"] });
+    },
+    onError: (e) => setCoverError(e instanceof Error ? e.message : "背景图上传失败，请重试"),
   });
 
   // Only the identity fields are the CEO's to edit here. 接入情况 /
@@ -2065,17 +2144,130 @@ function MemberSheet({
   });
 
   return (
-    <Sheet title={member.role === "ceo" ? "我的资料" : "成员资料"} onClose={onClose} closing={closing}>
-      <div className="flex items-center gap-3 pt-1">
-        <Avatar member={member} size={56} />
-        <div>
-          <p className="text-lg font-bold">{member.name}</p>
+    <Sheet title={member.role === "ceo" ? "我的资料" : "成员资料"} onClose={onClose} closing={closing} floatingClose>
+      {/* Profile cover: a fixed-height banner, identical on every member
+          card. The member's own cover image fills it cover-fit; without
+          one, a quiet gradient in the member's color stands in. The
+          bottom edge fades into the sheet so the banner melts into the
+          card, and the avatar straddles that fade line, name beside it. */}
+      <div className="relative -mx-5" style={{ height: 208 }}>
+        {member.coverUrl ? (
+          <img
+            src={member.coverUrl}
+            alt=""
+            draggable={false}
+            className="absolute inset-0 h-full w-full select-none object-cover"
+            style={{ objectPosition: "50% 30%" }}
+          />
+        ) : (
+          <div className="absolute inset-0" aria-hidden>
+            <div
+              className="absolute inset-0"
+              style={{
+                background: `radial-gradient(130% 150% at 12% -10%, ${member.color}59 0%, transparent 55%), linear-gradient(155deg, ${member.color}40 0%, ${member.color}14 52%, transparent 100%)`,
+              }}
+            />
+            <span
+              className="absolute select-none font-bold leading-none"
+              style={{
+                right: 6,
+                top: "50%",
+                transform: "translateY(-58%)",
+                fontSize: 190,
+                color: member.color,
+                opacity: 0.13,
+              }}
+            >
+              {member.initials}
+            </span>
+          </div>
+        )}
+        <div
+          className="absolute inset-0"
+          style={{
+            background:
+              "linear-gradient(to bottom, rgba(0,0,0,0) 38%, color-mix(in srgb, var(--surface) 46%, transparent) 72%, var(--surface) 99%)",
+          }}
+        />
+        {/* The sheet title lives on the cover itself and scrolls away
+            with the page; the black shadow keeps it readable over any
+            cover image. The close button is the floating one in Sheet. */}
+        <h3
+          className="absolute text-lg font-bold text-white"
+          style={{
+            left: 20,
+            top: 16,
+            textShadow: "0 1px 10px rgba(0,0,0,0.55), 0 0 3px rgba(0,0,0,0.65)",
+          }}
+        >
+          {member.role === "ceo" ? "我的资料" : "成员资料"}
+        </h3>
+        {member.role === "ceo" && (
+          <>
+            <input
+              ref={coverInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              aria-label="选择背景图片"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (!file) return;
+                if (!file.type.startsWith("image/")) {
+                  setCoverError("请选择图片文件作为背景图");
+                  return;
+                }
+                if (file.size > 30 * 1024 * 1024) {
+                  setCoverError("图片超过 30MB，暂时无法上传");
+                  return;
+                }
+                uploadCover.mutate(file);
+              }}
+            />
+            <button
+              type="button"
+              className="pressable absolute flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+              style={{
+                right: 16,
+                bottom: 54,
+                background: "rgba(0,0,0,0.45)",
+                backdropFilter: "blur(6px)",
+                WebkitBackdropFilter: "blur(6px)",
+                minHeight: 30,
+              }}
+              disabled={uploadCover.isPending}
+              onClick={() => coverInputRef.current?.click()}
+            >
+              <ImagePlus size={13} /> {uploadCover.isPending ? "上传中…" : member.coverUrl ? "更换背景图" : "上传背景图"}
+            </button>
+          </>
+        )}
+      </div>
+      <div className="relative flex items-end gap-3" style={{ marginTop: -44 }}>
+        <div
+          className="shrink-0 rounded-full"
+          style={{
+            border: "3px solid var(--surface)",
+            boxShadow: "0 6px 18px rgba(0,0,0,0.18)",
+            lineHeight: 0,
+          }}
+        >
+          <Avatar member={member} size={80} />
+        </div>
+        <div className="min-w-0 pb-1">
+          <p className="truncate text-xl font-bold">{member.name}</p>
           <p className="flex items-center gap-1.5 text-sm" style={{ color: "var(--dim)" }}>
             <StatusDot status={member.status} />
             {statusText(member)}
           </p>
         </div>
       </div>
+      {coverError && (
+        <p className="mt-2 text-sm" style={{ color: "var(--red)" }}>
+          {coverError}
+        </p>
+      )}
 
       {member.role === "ceo" && (
         <div className="mt-4">
@@ -2179,6 +2371,10 @@ function MemberSheet({
                   ? "平台官方 logo"
                   : "待接入平台官方 logo（当前为占位头像）"}
             </dd>
+          </div>
+          <div className="flex gap-2">
+            <dt className="w-16 shrink-0" style={{ color: "var(--dim)" }}>背景图</dt>
+            <dd>{member.coverUrl ? "已设置" : "默认背景"}</dd>
           </div>
         </dl>
       </div>
@@ -2356,6 +2552,8 @@ function SettingsSheet({
   const [commands, setCommands] = useState<Command[]>(state.commands);
   const [enterToSend, setEnterToSend] = useState(state.enterToSend);
   const [patrol, setPatrol] = useState(String(state.patrolIntervalSecs));
+  const [relayContextCount, setRelayContextCount] = useState(String(state.relayContextCount));
+  const [relayContextError, setRelayContextError] = useState("");
   const [patrolError, setPatrolError] = useState("");
   const [error, setError] = useState("");
 
@@ -2369,6 +2567,7 @@ function SettingsSheet({
         discipline: discipline.trim(),
         commands,
         patrolIntervalSecs: patrolValue,
+        relayContextCount: Number(relayContextCount),
         enterToSend,
       }),
     onSuccess: (_, savedEnterToSend) => {
@@ -2511,6 +2710,31 @@ function SettingsSheet({
           {patrolError}
         </p>
       )}
+      <label className="mb-1 mt-6 block text-sm font-semibold">
+        中转上下文条数
+        <input
+          {...FIELDS.updateSettings.relayContextCount}
+          type="number"
+          inputMode="numeric"
+          className="mt-2 block w-28 rounded-xl px-3 py-2 text-sm font-normal outline-none"
+          style={inputStyle}
+          aria-describedby="relay-context-count-description"
+          aria-invalid={Boolean(relayContextError)}
+          value={relayContextCount}
+          onChange={(e) => {
+            setRelayContextCount(e.target.value);
+            setRelayContextError("");
+          }}
+        />
+      </label>
+      <p id="relay-context-count-description" className="mt-1.5 text-xs" style={{ color: "var(--dim)" }}>
+        中转时附带的最近群消息条数，默认 10 条。
+      </p>
+      {relayContextError && (
+        <p className="mt-2 text-sm" style={{ color: "var(--red)" }}>
+          {relayContextError}
+        </p>
+      )}
       {error && (
         <p className="mt-3 text-sm" style={{ color: "var(--red)" }}>
           {error}
@@ -2528,6 +2752,11 @@ function SettingsSheet({
           }
           if (!patrolValid) {
             setPatrolError("巡查间隔需为不小于 1 秒的整数（秒）");
+            return;
+          }
+          const count = Number(relayContextCount);
+          if (!Number.isSafeInteger(count) || count < 1) {
+            setRelayContextError("中转上下文条数需为正整数");
             return;
           }
           save.mutate(enterToSend);
@@ -2608,17 +2837,6 @@ export function App() {
     if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 1800);
   }, []);
-  // Typing signals whose rhythm has retired (more than 3 stop-resume
-  // cycles) never show again.
-  const [retiredTyping, setRetiredTyping] = useState<ReadonlySet<number>>(new Set());
-  const retireTyping = useCallback((id: number) => {
-    setRetiredTyping((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
-  }, []);
   /* --------------------------- @ mention picker -------------------------- */
   const [atPopup, setAtPopup] = useState<{ start: number; query: string } | null>(null);
   const [atIndex, setAtIndex] = useState(0);
@@ -2673,6 +2891,36 @@ export function App() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastSeenRef = useRef<number | null>(null);
+  /* --------------------- staggered message reveal ---------------------- */
+  // Messages that land in state in the same poll used to render all at
+  // once — a batch posted within the same second visibly "flushed"
+  // into the stream together, which no real group chat does (CEO rule,
+  // 2026-12-10). New arrivals now reveal one at a time: the first
+  // immediately, each next after a random 0.2–2s pause. History present
+  // at first load is never staggered, the CEO's own messages never wait
+  // (their optimistic rows are already on screen), and a large
+  // catch-up backlog flushes at once instead of trickling in.
+  const [revealedIds, setRevealedIds] = useState<ReadonlySet<number>>(new Set());
+  const revealInitRef = useRef(false);
+  const revealQueueRef = useRef<number[]>([]);
+  const revealTimerRef = useRef<number | null>(null);
+  const drainRevealQueue = useCallback(() => {
+    if (revealTimerRef.current != null) return;
+    const next = revealQueueRef.current.shift();
+    if (next == null) return;
+    setRevealedIds((prev) => {
+      if (prev.has(next)) return prev;
+      const copy = new Set(prev);
+      copy.add(next);
+      return copy;
+    });
+    if (revealQueueRef.current.length > 0) {
+      revealTimerRef.current = window.setTimeout(() => {
+        revealTimerRef.current = null;
+        drainRevealQueue();
+      }, 200 + Math.random() * 1800);
+    }
+  }, []);
   /* ---------------------- overlay close-with-fade ---------------------- */
   // Every popup (context menu, sheets, media viewer) closes through
   // beginClose: the overlay enters the closing set — its backdrop and
@@ -2886,6 +3134,16 @@ export function App() {
 
   const data = state.data;
   const ceo = data?.members.find((m) => m.role === "ceo");
+  // The stream renders only revealed messages (see the staggered
+  // reveal refs above); everything downstream — grouping, dividers,
+  // the scroll trigger, the receive sound, typing presence — keys off
+  // this visible list, so a queued message behaves exactly as if it
+  // had not arrived yet. Until the reveal state is initialized (the
+  // first data render), the full list shows, so first paint and the
+  // initial scroll-to-bottom see the real history.
+  const visibleMessages = data
+    ? (revealInitRef.current ? data.messages.filter((m) => revealedIds.has(m.id)) : data.messages)
+    : [];
 
   /* ---------------------------- @ mention picker ---------------------------- */
 
@@ -3149,10 +3407,56 @@ export function App() {
     return () => window.removeEventListener("pointerdown", unlock);
   }, []);
 
+  // Staggered reveal scheduling: on each state refresh, brand-new
+  // message ids either reveal at once (first load, the CEO's own
+  // messages, a large catch-up backlog) or join the reveal queue.
+  useEffect(() => {
+    if (!data) return;
+    if (!revealInitRef.current) {
+      revealInitRef.current = true;
+      setRevealedIds(new Set(data.messages.map((m) => m.id)));
+      return;
+    }
+    const queuedIds = new Set(revealQueueRef.current);
+    const fresh = data.messages.filter((m) => !revealedIds.has(m.id) && !queuedIds.has(m.id));
+    if (fresh.length === 0) return;
+    const immediateIds = new Set(
+      fresh
+        .filter((m) => (ceo != null && m.senderId === ceo.id) || rowKeyByIdRef.current.has(m.id))
+        .map((m) => m.id),
+    );
+    const queued = fresh.filter((m) => !immediateIds.has(m.id));
+    if (immediateIds.size > 0) {
+      setRevealedIds((prev) => {
+        const copy = new Set(prev);
+        for (const id of immediateIds) copy.add(id);
+        return copy;
+      });
+    }
+    if (queued.length === 0) return;
+    if (revealQueueRef.current.length + queued.length > 10) {
+      // Catch-up backlog (the app was left open, or a long absence):
+      // flush at once rather than trickling in one message at a time.
+      setRevealedIds((prev) => {
+        const copy = new Set(prev);
+        for (const m of queued) copy.add(m.id);
+        return copy;
+      });
+      return;
+    }
+    for (const m of queued) revealQueueRef.current.push(m.id);
+    drainRevealQueue();
+  }, [data, ceo, revealedIds, drainRevealQueue]);
+
+  // Stop a pending reveal timer with the component.
+  useEffect(() => () => {
+    if (revealTimerRef.current != null) window.clearTimeout(revealTimerRef.current);
+  }, []);
+
   // Receive sound: a genuinely new latest message from someone else.
   useEffect(() => {
     if (!data) return;
-    const last = data.messages[data.messages.length - 1];
+    const last = visibleMessages[visibleMessages.length - 1];
     if (!last) return;
     if (lastSeenRef.current === null) {
       lastSeenRef.current = last.id;
@@ -3162,7 +3466,7 @@ export function App() {
       lastSeenRef.current = last.id;
       if (ceo && last.senderId !== ceo.id) playReceiveSound();
     }
-  }, [data, ceo]);
+  }, [data, ceo, visibleMessages]);
 
   // The scroll-to-bottom trigger is the last row's STABLE key: the
   // optimistic → confirmed swap keeps the key, so confirming a sent
@@ -3170,7 +3474,7 @@ export function App() {
   // (the old id-based trigger fired twice per send — once for the temp
   // id, once for the real id — and the second scroll visibly stuttered
   // the stream mid-animation).
-  const lastMessage = data?.messages[data.messages.length - 1];
+  const lastMessage = visibleMessages[visibleMessages.length - 1];
   const lastRowKey = lastMessage
     ? (rowKeyByIdRef.current.get(lastMessage.id) ?? lastMessage.id)
     : undefined;
@@ -3205,10 +3509,10 @@ export function App() {
   // entrance animation can never replay on a later remount.
   useEffect(() => {
     if (!data) return;
-    for (const m of data.messages) {
+    for (const m of visibleMessages) {
       enteredKeysRef.current.add(rowKeyByIdRef.current.get(m.id) ?? m.id);
     }
-  }, [data]);
+  }, [data, revealedIds]);
 
   const messages = data?.messages;
   const detailTask = data?.tasks.find((task) => task.id === detailTaskId);
@@ -3289,26 +3593,26 @@ export function App() {
 
   /* --------------------------- typing presence --------------------------- */
   // A typing signal is displayable only when it arrived within 15s of
-  // its triggering message, is fresh, has not retired, and the member's
-  // real message has not landed yet (that removes it instantly).
+  // its triggering message and the member's real message has not
+  // landed yet (that removes it instantly). It persists until the
+  // reply lands, with a 10-minute safety cap (CEO rule, 2026-12-10).
   const typingActive = useCallback(
     (s: TypingSignal, messages: Message[]): boolean => {
-      if (retiredTyping.has(s.id)) return false;
       const signalAt = new Date(s.signalAt).getTime();
       if (signalAt - new Date(s.triggerAt).getTime() > 15_000) return false;
-      if (Date.now() - signalAt > 60_000) return false;
+      if (Date.now() - signalAt > 600_000) return false;
       return !messages.some(
         (m) => m.senderId === s.memberId && new Date(m.createdAt).getTime() > signalAt,
       );
     },
-    [retiredTyping],
+    [],
   );
 
   // Keep the typing indicator in view when a new one appears.
   useEffect(() => {
     if (!data) return;
     const key = data.typingSignals
-      .filter((s) => typingActive(s, data.messages))
+      .filter((s) => typingActive(s, visibleMessages))
       .map((s) => s.id)
       .join(",");
     if (key && key !== typingKeyRef.current) {
@@ -3321,7 +3625,7 @@ export function App() {
       }
     }
     typingKeyRef.current = key;
-  }, [data, typingActive]);
+  }, [data, typingActive, visibleMessages]);
 
   // ESC closes whatever is open, innermost first — popups go through
   // their fade-out close so ESC looks the same as every other close path.
@@ -3549,8 +3853,8 @@ export function App() {
     : null;
   const quoteSender = quote ? memberById.get(quote.senderId ?? -1) : undefined;
 
-  const grouped = data.messages.map((msg, i) => {
-    const prev = data.messages[i - 1];
+  const grouped = visibleMessages.map((msg, i) => {
+    const prev = visibleMessages[i - 1];
     // WeChat-style timestamp divider: the first message always gets one,
     // and a new one appears whenever more than 5 minutes pass between
     // consecutive messages; bursts within 5 minutes share the previous
@@ -3719,11 +4023,11 @@ export function App() {
                         );
                       })}
                       {data.typingSignals
-                        .filter((s) => typingActive(s, data.messages))
+                        .filter((s) => typingActive(s, visibleMessages))
                         .map((s) => {
                           const m = memberById.get(s.memberId);
                           return m ? (
-                            <TypingIndicator key={s.id} signal={s} member={m} onRetire={retireTyping} />
+                            <TypingIndicator key={s.id} signal={s} member={m} />
                           ) : null;
                         })}
                       <div className="h-2" />

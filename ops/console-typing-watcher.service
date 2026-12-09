@@ -1,0 +1,15 @@
+[Unit]
+Description=Muse console typing-signal watcher (fires the in-group typing presence signal within ~2s of a new CEO message)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/home/hatch/hooks/scripts/console-typing-watcher.sh
+WorkingDirectory=/home/hatch
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

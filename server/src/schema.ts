@@ -30,6 +30,11 @@ export const members = sqliteTable("members", {
   // The CEO's self-uploaded avatar: bytes live in ctx.blobs under this key.
   // Set only through the setCeoAvatar action from the CEO's profile card.
   avatarBlobKey: text("avatar_blob_key"),
+  // Profile-card cover (background poster): bytes live in ctx.blobs under
+  // this key. Set through the setMemberCover action (GM-maintained, e.g.
+  // from a member's own generated portrait); null renders the card's
+  // default gradient cover. Same fixed-height banner on every card.
+  coverBlobKey: text("cover_blob_key"),
   // Per-member profile detail that differs by how the member is actually
   // connected (API key recorded, browser login, subscription, …). Every
   // member shares the same minimum profile template; this note carries the

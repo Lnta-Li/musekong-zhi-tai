@@ -12,7 +12,7 @@
 // `createTask` / `memberPost` / `updateTaskProgress`.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, desc, eq, gt, inArray } from "drizzle-orm";
+import { asc, desc, eq, gt, inArray, ne } from "drizzle-orm";
 import * as schema from "./schema";
 
 type Db = ReturnType<Ctx["db"]>;
@@ -47,6 +47,7 @@ initials: z.string(),
 color: z.string(),
 avatarKey: z.string().nullable(),
 avatarUrl: z.string().nullable(),
+coverUrl: z.string().nullable(),
 profileNote: z.string(),
 status: z.enum(["idle", "working", "offline"]),
 credentialStatus: z.enum(["saved", "none"]),
@@ -196,6 +197,7 @@ commands: z.array(commandOut),
 discipline: z.string(),
 patrolIntervalSecs: z.number(),
 enterToSend: z.boolean(),
+relayContextCount: z.number(),
 typingSignals: z.array(typingSignalOut),
 });
 
@@ -205,6 +207,9 @@ typingSignals: z.array(typingSignalOut),
 const DEFAULT_PATROL_INTERVAL_SECS = 10;
 const MIN_PATROL_INTERVAL_SECS = 1;
 const MAX_PATROL_INTERVAL_SECS = 86400;
+
+const DEFAULT_RELAY_CONTEXT_COUNT = 10;
+const relayContextCountSchema = z.int().positive();
 
 type StateResponse = z.infer<typeof stateResponse>;
 
@@ -283,12 +288,14 @@ commands: z.infer<typeof commandOut>[];
 discipline: string;
 patrolIntervalSecs: number;
 enterToSend: boolean;
+relayContextCount: number;
 }> {
 const rows = await db.select().from(schema.settings);
 let commands = DEFAULT_COMMANDS;
 let discipline = DEFAULT_DISCIPLINE;
 let patrolIntervalSecs = DEFAULT_PATROL_INTERVAL_SECS;
 let enterToSend = false;
+let relayContextCount = DEFAULT_RELAY_CONTEXT_COUNT;
 for (const row of rows) {
 if (row.key === "commands") {
 try {
@@ -299,6 +306,10 @@ if (parsed.success && parsed.data.length > 0) commands = parsed.data;
 }
 }
 if (row.key === "discipline" && row.value.trim()) discipline = row.value;
+if (row.key === "relay_context_count") {
+const parsed = relayContextCountSchema.safeParse(Number(row.value));
+if (parsed.success) relayContextCount = parsed.data;
+}
 if (row.key === "enter_to_send") enterToSend = row.value === "true";
 if (row.key === "patrol_interval_secs") {
 const n = Number(row.value);
@@ -311,7 +322,7 @@ patrolIntervalSecs = n;
 }
 }
 }
-return { commands, discipline, patrolIntervalSecs, enterToSend };
+return { commands, discipline, patrolIntervalSecs, enterToSend, relayContextCount };
 }
 
 async function loadState(ctx: Ctx, db: Db): Promise<StateResponse> {
@@ -333,14 +344,15 @@ const messageRows = await db
 .from(schema.messages)
 .orderBy(desc(schema.messages.id))
 .limit(200);
-// Live "正在输入中" signals from the last 45 seconds — older ones can
-// never be displayed (the client's rhythm retires them well before).
+// Live "正在输入中" signals from the last 10 minutes — a signal
+// stays displayable until the member's reply lands, so this window
+// matches the client's 10-minute safety cap.
 const typingRows = await db
 .select()
 .from(schema.typingSignals)
-.where(gt(schema.typingSignals.createdAt, new Date(Date.now() - 45_000)))
+.where(gt(schema.typingSignals.createdAt, new Date(Date.now() - 600_000)))
 .orderBy(asc(schema.typingSignals.id));
-const { commands, discipline, patrolIntervalSecs, enterToSend } = await loadSettings(db);
+const { commands, discipline, patrolIntervalSecs, enterToSend, relayContextCount } = await loadSettings(db);
 
 const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
 const byId = new Map(messageRows.map((r) => [r.id, r]));
@@ -457,6 +469,7 @@ createdAt: new Date(displayTimeOf(r)).toISOString(),
 }
 
 const avatarUrlById = new Map<number, string | null>();
+const coverUrlById = new Map<number, string | null>();
 for (const m of memberRows) {
 if (m.avatarBlobKey) {
 try {
@@ -465,12 +478,20 @@ avatarUrlById.set(m.id, await ctx.blobs.getUrl(m.avatarBlobKey));
 avatarUrlById.set(m.id, null);
 }
 }
+if (m.coverBlobKey) {
+try {
+coverUrlById.set(m.id, await ctx.blobs.getUrl(m.coverBlobKey));
+} catch {
+coverUrlById.set(m.id, null);
+}
+}
 }
 
 return {
 commands,
 discipline,
 patrolIntervalSecs,
+relayContextCount,
 enterToSend,
 typingSignals: typingRows.map((s) => ({
 id: s.id,
@@ -489,6 +510,7 @@ initials: m.initials,
 color: m.color,
 avatarKey: m.avatarKey,
 avatarUrl: avatarUrlById.get(m.id)?? null,
+coverUrl: coverUrlById.get(m.id)?? null,
 profileNote: m.profileNote,
 status: m.status,
 credentialStatus: m.credentialStatus,
@@ -624,7 +646,7 @@ return current?.id?? null;
 export const Actions = {
 getState: defineAction({
 description:
-"Returns the full console state: member roster with quotas and live status, recent group-chat messages (with media attachments, quote links, and @-mentions as data; a task card message sorts and timestamps by its task's latest status change), tasks — each carrying its GM report texts （分派/进度/成果汇报） as `reports`, folded out of the message stream into the task card's report area — the member command set, the relay discipline text, the GM patrol interval in seconds, and live typing signals from the last 45 seconds.",
+"Returns the full console state: member roster with quotas and live status, recent group-chat messages (with media attachments, quote links, and @-mentions as data; a task card message sorts and timestamps by its task's latest status change), tasks — each carrying its GM report texts （分派/进度/成果汇报） as `reports`, folded out of the message stream into the task card's report area — the member command set, the relay discipline text, the GM patrol interval in seconds, and live typing signals from the last 10 minutes.",
 request: z.object({}),
 response: stateResponse,
 async handler(ctx) {
@@ -760,6 +782,58 @@ return { ok: true as const};
 },
 }),
 
+setCeoCover: defineAction({
+description:
+"Stores the CEO's self-uploaded profile cover image and shows it at the top of his profile card immediately. Only the CEO member's cover is changed; tool members' covers are GM-maintained via setMemberCover.",
+request: z.object({ file: fileArg}),
+response: okResponse,
+handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+const db = ctx.db<typeof schema>();
+if (!args.file.mimeType.startsWith("image/")) throw new Error("背景图必须是图片文件");
+const ceo = (
+await db.select().from(schema.members).where(eq(schema.members.role, "ceo")).limit(1)
+)[0];
+if (!ceo) throw new Error("群成员数据不完整：缺少 CEO");
+const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
+const blobKey = `covers/ceo-${Date.now()}-${safeName}`;
+await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
+contentType: args.file.mimeType,
+});
+await db
+.update(schema.members)
+.set({ coverBlobKey: blobKey})
+.where(eq(schema.members.id, ceo.id));
+ctx.invalidateQueries();
+return { ok: true as const};
+},
+}),
+
+setMemberCover: defineAction({
+description:
+"Stores a member's profile cover (background poster) image; the profile card shows it immediately as a fixed-height banner whose bottom fades into the card. GM-maintained — typically set from a portrait the member generated of themselves. Clear it via updateMember with coverBlobKey: null.",
+request: z.object({ memberId: z.number().int().positive(), file: fileArg}),
+response: okResponse,
+handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+const db = ctx.db<typeof schema>();
+if (!args.file.mimeType.startsWith("image/")) throw new Error("背景图必须是图片文件");
+const member = (
+await db.select().from(schema.members).where(eq(schema.members.id, args.memberId)).limit(1)
+)[0];
+if (!member) throw new Error("成员不存在");
+const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
+const blobKey = `covers/member-${member.id}-${Date.now()}-${safeName}`;
+await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
+contentType: args.file.mimeType,
+});
+await db
+.update(schema.members)
+.set({ coverBlobKey: blobKey})
+.where(eq(schema.members.id, member.id));
+ctx.invalidateQueries();
+return { ok: true as const};
+},
+}),
+
 createTask: defineAction({
 description:
 "Creates a task in the console (used by the GM when dispatching work to a member). Starts as queued/接收中； the assignee's first progress post moves it to working/进行中 and a result post completes it （已完成） — every status change bumps the task card to the newest position of the chat stream with a fresh display time. In the group stream the task appears as a standalone task-card message (kind=assignment with an empty body — the card shows the task title, assignee, status, and below them the GM's report area). The card message is posted by the task's assignee (sender = assignee), not by the GM — a task assigned to the GM is posted by the GM, and an unassigned task falls back to the GM as sender. The GM's optional announcement wording is posted as its own separate message right after the card, never inside it — unless the announcement is itself a report text (opens with 【分派】), in which case it folds into the card's report area like every GM report.",
@@ -823,6 +897,64 @@ taskId,
 if (args.assigneeId!= null) await syncMemberStatus(db, args.assigneeId);
 ctx.invalidateQueries();
 return { id: taskId};
+},
+}),
+
+getRelayPackage: defineAction({
+description:
+"Returns the latest group text verbatim, the target member's public employee card, and the configured command set. Fill gmMessage and pass the result as dispatchContext to createTask or setTaskDispatchContext.",
+request: z.object({ memberId: z.number().int().positive() }),
+response: dispatchContextSchema,
+handler: async (ctx, { memberId }): Promise<z.infer<typeof dispatchContextSchema>> => {
+const db = ctx.db<typeof schema>();
+const { members, messages } = schema;
+const [member] = await db
+.select({
+name: members.name,
+department: members.department,
+title: members.title,
+capabilities: members.capabilities,
+profileNote: members.profileNote,
+credentialStatus: members.credentialStatus,
+})
+.from(members)
+.where(eq(members.id, memberId))
+.limit(1);
+if (!member) throw new Error("成员不存在");
+
+const { commands, relayContextCount } = await loadSettings(db);
+const recent = await db
+.select({
+body: messages.body,
+createdAt: messages.createdAt,
+senderId: messages.senderId,
+senderName: members.name,
+})
+.from(messages)
+.leftJoin(members, eq(messages.senderId, members.id))
+// Task-card and attachment-only rows carry no dialogue.
+.where(ne(messages.body, ""))
+.orderBy(desc(messages.createdAt), desc(messages.id))
+.limit(relayContextCount);
+
+return {
+context: recent.reverse().map(({ body, createdAt, senderId, senderName }) => {
+const sender = senderName ?? (senderId == null ? "系统" : `成员 #${senderId}`);
+return `[${createdAt.toISOString()}] ${sender}\n${body}`;
+}).join("\n\n"),
+employeeCard: [
+`名称：${member.name}`,
+`部门：${member.department}`,
+`职称：${member.title}`,
+`能力说明：${member.capabilities}`,
+`接入／人格备注：${member.profileNote}`,
+`凭证状态：${member.credentialStatus === "saved" ? "已记录" : "未记录"}`,
+].join("\n"),
+commands: commands.map(({ token, name, description }) =>
+`${token} ${name}：${description}`,
+).join("\n"),
+gmMessage: "",
+};
 },
 }),
 
@@ -986,7 +1118,7 @@ return { ok: true as const};
 
 updateSettings: defineAction({
 description:
-"Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and — when provided — the GM patrol interval in seconds (settings key patrol_interval_secs, minimum 1; the patrol reads it each round, so saving takes effect immediately) and the Enter-to-send preference.",
+"Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and — when provided — the GM patrol interval in seconds (settings key patrol_interval_secs, minimum 1; the patrol reads it each round, so saving takes effect immediately) the Enter-to-send preference, and the number of recent messages included in relay packages.",
 request: z.object({
 discipline: z.string().trim().min(1).max(8000),
 commands: z.array(commandOut).min(1).max(12),
@@ -997,6 +1129,7 @@ patrolIntervalSecs: z
 .max(MAX_PATROL_INTERVAL_SECS)
 .optional(),
 enterToSend: z.boolean().optional(),
+relayContextCount: relayContextCountSchema.optional(),
 }),
 response: okResponse,
 handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
@@ -1013,6 +1146,9 @@ value: String(args.patrolIntervalSecs),
 }
 if (args.enterToSend !== undefined) {
 rows.push({ key: "enter_to_send", value: String(args.enterToSend) });
+}
+if (args.relayContextCount !== undefined) {
+rows.push({ key: "relay_context_count", value: String(args.relayContextCount) });
 }
 for (const row of rows) {
 const existing = await db
@@ -1082,7 +1218,7 @@ return { id};
 
 updateMember: defineAction({
 description:
-"Edits a member's name, department, title, capabilities, profile note, avatar key, online status, or credential status. Also how the CEO renames himself.",
+"Edits a member's name, department, title, capabilities, profile note, avatar key, cover blob key, online status, or credential status. Also how the CEO renames himself. Passing coverBlobKey: null clears the member's profile cover back to the default.",
 request: z.object({
 id: z.number().int().positive(),
 name: z.string().trim().min(1).max(40).optional(),
@@ -1091,6 +1227,7 @@ title: z.string().trim().max(40).optional(),
 capabilities: z.string().trim().max(500).optional(),
 profileNote: z.string().trim().max(300).optional(),
 avatarKey: z.string().trim().max(40).nullable().optional(),
+coverBlobKey: z.string().trim().max(200).nullable().optional(),
 status: z.enum(["idle", "working", "offline"]).optional(),
 credentialStatus: z.enum(["saved", "none"]).optional(),
 credentialNote: z.string().trim().max(200).optional(),
@@ -1109,6 +1246,7 @@ if (fields.title!== undefined) patch.title = fields.title;
 if (fields.capabilities!== undefined) patch.capabilities = fields.capabilities;
 if (fields.profileNote!== undefined) patch.profileNote = fields.profileNote;
 if (fields.avatarKey!== undefined) patch.avatarKey = fields.avatarKey;
+if (fields.coverBlobKey!== undefined) patch.coverBlobKey = fields.coverBlobKey;
 if (fields.status!== undefined) patch.status = fields.status;
 if (fields.credentialStatus!== undefined) patch.credentialStatus = fields.credentialStatus;
 if (fields.credentialNote!== undefined) patch.credentialNote = fields.credentialNote;
