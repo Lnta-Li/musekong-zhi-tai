@@ -202,6 +202,7 @@ commands: z.array(commandOut),
 discipline: z.string(),
 patrolIntervalSecs: z.number(),
 enterToSend: z.boolean(),
+syncAppTasks: z.boolean(),
 relayContextCount: z.number(),
 typingSignals: z.array(typingSignalOut),
 });
@@ -293,6 +294,7 @@ commands: z.infer<typeof commandOut>[];
 discipline: string;
 patrolIntervalSecs: number;
 enterToSend: boolean;
+syncAppTasks: boolean;
 relayContextCount: number;
 }> {
 const rows = await db.select().from(schema.settings);
@@ -300,6 +302,7 @@ let commands = DEFAULT_COMMANDS;
 let discipline = DEFAULT_DISCIPLINE;
 let patrolIntervalSecs = DEFAULT_PATROL_INTERVAL_SECS;
 let enterToSend = false;
+let syncAppTasks = true;
 let relayContextCount = DEFAULT_RELAY_CONTEXT_COUNT;
 for (const row of rows) {
 if (row.key === "commands") {
@@ -316,6 +319,7 @@ const parsed = relayContextCountSchema.safeParse(Number(row.value));
 if (parsed.success) relayContextCount = parsed.data;
 }
 if (row.key === "enter_to_send") enterToSend = row.value === "true";
+if (row.key === "sync_app_tasks") syncAppTasks = row.value === "true";
 if (row.key === "patrol_interval_secs") {
 const n = Number(row.value);
 if (
@@ -327,7 +331,7 @@ patrolIntervalSecs = n;
 }
 }
 }
-return { commands, discipline, patrolIntervalSecs, enterToSend, relayContextCount };
+return { commands, discipline, patrolIntervalSecs, enterToSend, syncAppTasks, relayContextCount };
 }
 
 async function loadState(ctx: Ctx, db: Db): Promise<StateResponse> {
@@ -357,7 +361,7 @@ const typingRows = await db
 .from(schema.typingSignals)
 .where(gt(schema.typingSignals.createdAt, new Date(Date.now() - 600_000)))
 .orderBy(asc(schema.typingSignals.id));
-const { commands, discipline, patrolIntervalSecs, enterToSend, relayContextCount } = await loadSettings(db);
+const { commands, discipline, patrolIntervalSecs, enterToSend, syncAppTasks, relayContextCount } = await loadSettings(db);
 
 const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
 const byId = new Map(messageRows.map((r) => [r.id, r]));
@@ -498,6 +502,7 @@ discipline,
 patrolIntervalSecs,
 relayContextCount,
 enterToSend,
+syncAppTasks,
 typingSignals: typingRows.map((s) => ({
 id: s.id,
 memberId: s.memberId,
@@ -1169,6 +1174,7 @@ patrolIntervalSecs: z
 .max(MAX_PATROL_INTERVAL_SECS)
 .optional(),
 enterToSend: z.boolean().optional(),
+syncAppTasks: z.boolean().optional(),
 relayContextCount: relayContextCountSchema.optional(),
 }),
 response: okResponse,
@@ -1186,6 +1192,9 @@ value: String(args.patrolIntervalSecs),
 }
 if (args.enterToSend !== undefined) {
 rows.push({ key: "enter_to_send", value: String(args.enterToSend) });
+}
+if (args.syncAppTasks !== undefined) {
+rows.push({ key: "sync_app_tasks", value: String(args.syncAppTasks) });
 }
 if (args.relayContextCount !== undefined) {
 rows.push({ key: "relay_context_count", value: String(args.relayContextCount) });

@@ -2591,6 +2591,7 @@ function SettingsSheet({
   const [discipline, setDiscipline] = useState(state.discipline);
   const [commands, setCommands] = useState<Command[]>(state.commands);
   const [enterToSend, setEnterToSend] = useState(state.enterToSend);
+  const [syncAppTasks, setSyncAppTasks] = useState(state.syncAppTasks);
   const [patrol, setPatrol] = useState(String(state.patrolIntervalSecs));
   const [relayContextCount, setRelayContextCount] = useState(String(state.relayContextCount));
   const [relayContextError, setRelayContextError] = useState("");
@@ -2602,17 +2603,18 @@ function SettingsSheet({
     patrol.trim() !== "" && Number.isInteger(patrolValue) && patrolValue >= 1 && patrolValue <= 86400;
 
   const save = useMutation({
-    mutationFn: async (enterToSend: boolean) =>
+    mutationFn: async (vars: { enterToSend: boolean; syncAppTasks: boolean }) =>
       await api.updateSettings({
         discipline: discipline.trim(),
         commands,
         patrolIntervalSecs: patrolValue,
         relayContextCount: Number(relayContextCount),
-        enterToSend,
+        enterToSend: vars.enterToSend,
+        syncAppTasks: vars.syncAppTasks,
       }),
-    onSuccess: (_, savedEnterToSend) => {
+    onSuccess: (_, vars) => {
       queryClient.setQueryData<State>(["state"], (current) =>
-        current && { ...current, enterToSend: savedEnterToSend },
+        current && { ...current, enterToSend: vars.enterToSend, syncAppTasks: vars.syncAppTasks },
       );
       queryClient.invalidateQueries({ queryKey: ["state"] });
       onClose();
@@ -2640,6 +2642,29 @@ function SettingsSheet({
           className="relative h-6 w-11 shrink-0 rounded-full bg-[var(--dim)] transition-colors after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform peer-checked:bg-[var(--accent)] peer-checked:after:translate-x-5 peer-focus-visible:outline peer-focus-visible:outline-offset-2"
         />
       </label>
+      <div
+        className="mb-6 rounded-2xl px-3.5 py-3"
+        style={{ background: "var(--surface-2)" }}
+      >
+        <label className="flex min-h-6 cursor-pointer items-center justify-between gap-3 text-sm font-semibold">
+          同步App私聊任务
+          <input
+            type="checkbox"
+            role="switch"
+            className="peer sr-only"
+            checked={syncAppTasks}
+            disabled={save.isPending}
+            onChange={(e) => setSyncAppTasks(e.target.checked)}
+          />
+          <span
+            aria-hidden="true"
+            className="relative h-6 w-11 shrink-0 rounded-full bg-[var(--dim)] transition-colors after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform peer-checked:bg-[var(--accent)] peer-checked:after:translate-x-5 peer-focus-visible:outline peer-focus-visible:outline-offset-2"
+          />
+        </label>
+        <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+          打开时，App 私聊里派的任务会同步进本群（任务卡、进度、成果）；关闭后，私聊任务不再同步，总经理也不会为私聊任务维护本应用的数据。群内的对话与任务不受影响。
+        </p>
+      </div>
       <p className="flex items-center gap-1.5 text-sm font-semibold">
         <ScrollText size={14} /> 中转纪律
       </p>
@@ -2799,7 +2824,7 @@ function SettingsSheet({
             setRelayContextError("中转上下文条数需为正整数");
             return;
           }
-          save.mutate(enterToSend);
+          save.mutate({ enterToSend, syncAppTasks });
         }}
       >
         {save.isPending ? "保存中…" : "保存设置"}

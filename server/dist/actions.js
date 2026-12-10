@@ -6442,6 +6442,7 @@ var stateResponse = object({
   discipline: string2(),
   patrolIntervalSecs: number2(),
   enterToSend: boolean2(),
+  syncAppTasks: boolean2(),
   relayContextCount: number2(),
   typingSignals: array(typingSignalOut)
 });
@@ -6507,6 +6508,7 @@ async function loadSettings(db) {
   let discipline = DEFAULT_DISCIPLINE;
   let patrolIntervalSecs = DEFAULT_PATROL_INTERVAL_SECS;
   let enterToSend = false;
+  let syncAppTasks = true;
   let relayContextCount = DEFAULT_RELAY_CONTEXT_COUNT;
   for (const row of rows) {
     if (row.key === "commands") {
@@ -6525,6 +6527,8 @@ async function loadSettings(db) {
     }
     if (row.key === "enter_to_send")
       enterToSend = row.value === "true";
+    if (row.key === "sync_app_tasks")
+      syncAppTasks = row.value === "true";
     if (row.key === "patrol_interval_secs") {
       const n = Number(row.value);
       if (Number.isInteger(n) && n >= MIN_PATROL_INTERVAL_SECS && n <= MAX_PATROL_INTERVAL_SECS) {
@@ -6532,7 +6536,7 @@ async function loadSettings(db) {
       }
     }
   }
-  return { commands, discipline, patrolIntervalSecs, enterToSend, relayContextCount };
+  return { commands, discipline, patrolIntervalSecs, enterToSend, syncAppTasks, relayContextCount };
 }
 async function loadState(ctx, db) {
   const memberRows = await db.select().from(members).orderBy(asc(members.sortOrder), asc(members.id));
@@ -6540,7 +6544,7 @@ async function loadState(ctx, db) {
   const taskRows = await db.select().from(tasks).orderBy(desc(tasks.id)).limit(60);
   const messageRows = await db.select().from(messages).orderBy(desc(messages.id)).limit(200);
   const typingRows = await db.select().from(typingSignals).where(gt(typingSignals.createdAt, new Date(Date.now() - 600000))).orderBy(asc(typingSignals.id));
-  const { commands, discipline, patrolIntervalSecs, enterToSend, relayContextCount } = await loadSettings(db);
+  const { commands, discipline, patrolIntervalSecs, enterToSend, syncAppTasks, relayContextCount } = await loadSettings(db);
   const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
   const byId = new Map(messageRows.map((r) => [r.id, r]));
   const missingQuoteIds = [
@@ -6640,6 +6644,7 @@ async function loadState(ctx, db) {
     patrolIntervalSecs,
     relayContextCount,
     enterToSend,
+    syncAppTasks,
     typingSignals: typingRows.map((s) => ({
       id: s.id,
       memberId: s.memberId,
@@ -7168,6 +7173,7 @@ ${body}`;
       commands: array(commandOut).min(1).max(12),
       patrolIntervalSecs: number2().int().min(MIN_PATROL_INTERVAL_SECS).max(MAX_PATROL_INTERVAL_SECS).optional(),
       enterToSend: boolean2().optional(),
+      syncAppTasks: boolean2().optional(),
       relayContextCount: relayContextCountSchema.optional()
     }),
     response: okResponse,
@@ -7185,6 +7191,9 @@ ${body}`;
       }
       if (args.enterToSend !== undefined) {
         rows.push({ key: "enter_to_send", value: String(args.enterToSend) });
+      }
+      if (args.syncAppTasks !== undefined) {
+        rows.push({ key: "sync_app_tasks", value: String(args.syncAppTasks) });
       }
       if (args.relayContextCount !== undefined) {
         rows.push({ key: "relay_context_count", value: String(args.relayContextCount) });
