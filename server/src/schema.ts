@@ -73,6 +73,10 @@ export const quotas = sqliteTable("quotas", {
   unit: text("unit").notNull().default(""),
   // Free-text reset description, e.g. "每 5 小时滚动重置" / "周一重置".
   resetNote: text("reset_note").notNull().default(""),
+  // When the GM last verified/updated this entry. The card renders it as
+  // one short stamp — 「M月d日 HH:MM 已更新」 — next to the reset note;
+  // stamped by upsertQuota on every write, null on rows that predate it.
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }),
   sortOrder: integer("sort_order").notNull().default(0),
 });
 

@@ -120,6 +120,20 @@
       "when": 1796854400000,
       "tag": "0017_member_cover",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1796862422457,
+      "tag": "0018_quota_updated_stamp_and_simplified_notes",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1796862660667,
+      "tag": "0019_unify_quota_note_date_format",
+      "breakpoints": true
     }
   ]
 }

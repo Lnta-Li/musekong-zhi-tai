@@ -5311,6 +5311,11 @@ function asc(column) {
 function desc(column) {
   return sql`${column} desc`;
 }
+
+// ../node_modules/drizzle-orm/sql/functions/aggregate.js
+function max(expression) {
+  return sql`max(${expression})`.mapWith(is(expression, Column) ? expression : String);
+}
 // ../node_modules/@hatch/space-sdk/dist/saved_product_lists.js
 var SAVED_PRODUCT_LISTS_OWNER_ONLY_CODE = "saved_product_lists_owner_only";
 var SAVED_PRODUCT_LISTS_UNAVAILABLE_BRAND = "@hatch/space-sdk/SavedProductListsUnavailableError/v1";
@@ -6229,6 +6234,7 @@ var quotas = sqliteTable("quotas", {
   used: real("used"),
   unit: text("unit").notNull().default(""),
   resetNote: text("reset_note").notNull().default(""),
+  updatedAt: integer2("updated_at", { mode: "timestamp_ms" }),
   sortOrder: integer2("sort_order").notNull().default(0)
 });
 var tasks = sqliteTable("tasks", {
@@ -6286,7 +6292,8 @@ var quotaOut = object({
   total: number2().nullable(),
   used: number2().nullable(),
   unit: string2(),
-  resetNote: string2()
+  resetNote: string2(),
+  updatedAt: string2().nullable()
 });
 var memberOut = object({
   id: number2(),
@@ -6423,6 +6430,9 @@ var typingSignalOut = object({
   memberId: number2(),
   triggerAt: string2(),
   signalAt: string2()
+});
+var changeStampResponse = object({
+  stamp: string2()
 });
 var stateResponse = object({
   members: array(memberOut),
@@ -6659,7 +6669,8 @@ async function loadState(ctx, db) {
         total: q.total,
         used: q.used,
         unit: q.unit,
-        resetNote: q.resetNote
+        resetNote: q.resetNote,
+        updatedAt: q.updatedAt ? q.updatedAt.toISOString() : null
       })),
       activeTask: activeByMember.get(m.id) ?? null
     })),
@@ -6737,6 +6748,28 @@ var Actions = {
     async handler(ctx) {
       const db = ctx.db();
       return loadState(ctx, db);
+    }
+  }),
+  getChangeStamp: defineAction({
+    description: "Returns a cheap change stamp for the console: one short string composed of the latest message id, the newest task id and its latest update timestamp (task status/progress/card moves all bump it), the latest member id, the latest quota update timestamp, and the latest typing-signal id. Every component is a single indexed MAX aggregate \u2014 no rows are serialized \u2014 so the client can poll this every second or two and only refetch the full getState when the stamp actually changes.",
+    request: object({}),
+    response: changeStampResponse,
+    handler: async (ctx) => {
+      const db = ctx.db();
+      const [msg] = await db.select({ v: max(messages.id) }).from(messages);
+      const [task] = await db.select({ id: max(tasks.id), updated: max(tasks.updatedAt) }).from(tasks);
+      const [member] = await db.select({ v: max(members.id) }).from(members);
+      const [quota] = await db.select({ v: max(quotas.updatedAt) }).from(quotas);
+      const [signal] = await db.select({ v: max(typingSignals.id) }).from(typingSignals);
+      const stamp = [
+        msg?.v ?? 0,
+        task?.id ?? 0,
+        task?.updated ? task.updated.getTime() : 0,
+        member?.v ?? 0,
+        quota?.v ? quota.v.getTime() : 0,
+        signal?.v ?? 0
+      ].join(":");
+      return { stamp };
     }
   }),
   typingSignal: defineAction({
@@ -7304,7 +7337,8 @@ ${body}`;
         total: args.total,
         used: args.used,
         unit: args.unit,
-        resetNote: args.resetNote
+        resetNote: args.resetNote,
+        updatedAt: new Date
       };
       if (args.id) {
         await db.update(quotas).set(values).where(eq(quotas.id, args.id));

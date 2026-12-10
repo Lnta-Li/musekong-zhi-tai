@@ -20,6 +20,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim, fileToBase64 } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import {
+ArrowDown,
 ArrowUp,
 AtSign,
 Ban,
@@ -123,8 +124,17 @@ function quotaHealth(quota: Quota): { pct: number; color: string } | null {
   return { pct, color };
 }
 
-function fmtNum(n: number): string {
-  return Number.isInteger(n) ? String(n) : String(Math.round(n * 10) / 10);
+function fmtCount(n: number): string {
+  return Math.round(n).toLocaleString("en-US");
+}
+
+// The quota card's update stamp, exactly as Lnta总 prescribed it: full
+// date plus time, then 已更新 — 「12月10日 08:15 已更新」 and nothing else.
+function updatedStamp(iso: string): string {
+  const d = new Date(iso);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm} 已更新`;
 }
 
 function mediaKindOf(file: File): Media["kind"] {
@@ -524,51 +534,69 @@ function statusText(member: Member): string {
 /* -------------------------------- quota bar ------------------------------- */
 
 function QuotaBar({ quota, compact = false }: { quota: Quota; compact?: boolean }) {
+  // One figure per entry, nothing repeated (Lnta总's simplification
+  // pass): percentage windows get a slim bar plus a single 「剩余 X%」 —
+  // no "/ 100%", no second percentage; money balances get one large
+  // amount and no bar at all, so the two kinds read differently at a
+  // glance; count quotas get a single 「剩 N 单位」; entries without
+  // numbers (free chat, not yet recorded) show just their label. One
+  // small line underneath carries only the short reset fact and the
+  // update stamp — 「13:15 重置 · 12月10日 08:15 已更新」 — no
+  // verification prose.
+  const remaining =
+    quota.total != null && quota.used != null ? quota.total - quota.used : null;
   const health = quotaHealth(quota);
+  const isPercent = quota.unit === "%" && quota.total === 100 && remaining != null;
+  const isMoney = (quota.unit === "元" || quota.unit === "$") && remaining != null;
+  const moneyText = isMoney
+    ? `${quota.unit === "元" ? "¥" : "$"}${remaining.toFixed(2)}`
+    : null;
+  const stamp = quota.updatedAt ? updatedStamp(quota.updatedAt) : null;
+  const noteLine = [quota.resetNote, stamp].filter(Boolean).join(" · ");
   return (
     <div>
       <div className="flex items-baseline justify-between gap-2">
         <span className="text-xs font-medium" style={{ color: "var(--dim-2)" }}>
           {quota.label}
-          {quota.kind === "credits" && (
-            <span
-              className="ml-1.5 rounded px-1 py-px text-[10px]"
-              style={{ background: "var(--surface-2)", color: "var(--dim)" }}
-            >
-              积分制
-            </span>
-          )}
         </span>
-        {health ? (
+        {isPercent ? (
           <span className="text-xs tabular-nums" style={{ color: "var(--dim)" }}>
-            剩余 {fmtNum((quota.total ?? 0) - (quota.used ?? 0))}
-            {quota.unit} / {fmtNum(quota.total ?? 0)}
-            {quota.unit} · {Math.round(health.pct)}%
+            剩余 {Math.round(remaining)}%
           </span>
-        ) : (
-          <span className="text-xs" style={{ color: "var(--dim)" }}>
-            额度待录入
+        ) : isMoney ? (
+          <span
+            className="text-xl font-semibold tabular-nums"
+            style={{ color: "var(--text)" }}
+          >
+            {moneyText}
           </span>
-        )}
+        ) : remaining != null ? (
+          <span className="text-xs tabular-nums" style={{ color: "var(--dim)" }}>
+            剩 {fmtCount(remaining)}
+            {quota.unit}
+          </span>
+        ) : null}
       </div>
-      <div
-        className="mt-1 overflow-hidden rounded-full"
-        style={{
-          height: compact ? 4 : 6,
-          background: "var(--surface-2)",
-          border: health ? undefined : "1px dashed var(--border)",
-        }}
-      >
-        {health && (
+      {isPercent && health && (
+        <div
+          className="mt-1 overflow-hidden rounded-full"
+          style={{
+            height: compact ? 4 : 5,
+            // The track must stay visible even at 0% (Fal's exhausted
+            // activity quota): a translucent text tint reads on both the
+            // white sheet and the gray quota card, in light and dark.
+            background: "color-mix(in srgb, var(--text) 12%, transparent)",
+          }}
+        >
           <div
             className="h-full rounded-full transition-all duration-500"
             style={{ width: `${health.pct}%`, background: health.color }}
           />
-        )}
-      </div>
-      {!compact && quota.resetNote && (
+        </div>
+      )}
+      {!compact && noteLine && (
         <p className="mt-0.5 text-[11px]" style={{ color: "var(--dim)" }}>
-          {quota.resetNote}
+          {noteLine}
         </p>
       )}
     </div>
@@ -808,11 +836,12 @@ function ContextMenu({
 /* ------------------------------ task status ------------------------------- */
 
 // Tasks have exactly three display states, maintained one-way by the GM:
-// 接收中 (queued — the card is posted the moment the task is raised),
+// 准备中 (queued — the card is posted the moment the task is raised;
+// renamed from 接收中 at Lnta总's order, 2026-12-10),
 // 进行中 (working — the member/platform has actually picked it up), and
 // 已完成 (done). There is no acceptance step and no percentage anywhere.
 const TASK_STATUS: Record<Task["status"], { label: string; color: string }> = {
-  queued: { label: "接收中", color: "var(--dim-2)" },
+  queued: { label: "准备中", color: "var(--dim-2)" },
   working: { label: "进行中", color: "var(--amber)" },
   review: { label: "已完成", color: "var(--green)" },
   done: { label: "已完成", color: "var(--green)" },
@@ -821,16 +850,23 @@ const TASK_STATUS: Record<Task["status"], { label: string; color: string }> = {
 
 // The single status renderer shared by the chat task card and the
 // sidebar recent-task rows, so a task reads identically everywhere:
-// 进行中 gets an amber dot breathing softly (see .status-dot in
-// theme.css); 接收中 gets a quiet, still dot; 已完成/已取消 stay plain
-// static text.
+// every state keeps its colored dot (the unified status symbol —
+// 进行中's amber dot breathes, 准备中's dot is quiet and still), and
+// 进行中 additionally animates its own three characters in the
+// typing dots' wave (see .status-wave-char in theme.css, added at
+// Lnta总's order 2026-12-10 — the dot stays, the wave is extra).
+// 已完成/已取消 stay plain static text.
 function TaskStatusLabel({ status }: { status: Task["status"] }) {
   const st = TASK_STATUS[status];
   if (status === "working") {
     return (
-      <span className="inline-flex items-center gap-1.5" style={{ color: "var(--amber)" }}>
+      <span className="inline-flex items-center gap-1.5" style={{ color: "var(--amber)" }} aria-label="进行中">
         <span className="status-dot" aria-hidden="true" />
-        进行中
+        <span className="inline-flex items-center" aria-hidden="true">
+          <span className="status-wave-char">进</span>
+          <span className="status-wave-char">行</span>
+          <span className="status-wave-char">中</span>
+        </span>
       </span>
     );
   }
@@ -842,7 +878,7 @@ function TaskStatusLabel({ status }: { status: Task["status"] }) {
           className="inline-block rounded-full"
           style={{ width: 6, height: 6, background: "var(--dim)" }}
         />
-        接收中
+        准备中
       </span>
     );
   }
@@ -878,7 +914,7 @@ function TaskCard({ task, members, onOpen }: {
   return (
     <div
       data-task-card={task.id}
-      className="task-card-cap relative w-fit rounded-2xl px-3 py-2.5"
+      className="task-card-cap relative w-fit overflow-hidden rounded-2xl px-3 py-2.5"
       style={{
         background: "var(--surface)",
         border: "1px solid var(--border)",
@@ -894,8 +930,9 @@ function TaskCard({ task, members, onOpen }: {
           onOpen(task.id);
         }}
       />
+      <div className="relative">
       <div className="flex items-center gap-2.5">
-        <p className="min-w-0 truncate text-sm font-semibold">{task.title}</p>
+        <p className="min-w-0 truncate text-sm font-semibold">#{task.id} {task.title}</p>
         <span
           className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
           style={{ background: "var(--surface-2)", color: st.color }}
@@ -950,6 +987,7 @@ function TaskCard({ task, members, onOpen }: {
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }
@@ -1554,9 +1592,11 @@ function MessageRow({
   // The entrance animation is latched at mount: this instance plays it
   // only when the row identity is genuinely new (animateIn). The latch
   // keeps the class stable across this instance's re-renders (removing
-  // it mid-animation would snap the bubble), while a remounted instance
+  // it mid-animation would snap the row), while a remounted instance
   // of an already-entered row latches false and renders settled — the
-  // entrance can never replay and flash the row a second time.
+  // entrance can never replay and flash the row a second time. The
+  // animation itself lives on the row root (.msg-in in theme.css), so
+  // avatar, name line and content rise and fade as one unit.
   const [animate] = useState(animateIn);
   if (message.kind === "system" || !sender) {
     return (
@@ -1582,7 +1622,7 @@ function MessageRow({
   return (
     <div
       id={`msg-${message.id}`}
-      className={`flex px-3 ${isCeo ? "justify-end" : "justify-start"} py-0.5 ${flash ? "flash-ring" : ""}`}
+      className={`${animate ? "msg-in " : ""}flex px-3 ${isCeo ? "justify-end" : "justify-start"} py-0.5 ${flash ? "flash-ring" : ""}`}
     >
       {!isCeo && (
         <div className="mr-2 w-9 shrink-0">
@@ -1621,7 +1661,7 @@ function MessageRow({
           </button>
         )}
         <div
-          className={`${animate ? "bubble-in " : ""}long-press-target flex w-full min-w-0 flex-col gap-1.5`}
+          className="long-press-target flex w-full min-w-0 flex-col gap-1.5"
           style={{ alignItems: isCeo ? "flex-end" : "flex-start" }}
           {...bubbleLongPress.handlers}
           onPointerDown={(e) => {
@@ -2807,12 +2847,64 @@ function detectMention(text: string, cursor: number): { start: number; query: st
 
 export function App() {
   const queryClient = useQueryClient();
+  /* ---------------- change-stamp polling (task 68) ----------------------
+     The full state is heavy, so the client no longer polls it blindly.
+     Instead it polls the cheap getChangeStamp version string — every
+     1.5s while the page is visible, every 12s while hidden — and only
+     refetches getState when the stamp actually moves (a new message, a
+     task change, a quota/member change, or a fresh typing signal). The
+     full query keeps a slow 30s refetch as a safety net for anything
+     the stamp cannot see (e.g. a member profile edit). Becoming
+     visible or regaining window focus checks the stamp immediately
+     instead of waiting for the next tick. The stamp query itself never
+     invalidates anything while a check is in flight or errored, so the
+     two loops cannot double-fetch: a stamp change triggers exactly one
+     state refetch, and React Query dedupes overlapping ones. */
+  const [pageVisible, setPageVisible] = useState(
+    () => document.visibilityState === "visible",
+  );
   const state = useQuery({
     queryKey: ["state"],
     queryFn: () => api.getState({}),
-    refetchInterval: 5000,
+    refetchInterval: 30000,
   });
-  
+  const changeStamp = useQuery({
+    queryKey: ["changeStamp"],
+    queryFn: () => api.getChangeStamp({}),
+    refetchInterval: pageVisible ? 1500 : 12000,
+  });
+  const lastStampRef = useRef<string | null>(null);
+  useEffect(() => {
+    const stamp = changeStamp.data?.stamp;
+    if (stamp == null) return;
+    if (lastStampRef.current == null) {
+      // First successful check only sets the baseline — the state
+      // query is already loading alongside it.
+      lastStampRef.current = stamp;
+      return;
+    }
+    if (stamp !== lastStampRef.current) {
+      lastStampRef.current = stamp;
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+    }
+  }, [changeStamp.data, queryClient]);
+  useEffect(() => {
+    const checkNow = () => {
+      void queryClient.refetchQueries({ queryKey: ["changeStamp"] });
+    };
+    const onVisibility = () => {
+      const visible = document.visibilityState === "visible";
+      setPageVisible(visible);
+      if (visible) checkNow();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", checkNow);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", checkNow);
+    };
+  }, [queryClient]);
+
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [draft, setDraft] = useState("");
   const [quote, setQuote] = useState<Message | null>(null);
@@ -2849,13 +2941,52 @@ export function App() {
   const [atFadeBottom, setAtFadeBottom] = useState(false);
   const atListRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  /* ---------------- follow state & batch positioning (task 69) ------------
+     Auto-follow is a persistent STATE, not an instantaneous distance
+     measurement. followingRef says whether the reader was in follow
+     mode (at / near the bottom) BEFORE a batch of new content arrived;
+     it is moved only by the reader's own scrolling — never by the
+     scroll events a programmatic follow scroll generates while its
+     animation is still catching up with freshly inserted long content
+     (that transient distance was what made the new-message pill pop up
+     spuriously and hid the top of long messages). Programmatic scrolls
+     open a window (programmaticScrollUntilRef) during which scroll
+     events do not move the follow state; any real user gesture on the
+     scroller (touch, wheel, pointer) closes the window at once, so the
+     scrolls that follow a gesture always count as the reader's own.
+     Manually scrolling away from the bottom (≥160px) is the one thing
+     that ends follow mode; scrolling back re-enters it.
+     While following, arrivals are positioned as ONE batch: batchFirstIdRef
+     holds the first message of the batch currently arriving (a reveal
+     wave, a backlog flush, or a task-card re-sort), and the scroll
+     effect positions by the batch's measured cumulative height —
+     bottom-anchored while the batch fits one screen, top-aligned to
+     the batch's first row (and then locked, batchLockedRef, so later
+     items of the same batch never move the view again) once it exceeds
+     one screen. The batch closes when the reveal queue has drained. */
+  const followingRef = useRef(true);
+  const programmaticScrollUntilRef = useRef(0);
+  const batchFirstIdRef = useRef<number | null>(null);
+  const batchLockedRef = useRef(false);
   const bindMessageScroller = useCallback((scroller: HTMLDivElement | null) => {
     if (!scroller) return;
     scrollRef.current = scroller;
     const content = scroller.querySelector<HTMLElement>("[data-message-scroll-content]");
     const detach = content && attachChatOverscroll(scroller, content);
+    // A genuine user gesture hands scrolling back to the reader: close
+    // the programmatic window so the scroll events this gesture causes
+    // update the follow state like any other manual scroll.
+    const noteUserGesture = () => {
+      programmaticScrollUntilRef.current = 0;
+    };
+    scroller.addEventListener("touchstart", noteUserGesture, { passive: true });
+    scroller.addEventListener("wheel", noteUserGesture, { passive: true });
+    scroller.addEventListener("pointerdown", noteUserGesture);
     return () => {
       detach?.();
+      scroller.removeEventListener("touchstart", noteUserGesture);
+      scroller.removeEventListener("wheel", noteUserGesture);
+      scroller.removeEventListener("pointerdown", noteUserGesture);
       scrollRef.current = null;
     };
   }, []);
@@ -2878,6 +3009,19 @@ export function App() {
   // animates in exactly once per identity; any later remount of the
   // same row (list churn, cap changes) renders it settled.
   const enteredKeysRef = useRef(new Set<number>());
+  // Row keys whose entrance animation is suppressed by the visibility
+  // rule (task 66): when a new row will land outside the visible
+  // region — the reader has scrolled up into history, so the bottom of
+  // the stream is off screen — the row appears settled, with no
+  // animation and no follow-scroll. Since task 69 the decision reads
+  // the persistent follow state (followingRef) instead of the
+  // instantaneous distance from the bottom, so the animation decision,
+  // the pill count and the follow positioning always agree, even while
+  // a follow scroll is still animating. The row is still really
+  // inserted at the bottom, and the receive sound still plays; when
+  // the reader later scrolls down, the row is simply there. Decided at
+  // the moment the row is revealed, never earlier.
+  const noAnimateKeysRef = useRef(new Set<number>());
   // While a FLIP glide is running, scroll corrections land instantly so
   // the viewport settles first and the glide plays inside a stable
   // viewport, instead of a smooth scroll and the glide fighting.
@@ -2904,10 +3048,74 @@ export function App() {
   const revealInitRef = useRef(false);
   const revealQueueRef = useRef<number[]>([]);
   const revealTimerRef = useRef<number | null>(null);
+  // New-message pill (task 66): how many messages arrived while their
+  // landing spot was outside the visible region — counted at exactly
+  // the moments the visibility rule suppresses an entrance animation
+  // (each queued row judged not-following in drainRevealQueue, and each
+  // row of an off-screen backlog flush). The reveal queue never holds
+  // the CEO's own messages (they reveal immediately), so they are
+  // never counted. A batch that arrives while following NEVER counts
+  // (task 69): follow positioning is state-based, so a long arrival
+  // whose follow scroll is still animating can no longer be misjudged
+  // as "away" mid-flight. Whether the reader is currently away from
+  // the bottom is tracked from the scroller's own scroll events with
+  // the same 160px threshold; returning within it clears the count.
+  const [unreadPillCount, setUnreadPillCount] = useState(0);
+  const [awayFromBottom, setAwayFromBottom] = useState(false);
+  // Every programmatic scroll goes through here: it opens the window
+  // during which scroll events must not move the follow state (the
+  // animation is still travelling; its transient distances say nothing
+  // about the reader's intent). A user gesture closes the window early
+  // (see bindMessageScroller), so taking over mid-animation still
+  // counts as manual scrolling immediately.
+  const programmaticScroll = useCallback(
+    (el: HTMLDivElement, top: number, behavior: ScrollBehavior) => {
+      programmaticScrollUntilRef.current = Date.now() + 2000;
+      el.scrollTo({ top, behavior });
+    },
+    [],
+  );
+  const onMessageScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const away = el.scrollHeight - el.scrollTop - el.clientHeight >= 160;
+    setAwayFromBottom((prev) => (prev === away ? prev : away));
+    if (!away) setUnreadPillCount((prev) => (prev === 0 ? prev : 0));
+    // Follow state (task 69): moved only by the reader's own scrolls.
+    // Scroll events raised by a programmatic follow scroll still
+    // inside its window leave the state untouched; a manual scroll
+    // away from the bottom is what ends follow mode.
+    if (Date.now() >= programmaticScrollUntilRef.current) {
+      followingRef.current = !away;
+    }
+  }, []);
+  const jumpToLatest = useCallback(() => {
+    const el = scrollRef.current;
+    if (el) {
+      followingRef.current = true;
+      programmaticScroll(el, el.scrollHeight, "smooth");
+    }
+    setUnreadPillCount(0);
+  }, [programmaticScroll]);
   const drainRevealQueue = useCallback(() => {
     if (revealTimerRef.current != null) return;
     const next = revealQueueRef.current.shift();
     if (next == null) return;
+    // Visibility rule (task 66), judged at the moment this row
+    // appears, by the persistent follow state (task 69): if the reader
+    // is not following — they scrolled up into history, so this row
+    // lands off screen — suppress the entrance animation for this row
+    // (see noAnimateKeysRef) and count the row on the new-message
+    // pill. While following, the row animates in as usual and never
+    // counts, however tall it is.
+    if (!followingRef.current) {
+      noAnimateKeysRef.current.add(rowKeyByIdRef.current.get(next) ?? next);
+      setUnreadPillCount((c) => c + 1);
+      // The reader took over mid-batch: the follow batch is over, its
+      // remaining rows take the plain not-following path.
+      batchFirstIdRef.current = null;
+      batchLockedRef.current = false;
+    }
     setRevealedIds((prev) => {
       if (prev.has(next)) return prev;
       const copy = new Set(prev);
@@ -3226,6 +3434,7 @@ export function App() {
     setAtPicks((prev) => [...prev, { id: c.id, token }]);
     setAtPopup(null);
     setAtIndex(0);
+    textareaRef.current?.focus();
     requestAnimationFrame(() => {
       const ta = textareaRef.current;
       if (!ta) return;
@@ -3434,9 +3643,28 @@ export function App() {
       });
     }
     if (queued.length === 0) return;
+    // Follow batch (task 69): a wave that arrives while the reader is
+    // following opens a batch (or joins the one still arriving); the
+    // scroll effect positions the whole batch by its measured height.
+    // The first id is the earliest message of the wave — `queued` is
+    // in stream order.
+    if (followingRef.current && batchFirstIdRef.current == null) {
+      batchFirstIdRef.current = queued[0]?.id ?? null;
+    }
     if (revealQueueRef.current.length + queued.length > 10) {
       // Catch-up backlog (the app was left open, or a long absence):
       // flush at once rather than trickling in one message at a time.
+      // The visibility rule applies to the whole flush: judged once,
+      // now, by the follow state — if the reader is not following,
+      // none of them animate, and every flushed row counts on the
+      // new-message pill; while following, the flush is one batch and
+      // the scroll effect positions it as a whole.
+      if (!followingRef.current) {
+        for (const m of queued) {
+          noAnimateKeysRef.current.add(rowKeyByIdRef.current.get(m.id) ?? m.id);
+        }
+        setUnreadPillCount((c) => c + queued.length);
+      }
       setRevealedIds((prev) => {
         const copy = new Set(prev);
         for (const m of queued) copy.add(m.id);
@@ -3487,22 +3715,78 @@ export function App() {
       // here is the visible "jump to top, then scroll all the way
       // down" sweep.
       scrollSettledRef.current = true;
+      followingRef.current = true;
       el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
       return;
     }
-    // Keep the user's reading anchor: stick to the bottom only when
-    // they are already near it, or when the newest row is the CEO's
-    // own just-sent message. A background arrival (poll refresh, a
-    // member's post, a card re-sort) never yanks a user who scrolled
-    // up to read history.
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
+    // The CEO's own just-sent message keeps the original stick-to-
+    // bottom behavior (task 69, rule 5) and re-enters follow mode.
     const ownLast = lastMessage != null && ceo != null && lastMessage.senderId === ceo.id;
-    if (!nearBottom && !ownLast) return;
-    // While a task-card glide is running, settle the viewport instantly
-    // first and let the glide play inside it — never scroll and glide
-    // against each other in the same frames.
     const gliding = Date.now() < glideUntilRef.current;
-    el.scrollTo({ top: el.scrollHeight, behavior: gliding ? "auto" : "smooth" });
+    if (ownLast) {
+      followingRef.current = true;
+      batchFirstIdRef.current = null;
+      batchLockedRef.current = false;
+      programmaticScroll(el, el.scrollHeight, gliding ? "auto" : "smooth");
+      return;
+    }
+    // Not following: a background arrival (poll refresh, a member's
+    // post, a card re-sort) never yanks a reader who scrolled up into
+    // history; the rows land quietly at the bottom and count on the
+    // pill (task 66). Any half-open follow batch is over.
+    if (!followingRef.current) {
+      batchFirstIdRef.current = null;
+      batchLockedRef.current = false;
+      return;
+    }
+    // Following: position the arriving batch as a whole (task 69). A
+    // tail change with no reveal batch open — a task-card re-sort on
+    // its own — is a batch of that one row.
+    if (batchFirstIdRef.current == null && lastMessage) {
+      batchFirstIdRef.current = lastMessage.id;
+    }
+    const firstId = batchFirstIdRef.current;
+    if (firstId != null && !batchLockedRef.current) {
+      // Measure the batch as rendered NOW: from the top of its first
+      // row (the avatar / name line) to the bottom of the stream's
+      // last row. The measured elements are the row wrappers, which
+      // the entrance animation never transforms (it plays on the inner
+      // row root), so the measurement is the settled layout height of
+      // everything revealed so far. Media that loads later and grows a
+      // row does not retrigger this effect, so a positioned batch is
+      // never dragged again by late height changes.
+      const firstRow = el.querySelector<HTMLElement>(`[data-message-id="${firstId}"]`);
+      const rows = el.querySelectorAll<HTMLElement>("[data-message-id]");
+      const lastRow = rows[rows.length - 1];
+      if (!firstRow || !lastRow) {
+        batchFirstIdRef.current = null;
+      } else {
+        const containerTop = el.getBoundingClientRect().top + el.clientTop;
+        const firstTop =
+          firstRow.getBoundingClientRect().top - containerTop + el.scrollTop;
+        const lastBottom =
+          lastRow.getBoundingClientRect().bottom - containerTop + el.scrollTop;
+        if (lastBottom - firstTop <= el.clientHeight) {
+          // The whole batch fits one screen: shift up by the batch's
+          // height so it shows in full, its bottom edge on the
+          // window's bottom edge.
+          programmaticScroll(el, el.scrollHeight, gliding ? "auto" : "smooth");
+        } else {
+          // Taller than one screen: align the first row's very top
+          // (avatar and name line) with the window's top and lock the
+          // batch — the rest of the batch flows in below without ever
+          // moving the view again, and the reader reads downward.
+          programmaticScroll(el, firstTop, gliding ? "auto" : "smooth");
+          batchLockedRef.current = true;
+        }
+      }
+    }
+    // The batch closes once the reveal queue has fully drained; the
+    // next wave then starts a fresh batch with its own first row.
+    if (revealQueueRef.current.length === 0 && revealTimerRef.current == null) {
+      batchFirstIdRef.current = null;
+      batchLockedRef.current = false;
+    }
   }, [lastRowKey]);
 
   // Record every rendered row key as "entered" after the commit, so its
@@ -3617,11 +3901,12 @@ export function App() {
       .join(",");
     if (key && key !== typingKeyRef.current) {
       const el = scrollRef.current;
-      // Same anchor rule as the message scroll: only follow the typing
-      // indicator when the user is already near the bottom.
-      if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 160) {
+      // Same anchor rule as the message scroll: follow the typing
+      // indicator only while the reader is in follow mode (task 69's
+      // persistent state, not an instantaneous distance).
+      if (el && followingRef.current) {
         const gliding = Date.now() < glideUntilRef.current;
-        el.scrollTo({ top: el.scrollHeight, behavior: gliding ? "auto" : "smooth" });
+        programmaticScroll(el, el.scrollHeight, gliding ? "auto" : "smooth");
       }
     }
     typingKeyRef.current = key;
@@ -3826,7 +4111,7 @@ export function App() {
   // scrollTop 0 and the scroll-to-bottom effect swept it from the very
   // top to the newest message — the reported "jump to top, then scroll
   // down" artifact. With data on hand, the stream stays mounted and
-  // the 5s poll quietly retries.
+  // the change-stamp poll quietly retries.
   if (!data) {
     return (
       <div className="flex h-dvh flex-col items-center justify-center gap-3 px-6 text-center" style={{ background: "var(--bg)" }}>
@@ -3928,27 +4213,8 @@ export function App() {
 
         <div className="flex min-w-0 flex-1 flex-col">
           <>
-              {/* Message stream — no header bar and a hidden scrollbar. The
-                  wrapper carries NO overflow or touch-action of its own:
-                  the scroller inside is the one and only scroll
-                  container, and it declares overflow-x: hidden +
-                  touch-action: pan-y itself. An overflow-x: clip on
-                  this ancestor made WebKit drop touch scrolling on the
-                  scroller entirely (the task-31 regression), so the
-                  horizontal lock lives on the scroller's own
-                  overflow-x: hidden, the page-level overflow: hidden,
-                  and the content width caps instead. The drawer swipe
-                  handlers stay here but only observe the gesture —
-                  they engage solely on a clearly horizontal-dominant
-                  drag and never preventDefault, so vertical scrolling
-                  in the message area is entirely the scroller's. */}
-              <div
-                className="relative min-h-0 flex-1"
-                onTouchStart={onSwipeStart}
-                onTouchMove={onSwipeMove}
-                onTouchEnd={onSwipeEnd}
-                onTouchCancel={onSwipeCancel}
-              >
+              {/* Keep the picker and message scroller in separate layers. */}
+              <div className="relative isolate min-h-0 flex-1">
                 {sidebarCollapsed && (
                   <button
                     type="button"
@@ -3980,6 +4246,12 @@ export function App() {
                   ref={bindMessageScroller}
                   className="no-scrollbar h-full overflow-x-hidden overflow-y-auto py-2 pt-safe"
                   style={{ touchAction: "pan-y", overscrollBehavior: "none" }}
+                  inert={atOpen}
+                  onScroll={onMessageScroll}
+                  onTouchStart={onSwipeStart}
+                  onTouchMove={onSwipeMove}
+                  onTouchEnd={onSwipeEnd}
+                  onTouchCancel={onSwipeCancel}
                 >
                   {/* Clip translated overflow to keep scrollHeight stable. The
                       relative layer keeps row offsetTop stable during rebound. */}
@@ -4011,7 +4283,7 @@ export function App() {
                               task={msg.taskId != null ? taskById.get(msg.taskId) : undefined}
                               members={data.members}
                               flash={flashId === msg.id}
-                              animateIn={!enteredKeysRef.current.has(rowKey)}
+                              animateIn={!enteredKeysRef.current.has(rowKey) && !noAnimateKeysRef.current.has(rowKey)}
                               onOpenMember={showMemberSheet}
                               onAvatarMenu={openAvatarMenu}
                               onMessageMenu={openMessageMenu}
@@ -4034,6 +4306,115 @@ export function App() {
                     </div>
                   </div>
                 </div>
+                {/* New-message pill (task 66): floats at the message
+                    area's lower right, above the composer, below every
+                    popup and the drawer. Shown only while the reader
+                    is away from the bottom and off-screen arrivals
+                    were counted; tapping glides to the newest message
+                    and clears the count. A quiet fade-in only. */}
+                {unreadPillCount > 0 && awayFromBottom && (
+                  <button
+                    type="button"
+                    aria-label={`${unreadPillCount} 条新消息，点按查看最新消息`}
+                    onClick={jumpToLatest}
+                    className="fade-in pressable absolute bottom-3 right-3 z-10 flex items-center gap-1.5 rounded-full py-2 pl-3 pr-3.5 text-sm font-medium shadow-lg"
+                    style={{ background: "var(--accent)", color: "var(--on-accent)" }}
+                  >
+                    <ArrowDown size={15} strokeWidth={2.5} />
+                    {unreadPillCount} 条新消息
+                  </button>
+                )}
+                {atOpen && (
+                  <div className="pointer-events-none absolute inset-0 z-30 flex items-end px-3 pb-2">
+                    {/* Dismiss on click so the shield owns the whole tap. */}
+                    <div
+                      aria-hidden
+                      className="pointer-events-auto absolute inset-0 touch-none"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setAtPopup(null)}
+                    />
+                    <div
+                      className="relative z-10 flex max-h-full min-w-0 flex-col rounded-2xl"
+                      style={{
+                        background: "var(--surface)",
+                        border: "1px solid var(--border)",
+                        boxShadow: "0 12px 40px rgba(0,0,0,0.22)",
+                        width: "fit-content",
+                        maxWidth: "min(360px, 100%)",
+                      }}
+                    >
+                      {/* Clip the native scroller and both fades together, inside the border. */}
+                      <div
+                        role="listbox"
+                        aria-label="选择要提及的成员"
+                        className="pointer-events-auto relative flex min-h-0 flex-col"
+                        style={{ clipPath: "inset(0 round calc(var(--radius-2xl) - 1px))" }}
+                        onMouseDown={(e) => e.preventDefault()}
+                      >
+                        <div
+                          ref={atListRef}
+                          className="no-scrollbar min-h-0 max-h-[264px] touch-pan-y overflow-x-hidden overflow-y-auto overscroll-none py-1.5"
+                          onScroll={updateAtFades}
+                        >
+                          {atCandidates.map((c, i) => (
+                            <button
+                              key={c.id ?? "all"}
+                              type="button"
+                              role="option"
+                              data-at-index={i}
+                              aria-selected={i === atIndex}
+                              aria-label={c.id == null ? "提及所有人" : `提及 ${c.name}`}
+                              className="flex w-full items-center gap-2.5 px-3.5 text-left"
+                              style={{
+                                minHeight: 48,
+                                background: i === atIndex ? "var(--surface-2)" : undefined,
+                              }}
+                              onPointerEnter={(e) => {
+                                if (e.pointerType === "mouse") setAtIndex(i);
+                              }}
+                              onClick={() => selectAtCandidate(c)}
+                            >
+                              {c.member ? (
+                                <Avatar member={c.member} size={30} />
+                              ) : (
+                                <span
+                                  className="flex shrink-0 items-center justify-center rounded-full text-white"
+                                  style={{ width: 30, height: 30, background: "var(--accent)" }}
+                                >
+                                  <Users size={15} />
+                                </span>
+                              )}
+                              <span className="min-w-0">
+                                <span className="block truncate text-sm font-medium">{c.name}</span>
+                                <span className="block truncate text-xs" style={{ color: "var(--dim)" }}>
+                                  {c.member
+                                    ? `${c.member.department}${c.member.title ? ` · ${c.member.title}` : ""}`
+                                    : "提醒全体成员"}
+                                </span>
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                        <div
+                          aria-hidden
+                          className="pointer-events-none absolute inset-x-0 top-0 h-10 transition-opacity duration-300"
+                          style={{
+                            background: "linear-gradient(to bottom, var(--surface) 15%, transparent)",
+                            opacity: atFadeTop ? 1 : 0,
+                          }}
+                        />
+                        <div
+                          aria-hidden
+                          className="pointer-events-none absolute inset-x-0 bottom-0 h-10 transition-opacity duration-300"
+                          style={{
+                            background: "linear-gradient(to top, var(--surface) 15%, transparent)",
+                            opacity: atFadeBottom ? 1 : 0,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Composer */}
@@ -4046,97 +4427,6 @@ export function App() {
                   borderTop: "1px solid var(--border)",
                 }}
               >
-                {/* @ mention picker: floats above the composer while an
-                    @ token is being typed. 所有人 is pinned first, then
-                    every member with avatar + name + department/title. */}
-                {atOpen && (
-                  <div
-                    role="listbox"
-                    aria-label="选择要提及的成员"
-                    className="sheet-up absolute bottom-full left-3 z-40 mb-2 overflow-hidden rounded-2xl shadow-xl"
-                    style={{
-                      background: "var(--surface)",
-                      border: "1px solid var(--border)",
-                      boxShadow: "0 12px 40px rgba(0,0,0,0.22)",
-                      // Sized to fit the member rows, not the composer:
-                      // fit-content shrinks the popup to the widest row
-                      // (avatar + name + department/title), capped at
-                      // 360px and, on phones, at the screen width minus
-                      // the composer's side padding.
-                      width: "fit-content",
-                      maxWidth: "min(360px, calc(100% - 24px))",
-                    }}
-                  >
-                    {/* The list scrolls with no visible scrollbar (same
-                        treatment as the main chat stream); white gradient
-                        masks at the top/bottom edge hint at rows hidden
-                        on that side and vanish at the scroll ends. */}
-                    <div
-                      ref={atListRef}
-                      className="no-scrollbar py-1.5"
-                      style={{ maxHeight: 264, overflowY: "auto" }}
-                      onScroll={updateAtFades}
-                    >
-                    {atCandidates.map((c, i) => (
-                      <button
-                        key={c.id ?? "all"}
-                        type="button"
-                        role="option"
-                        data-at-index={i}
-                        aria-selected={i === atIndex}
-                        aria-label={c.id == null ? "提及所有人" : `提及 ${c.name}`}
-                        className="flex w-full items-center gap-2.5 px-3.5 text-left"
-                        style={{
-                          minHeight: 48,
-                          background: i === atIndex ? "var(--surface-2)" : undefined,
-                        }}
-                        onMouseEnter={() => setAtIndex(i)}
-                        onMouseDown={(e) => {
-                          // mousedown (not click) so the pick lands before
-                          // the textarea's blur closes the picker.
-                          e.preventDefault();
-                          selectAtCandidate(c);
-                        }}
-                      >
-                        {c.member ? (
-                          <Avatar member={c.member} size={30} />
-                        ) : (
-                          <span
-                            className="flex shrink-0 items-center justify-center rounded-full text-white"
-                            style={{ width: 30, height: 30, background: "var(--accent)" }}
-                          >
-                            <Users size={15} />
-                          </span>
-                        )}
-                        <span className="min-w-0">
-                          <span className="block truncate text-sm font-medium">{c.name}</span>
-                          <span className="block truncate text-xs" style={{ color: "var(--dim)" }}>
-                            {c.member
-                              ? `${c.member.department}${c.member.title ? ` · ${c.member.title}` : ""}`
-                              : "提醒全体成员"}
-                          </span>
-                        </span>
-                      </button>
-                    ))}
-                    </div>
-                    <div
-                      aria-hidden
-                      className="pointer-events-none absolute inset-x-0 top-0 h-10 transition-opacity duration-300"
-                      style={{
-                        background: "linear-gradient(to bottom, var(--surface) 15%, transparent)",
-                        opacity: atFadeTop ? 1 : 0,
-                      }}
-                    />
-                    <div
-                      aria-hidden
-                      className="pointer-events-none absolute inset-x-0 bottom-0 h-10 transition-opacity duration-300"
-                      style={{
-                        background: "linear-gradient(to top, var(--surface) 15%, transparent)",
-                        opacity: atFadeBottom ? 1 : 0,
-                      }}
-                    />
-                  </div>
-                )}
                 {quote && (
                   <div
                     className="fade-in mx-3 mt-2 flex items-center gap-2 rounded-xl px-3 py-2 text-sm"
@@ -4269,9 +4559,9 @@ export function App() {
                       }
                     }}
                     onBlur={() => {
-                      // Delayed so a mousedown pick on the popup can land
-                      // first; tapping anywhere else closes the picker.
-                      window.setTimeout(() => setAtPopup(null), 150);
+                      window.setTimeout(() => {
+                        if (document.activeElement !== textareaRef.current) setAtPopup(null);
+                      }, 150);
                     }}
                     onPaste={(e) => {
                       // Pasted files can arrive either as clipboardData

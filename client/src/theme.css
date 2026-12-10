@@ -91,19 +91,32 @@ body {
   }
 }
 
-/* iMessage bubble entrance */
-@keyframes bubble-in {
+/* New-message entrance (Lnta总, task 66): the whole row — avatar,
+   sender name/department and content together — rises from just below
+   its resting place and fades in, once, in a single short, quiet
+   motion. No scale, no overshoot: the premium feel is in the restraint.
+   0.25s sits in the middle of the requested 0.2–0.3s band; the
+   easeOutQuint curve starts decisively and settles without a bounce.
+   Making room is the stream's own smooth follow-scroll: as the row is
+   inserted at the bottom the older rows glide up, and this rise plays
+   inside the space that opens. */
+@keyframes msg-in {
   from {
     opacity: 0;
-    transform: translateY(6px) scale(0.97);
+    transform: translateY(10px);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translateY(0);
   }
 }
-.bubble-in {
-  animation: bubble-in 0.28s cubic-bezier(0.2, 0.9, 0.25, 1.2);
+.msg-in {
+  animation: msg-in 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .msg-in {
+    animation: none;
+  }
 }
 
 /* 进行中 breathing dot — a soft, slow pulse (opacity + scale over ~2s,
@@ -157,6 +170,21 @@ body {
   animation-delay: 0.18s;
 }
 .typing-dot:nth-child(3) {
+  animation-delay: 0.36s;
+}
+/* Working-task status (Lnta总, 2026-12-10): on top of the amber
+   breathing dot — which stays, as every state's colored dot is the
+   unified status symbol — the three characters of 进行中 also ride
+   the typing-dot keyframes (rise + opacity, staggered 0.18s apart),
+   so the label itself moves in a slow wave behind the dot. */
+.status-wave-char {
+  display: inline-block;
+  animation: typing-dot 1.4s ease-in-out infinite;
+}
+.status-wave-char:nth-child(2) {
+  animation-delay: 0.18s;
+}
+.status-wave-char:nth-child(3) {
   animation-delay: 0.36s;
 }
 /* Thinking pause inside the typing rhythm: the dots settle to a faint,
@@ -368,6 +396,7 @@ body {
   .viewer-out,
   .typing-dot,
   .status-dot,
+  .status-wave-char,
   .menu-pop,
   .viewer-in,
   .flash-ring {

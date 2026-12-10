@@ -12,7 +12,7 @@
 // `createTask` / `memberPost` / `updateTaskProgress`.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, desc, eq, gt, inArray, ne } from "drizzle-orm";
+import { asc, desc, eq, gt, inArray, max, ne } from "drizzle-orm";
 import * as schema from "./schema";
 
 type Db = ReturnType<Ctx["db"]>;
@@ -34,6 +34,7 @@ total: z.number().nullable(),
 used: z.number().nullable(),
 unit: z.string(),
 resetNote: z.string(),
+updatedAt: z.string().nullable(),
 });
 
 const memberOut = z.object({
@@ -187,6 +188,10 @@ id: z.number(),
 memberId: z.number(),
 triggerAt: z.string(),
 signalAt: z.string(),
+});
+
+const changeStampResponse = z.object({
+stamp: z.string(),
 });
 
 const stateResponse = z.object({
@@ -525,6 +530,7 @@ total: q.total,
 used: q.used,
 unit: q.unit,
 resetNote: q.resetNote,
+updatedAt: q.updatedAt? q.updatedAt.toISOString(): null,
 })),
 activeTask: activeByMember.get(m.id)?? null,
 })),
@@ -652,6 +658,40 @@ response: stateResponse,
 async handler(ctx) {
 const db = ctx.db<typeof schema>();
 return loadState(ctx, db);
+},
+}),
+
+getChangeStamp: defineAction({
+description:
+"Returns a cheap change stamp for the console: one short string composed of the latest message id, the newest task id and its latest update timestamp (task status/progress/card moves all bump it), the latest member id, the latest quota update timestamp, and the latest typing-signal id. Every component is a single indexed MAX aggregate — no rows are serialized — so the client can poll this every second or two and only refetch the full getState when the stamp actually changes.",
+request: z.object({}),
+response: changeStampResponse,
+handler: async (ctx): Promise<z.infer<typeof changeStampResponse>> => {
+const db = ctx.db<typeof schema>();
+const [msg] = await db
+.select({ v: max(schema.messages.id)})
+.from(schema.messages);
+const [task] = await db
+.select({ id: max(schema.tasks.id), updated: max(schema.tasks.updatedAt)})
+.from(schema.tasks);
+const [member] = await db
+.select({ v: max(schema.members.id)})
+.from(schema.members);
+const [quota] = await db
+.select({ v: max(schema.quotas.updatedAt)})
+.from(schema.quotas);
+const [signal] = await db
+.select({ v: max(schema.typingSignals.id)})
+.from(schema.typingSignals);
+const stamp = [
+msg?.v?? 0,
+task?.id?? 0,
+task?.updated? task.updated.getTime(): 0,
+member?.v?? 0,
+quota?.v? quota.v.getTime(): 0,
+signal?.v?? 0,
+].join(":");
+return { stamp};
 },
 }),
 
@@ -1313,6 +1353,7 @@ total: args.total,
 used: args.used,
 unit: args.unit,
 resetNote: args.resetNote,
+updatedAt: new Date(),
 };
 if (args.id) {
 await db.update(schema.quotas).set(values).where(eq(schema.quotas.id, args.id));
