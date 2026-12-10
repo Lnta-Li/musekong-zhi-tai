@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Console typing watcher (Lnta总 approved 2026-12-10, task 56):
+# Console typing watcher (shell fallback for the Python watcher):
 # fires the "正在输入中" presence signal within ~1-2s of a new CEO
 # message in the Muse console group, so the animation reliably lands
 # inside the app's 15-second display window (signal created_at vs the
 # message's trigger_at). Presence only: the signal carries no speech
-# and creates no message. The patrol worker still does the real work.
+# and creates no message.
+# Setup: replace <APP_DIR> below with this artifact's directory
+# (the folder that contains app.db, e.g. ~/workspace/ts-spaces/<slug>).
 set -uo pipefail
 
-DB_RO="file:/home/hatch/workspace/ts-spaces/musekong-zhi-tai/app.db?mode=ro"
-DB_RW="/home/hatch/workspace/ts-spaces/musekong-zhi-tai/app.db"
-STATE_DIR="/home/hatch/hooks/state"
+DB_RO="file:<APP_DIR>/app.db?mode=ro"
+DB_RW="<APP_DIR>/app.db"
+STATE_DIR="$HOME/hooks/state"
 WM_FILE="$STATE_DIR/console-typing-watermark"
 mkdir -p "$STATE_DIR"
 

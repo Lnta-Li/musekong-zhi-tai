@@ -12,3 +12,5 @@ backups/
 client/dist/
 client/dist-cvm/
 *.tsbuildinfo
+hidden_files/
+client/src/assets/media-generation-*.json

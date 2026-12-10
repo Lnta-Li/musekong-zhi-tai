@@ -1,7 +1,7 @@
 {
   "inputs": {
     "src/actions.ts": {
-      "bytes": 52519,
+      "bytes": 116998,
       "imports": [
         {
           "path": "../node_modules/@hatch/space-sdk/dist/index.js",
@@ -17,6 +17,22 @@
           "path": "src/schema.ts",
           "kind": "import-statement",
           "original": "./schema"
+        },
+        {
+          "path": "src/assistantAvatar.ts",
+          "kind": "import-statement",
+          "original": "./assistantAvatar"
+        }
+      ],
+      "format": "esm"
+    },
+    "src/schema.ts": {
+      "bytes": 17017,
+      "imports": [
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/index.js",
+          "kind": "import-statement",
+          "original": "drizzle-orm/sqlite-core"
         }
       ],
       "format": "esm"
@@ -67,14 +83,9 @@
       ],
       "format": "esm"
     },
-    "src/schema.ts": {
-      "bytes": 9359,
+    "src/assistantAvatar.ts": {
+      "bytes": 8558,
       "imports": [
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/index.js",
-          "kind": "import-statement",
-          "original": "drizzle-orm/sqlite-core"
-        }
       ],
       "format": "esm"
     },
@@ -175,6 +186,12 @@
       ],
       "format": "esm"
     },
+    "../node_modules/drizzle-orm/table.utils.js": {
+      "bytes": 109,
+      "imports": [
+      ],
+      "format": "esm"
+    },
     "../node_modules/@hatch/space-sdk/dist/saved_products_action.js": {
       "bytes": 15088,
       "imports": [
@@ -254,28 +271,6 @@
       ],
       "format": "esm"
     },
-    "../node_modules/drizzle-orm/table.utils.js": {
-      "bytes": 109,
-      "imports": [
-      ],
-      "format": "esm"
-    },
-    "../node_modules/zod/index.js": {
-      "bytes": 121,
-      "imports": [
-        {
-          "path": "../node_modules/zod/v4/classic/external.js",
-          "kind": "import-statement",
-          "original": "./v4/classic/external.js"
-        },
-        {
-          "path": "../node_modules/zod/v4/classic/external.js",
-          "kind": "import-statement",
-          "original": "./v4/classic/external.js"
-        }
-      ],
-      "format": "esm"
-    },
     "../node_modules/drizzle-orm/sqlite-core/unique-constraint.js": {
       "bytes": 1312,
       "imports": [
@@ -313,6 +308,17 @@
       ],
       "format": "esm"
     },
+    "../node_modules/drizzle-orm/sqlite-core/indexes.js": {
+      "bytes": 1109,
+      "imports": [
+        {
+          "path": "../node_modules/drizzle-orm/entity.js",
+          "kind": "import-statement",
+          "original": "../entity.js"
+        }
+      ],
+      "format": "esm"
+    },
     "../node_modules/drizzle-orm/sqlite-core/foreign-keys.js": {
       "bytes": 1917,
       "imports": [
@@ -325,6 +331,215 @@
           "path": "../node_modules/drizzle-orm/table.utils.js",
           "kind": "import-statement",
           "original": "../table.utils.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "../node_modules/drizzle-orm/sqlite-core/columns/all.js": {
+      "bytes": 419,
+      "imports": [
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/blob.js",
+          "kind": "import-statement",
+          "original": "./blob.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/custom.js",
+          "kind": "import-statement",
+          "original": "./custom.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/integer.js",
+          "kind": "import-statement",
+          "original": "./integer.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/numeric.js",
+          "kind": "import-statement",
+          "original": "./numeric.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/real.js",
+          "kind": "import-statement",
+          "original": "./real.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/text.js",
+          "kind": "import-statement",
+          "original": "./text.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "../node_modules/drizzle-orm/sqlite-core/columns/real.js": {
+      "bytes": 640,
+      "imports": [
+        {
+          "path": "../node_modules/drizzle-orm/entity.js",
+          "kind": "import-statement",
+          "original": "../../entity.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/common.js",
+          "kind": "import-statement",
+          "original": "./common.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "../node_modules/drizzle-orm/sqlite-core/columns/common.js": {
+      "bytes": 1688,
+      "imports": [
+        {
+          "path": "../node_modules/drizzle-orm/column-builder.js",
+          "kind": "import-statement",
+          "original": "../../column-builder.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/column.js",
+          "kind": "import-statement",
+          "original": "../../column.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/entity.js",
+          "kind": "import-statement",
+          "original": "../../entity.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/foreign-keys.js",
+          "kind": "import-statement",
+          "original": "../foreign-keys.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/unique-constraint.js",
+          "kind": "import-statement",
+          "original": "../unique-constraint.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "../node_modules/drizzle-orm/sqlite-core/columns/custom.js": {
+      "bytes": 1564,
+      "imports": [
+        {
+          "path": "../node_modules/drizzle-orm/entity.js",
+          "kind": "import-statement",
+          "original": "../../entity.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/utils.js",
+          "kind": "import-statement",
+          "original": "../../utils.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/common.js",
+          "kind": "import-statement",
+          "original": "./common.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "../node_modules/drizzle-orm/sqlite-core/columns/numeric.js": {
+      "bytes": 2265,
+      "imports": [
+        {
+          "path": "../node_modules/drizzle-orm/entity.js",
+          "kind": "import-statement",
+          "original": "../../entity.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/utils.js",
+          "kind": "import-statement",
+          "original": "../../utils.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/common.js",
+          "kind": "import-statement",
+          "original": "./common.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "../node_modules/drizzle-orm/sqlite-core/columns/text.js": {
+      "bytes": 1722,
+      "imports": [
+        {
+          "path": "../node_modules/drizzle-orm/entity.js",
+          "kind": "import-statement",
+          "original": "../../entity.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/utils.js",
+          "kind": "import-statement",
+          "original": "../../utils.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/common.js",
+          "kind": "import-statement",
+          "original": "./common.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "../node_modules/drizzle-orm/sqlite-core/columns/blob.js": {
+      "bytes": 2921,
+      "imports": [
+        {
+          "path": "../node_modules/drizzle-orm/entity.js",
+          "kind": "import-statement",
+          "original": "../../entity.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/utils.js",
+          "kind": "import-statement",
+          "original": "../../utils.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/common.js",
+          "kind": "import-statement",
+          "original": "./common.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "../node_modules/drizzle-orm/sqlite-core/columns/integer.js": {
+      "bytes": 3426,
+      "imports": [
+        {
+          "path": "../node_modules/drizzle-orm/entity.js",
+          "kind": "import-statement",
+          "original": "../../entity.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sql/sql.js",
+          "kind": "import-statement",
+          "original": "../../sql/sql.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/utils.js",
+          "kind": "import-statement",
+          "original": "../../utils.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/common.js",
+          "kind": "import-statement",
+          "original": "./common.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "../node_modules/zod/index.js": {
+      "bytes": 121,
+      "imports": [
+        {
+          "path": "../node_modules/zod/v4/classic/external.js",
+          "kind": "import-statement",
+          "original": "./v4/classic/external.js"
+        },
+        {
+          "path": "../node_modules/zod/v4/classic/external.js",
+          "kind": "import-statement",
+          "original": "./v4/classic/external.js"
         }
       ],
       "format": "esm"
@@ -366,6 +581,27 @@
       ],
       "format": "esm"
     },
+    "../node_modules/drizzle-orm/sql/functions/aggregate.js": {
+      "bytes": 1028,
+      "imports": [
+        {
+          "path": "../node_modules/drizzle-orm/column.js",
+          "kind": "import-statement",
+          "original": "../../column.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/entity.js",
+          "kind": "import-statement",
+          "original": "../../entity.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sql/sql.js",
+          "kind": "import-statement",
+          "original": "../sql.js"
+        }
+      ],
+      "format": "esm"
+    },
     "../node_modules/drizzle-orm/pg-core/columns/enum.js": {
       "bytes": 2494,
       "imports": [
@@ -398,24 +634,15 @@
       ],
       "format": "esm"
     },
-    "../node_modules/drizzle-orm/sql/functions/aggregate.js": {
-      "bytes": 1028,
+    "../node_modules/drizzle-orm/version.js": {
+      "bytes": 150,
       "imports": [
-        {
-          "path": "../node_modules/drizzle-orm/column.js",
-          "kind": "import-statement",
-          "original": "../../column.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/entity.js",
-          "kind": "import-statement",
-          "original": "../../entity.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sql/sql.js",
-          "kind": "import-statement",
-          "original": "../sql.js"
-        }
+      ],
+      "format": "esm"
+    },
+    "../node_modules/drizzle-orm/tracing-utils.js": {
+      "bytes": 113,
+      "imports": [
       ],
       "format": "esm"
     },
@@ -626,208 +853,20 @@
       ],
       "format": "esm"
     },
-    "../node_modules/drizzle-orm/sqlite-core/columns/real.js": {
-      "bytes": 640,
+    "../node_modules/zod/v4/core/registries.js": {
+      "bytes": 1512,
+      "imports": [
+      ],
+      "format": "esm"
+    },
+    "../node_modules/zod/v4/core/util.js": {
+      "bytes": 22018,
       "imports": [
         {
-          "path": "../node_modules/drizzle-orm/entity.js",
+          "path": "../node_modules/zod/v4/core/core.js",
           "kind": "import-statement",
-          "original": "../../entity.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/common.js",
-          "kind": "import-statement",
-          "original": "./common.js"
+          "original": "./core.js"
         }
-      ],
-      "format": "esm"
-    },
-    "../node_modules/drizzle-orm/sqlite-core/columns/common.js": {
-      "bytes": 1688,
-      "imports": [
-        {
-          "path": "../node_modules/drizzle-orm/column-builder.js",
-          "kind": "import-statement",
-          "original": "../../column-builder.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/column.js",
-          "kind": "import-statement",
-          "original": "../../column.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/entity.js",
-          "kind": "import-statement",
-          "original": "../../entity.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/foreign-keys.js",
-          "kind": "import-statement",
-          "original": "../foreign-keys.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/unique-constraint.js",
-          "kind": "import-statement",
-          "original": "../unique-constraint.js"
-        }
-      ],
-      "format": "esm"
-    },
-    "../node_modules/drizzle-orm/sqlite-core/columns/custom.js": {
-      "bytes": 1564,
-      "imports": [
-        {
-          "path": "../node_modules/drizzle-orm/entity.js",
-          "kind": "import-statement",
-          "original": "../../entity.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/utils.js",
-          "kind": "import-statement",
-          "original": "../../utils.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/common.js",
-          "kind": "import-statement",
-          "original": "./common.js"
-        }
-      ],
-      "format": "esm"
-    },
-    "../node_modules/drizzle-orm/sqlite-core/columns/numeric.js": {
-      "bytes": 2265,
-      "imports": [
-        {
-          "path": "../node_modules/drizzle-orm/entity.js",
-          "kind": "import-statement",
-          "original": "../../entity.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/utils.js",
-          "kind": "import-statement",
-          "original": "../../utils.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/common.js",
-          "kind": "import-statement",
-          "original": "./common.js"
-        }
-      ],
-      "format": "esm"
-    },
-    "../node_modules/drizzle-orm/sqlite-core/columns/text.js": {
-      "bytes": 1722,
-      "imports": [
-        {
-          "path": "../node_modules/drizzle-orm/entity.js",
-          "kind": "import-statement",
-          "original": "../../entity.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/utils.js",
-          "kind": "import-statement",
-          "original": "../../utils.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/common.js",
-          "kind": "import-statement",
-          "original": "./common.js"
-        }
-      ],
-      "format": "esm"
-    },
-    "../node_modules/drizzle-orm/sqlite-core/columns/blob.js": {
-      "bytes": 2921,
-      "imports": [
-        {
-          "path": "../node_modules/drizzle-orm/entity.js",
-          "kind": "import-statement",
-          "original": "../../entity.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/utils.js",
-          "kind": "import-statement",
-          "original": "../../utils.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/common.js",
-          "kind": "import-statement",
-          "original": "./common.js"
-        }
-      ],
-      "format": "esm"
-    },
-    "../node_modules/drizzle-orm/sqlite-core/columns/integer.js": {
-      "bytes": 3426,
-      "imports": [
-        {
-          "path": "../node_modules/drizzle-orm/entity.js",
-          "kind": "import-statement",
-          "original": "../../entity.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sql/sql.js",
-          "kind": "import-statement",
-          "original": "../../sql/sql.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/utils.js",
-          "kind": "import-statement",
-          "original": "../../utils.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/common.js",
-          "kind": "import-statement",
-          "original": "./common.js"
-        }
-      ],
-      "format": "esm"
-    },
-    "../node_modules/drizzle-orm/sqlite-core/columns/all.js": {
-      "bytes": 419,
-      "imports": [
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/blob.js",
-          "kind": "import-statement",
-          "original": "./blob.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/custom.js",
-          "kind": "import-statement",
-          "original": "./custom.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/integer.js",
-          "kind": "import-statement",
-          "original": "./integer.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/numeric.js",
-          "kind": "import-statement",
-          "original": "./numeric.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/real.js",
-          "kind": "import-statement",
-          "original": "./real.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/text.js",
-          "kind": "import-statement",
-          "original": "./text.js"
-        }
-      ],
-      "format": "esm"
-    },
-    "../node_modules/drizzle-orm/version.js": {
-      "bytes": 150,
-      "imports": [
-      ],
-      "format": "esm"
-    },
-    "../node_modules/drizzle-orm/tracing-utils.js": {
-      "bytes": 113,
-      "imports": [
       ],
       "format": "esm"
     },
@@ -975,17 +1014,6 @@
       ],
       "format": "esm"
     },
-    "../node_modules/zod/v4/core/util.js": {
-      "bytes": 22018,
-      "imports": [
-        {
-          "path": "../node_modules/zod/v4/core/core.js",
-          "kind": "import-statement",
-          "original": "./core.js"
-        }
-      ],
-      "format": "esm"
-    },
     "../node_modules/zod/v4/core/api.js": {
       "bytes": 28054,
       "imports": [
@@ -1011,17 +1039,11 @@
         }
       ],
       "format": "esm"
-    },
-    "../node_modules/zod/v4/core/registries.js": {
-      "bytes": 1512,
-      "imports": [
-      ],
-      "format": "esm"
     }
   },
   "outputs": {
     "./actions.js": {
-      "bytes": 246223,
+      "bytes": 319431,
       "inputs": {
         "../node_modules/zod/v4/core/core.js": {
           "bytesInOutput": 1935
@@ -1126,7 +1148,7 @@
           "bytesInOutput": 237
         },
         "../node_modules/drizzle-orm/sql/expressions/conditions.js": {
-          "bytesInOutput": 791
+          "bytesInOutput": 1239
         },
         "../node_modules/drizzle-orm/sql/expressions/select.js": {
           "bytesInOutput": 110
@@ -1176,11 +1198,17 @@
         "../node_modules/drizzle-orm/sqlite-core/table.js": {
           "bytesInOutput": 1293
         },
+        "../node_modules/drizzle-orm/sqlite-core/indexes.js": {
+          "bytesInOutput": 807
+        },
         "src/schema.ts": {
-          "bytesInOutput": 3961
+          "bytesInOutput": 5985
+        },
+        "src/assistantAvatar.ts": {
+          "bytesInOutput": 7972
         },
         "src/actions.ts": {
-          "bytesInOutput": 53146
+          "bytesInOutput": 115021
         }
       },
       "imports": [

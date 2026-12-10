@@ -34,6 +34,12 @@
   --amber: #ff9f0a;
   --red: #ff3b30;
   --header-bg: rgba(249, 249, 249, 0.86);
+  /* Stage status bar hanging frame (task 94): a very light blue tab
+     hung under the triggering message bubble. Light mode gets a pale
+     solid blue wash; dark mode (below) a low-opacity blue so it never
+     glares against the black background. */
+  --stage-bg: #eaf3fe;
+  --stage-border: rgba(10, 132, 255, 0.16);
   --radius: 18px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface-2);
@@ -54,6 +60,8 @@
     --accent: #0a84ff;
     --bubble-in: #262628;
     --bubble-in-text: #f2f2f7;
+    --stage-bg: rgba(64, 156, 255, 0.13);
+    --stage-border: rgba(120, 180, 255, 0.22);
     --header-bg: rgba(22, 22, 23, 0.86);
   }
 }
@@ -91,7 +99,7 @@ body {
   }
 }
 
-/* New-message entrance (Lnta总, task 66): the whole row — avatar,
+/* New-message entrance (CEO, task 66): the whole row — avatar,
    sender name/department and content together — rises from just below
    its resting place and fades in, once, in a single short, quiet
    motion. No scale, no overshoot: the premium feel is in the restraint.
@@ -142,6 +150,24 @@ body {
   background: var(--amber);
   animation: status-breathe 2s ease-in-out infinite;
 }
+/* 准备中 dot: identical breathing animation, only the color differs
+   (grey instead of amber — CEO, 2026-12-10). */
+.status-dot-queued {
+  background: var(--dim);
+}
+/* Static status dot (task 95, 2026-12-10): same 6px dot geometry as
+   .status-dot but no breathing animation — 待验收 (accent blue) and
+   已阻塞 (red) are still states, and their stillness against the
+   breathing 进行中 dot is exactly what keeps a delivered or stuck
+   task from reading as still running. The color comes from the
+   caller's inline background. */
+.status-dot-plain {
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+}
 
 /* Typing indicator — three dots breathing in a slow, staggered rhythm
    (opacity + a whisper of rise), the way iMessage shows someone
@@ -172,11 +198,12 @@ body {
 .typing-dot:nth-child(3) {
   animation-delay: 0.36s;
 }
-/* Working-task status (Lnta总, 2026-12-10): on top of the amber
+/* Working/queued-task status (CEO, 2026-12-10): on top of the
    breathing dot — which stays, as every state's colored dot is the
-   unified status symbol — the three characters of 进行中 also ride
-   the typing-dot keyframes (rise + opacity, staggered 0.18s apart),
-   so the label itself moves in a slow wave behind the dot. */
+   unified status symbol — the three characters of 进行中 and 准备中
+   also ride the typing-dot keyframes (rise + opacity, staggered
+   0.18s apart), so the label itself moves in a slow wave behind the
+   dot. The two states differ only in color (amber vs grey). */
 .status-wave-char {
   display: inline-block;
   animation: typing-dot 1.4s ease-in-out infinite;
@@ -367,6 +394,122 @@ body {
   min-height: 0;
 }
 
+/* Stage status bar (CEO, 2026-12-10): each new stage row enters by
+   growing its own grid track 0fr -> 1fr, so the card extends downward
+   smoothly in exactly the same motion as the row fading/rising in —
+   never a jump, never a row popping into already-open space. The
+   bottom-pinning that slides the whole stream up with the extension
+   lives in StageBar (App.tsx); this is only the height/fade half.
+   .stage-bar-in is the same trick for the card's own first appearance
+   under a just-sent message. */
+.stage-bar-in {
+  display: grid;
+  animation: stage-grow 0.45s cubic-bezier(0.32, 0.72, 0.24, 1);
+}
+.stage-bar-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.stage-row-in {
+  display: grid;
+  animation: stage-grow 0.45s cubic-bezier(0.32, 0.72, 0.24, 1);
+}
+.stage-row-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.stage-row-in > .stage-row-inner {
+  animation: stage-row-rise 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+/* Fold/unfold region (CEO, 2026-12-10): height is driven frame by
+   frame from StageBar (measured pixels, non-linear easing) because
+   the CSS grid-rows transition does not animate in the phone
+   WebView; this is only the clipping/will-change half. The header
+   detail line that appears on a terminal stage fades/rises in with
+   the same ease instead of popping. */
+.stage-region {
+  overflow: hidden;
+  will-change: height;
+}
+.stage-region-inner {
+  will-change: opacity, transform;
+}
+.stage-header-detail {
+  animation: stage-row-rise 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes stage-grow {
+  from {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+  to {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+}
+@keyframes stage-row-rise {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+/* Live stage dot: accent-blue counterpart of the amber .status-dot,
+   same slow breathing, for the stage currently in progress. */
+.stage-dot-live {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: var(--accent);
+  animation: status-breathe 1.6s ease-in-out infinite;
+}
+/* Three jumping dots after an in-progress stage title (CEO,
+   2026-12-10): same wave as the 进行中 characters on a task card —
+   the shared typing-dot keyframes, staggered 0.18s apart, so the
+   dots hop one after another behind titles like 正在派发. */
+.stage-jump-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 4px;
+  vertical-align: middle;
+}
+.stage-jump-dot {
+  display: inline-block;
+  flex: none;
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: typing-dot 1.4s ease-in-out infinite;
+}
+.stage-jump-dot:nth-child(2) {
+  animation-delay: 0.18s;
+}
+.stage-jump-dot:nth-child(3) {
+  animation-delay: 0.36s;
+}
+
+/* Stage bar header toggle (task 93): tapping the bar to expand or
+   collapse must not flash a grey block. Two sources paint one: the
+   WebView's own tap highlight, and the host shell's :hover/:active
+   background-image wash on <button> elements (the same wash the
+   overlay backdrops opt out of above). Both are off for this button,
+   in every state; the pressable scale feedback is unaffected. */
+.stage-toggle,
+.stage-toggle:hover,
+.stage-toggle:active,
+.stage-toggle:focus {
+  -webkit-tap-highlight-color: transparent;
+  background-image: none !important;
+  background-color: transparent;
+}
+
 /* Sidebar collapse/expand and panel cross-fades */
 .panel-slide {
   transition:
@@ -404,6 +547,14 @@ body {
   }
   .report-region {
     transition: none;
+  }
+  .stage-bar-in,
+  .stage-row-in,
+  .stage-row-in > .stage-row-inner,
+  .stage-header-detail,
+  .stage-dot-live,
+  .stage-jump-dot {
+    animation: none;
   }
   .panel-slide,
   .pressable {

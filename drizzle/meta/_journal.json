@@ -134,6 +134,62 @@
       "when": 1796862660667,
       "tag": "0019_unify_quota_note_date_format",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1796899690794,
+      "tag": "0020_add_stage_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1796900538904,
+      "tag": "0021_typing_signals_unique_member_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1796902764326,
+      "tag": "0022_assistant_identity_and_escalations",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1796917230865,
+      "tag": "0023_task_status_reviewing_and_blocked_states",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1796917297713,
+      "tag": "0024_append_task_status_rule_to_discipline",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1796928017228,
+      "tag": "0025_add_prompt_archives",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1796929221710,
+      "tag": "0026_add_reviewing_since_and_auto_accept_backfill",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1796930010658,
+      "tag": "0027_member_platform_routes",
+      "breakpoints": true
     }
   ]
 }

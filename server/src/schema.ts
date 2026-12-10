@@ -7,7 +7,7 @@
 //   messages — the group-chat stream (chat, assignment, progress, result,
 //              and system notices such as a member joining the group).
 
-import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const members = sqliteTable("members", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -40,6 +40,17 @@ export const members = sqliteTable("members", {
   // member shares the same minimum profile template; this note carries the
   // member-specific part of their profile card.
   profileNote: text("profile_note").notNull().default(""),
+  // How the member's platform is reached (open-install generalization):
+  // a kind tag — "gemini-web" / "deepseek-web" / "doubao-web" /
+  // "fal-web" / "minimax-api" / "codex-cli" / "custom" / "none" — that
+  // selects the generic route instructions the dispatch context package
+  // generates for this member, plus the member's own conversation URL
+  // on that platform (null = open the platform home and enter its main
+  // conversation). Both are per-install data maintained by the GM
+  // (updateMember / the profile card's maintenance area); no platform
+  // route, account name, or conversation URL is hardcoded in code.
+  platformKind: text("platform_kind"),
+  platformUrl: text("platform_url"),
   // idle = available, working = on a task, offline = not connected.
   status: text("status", { enum: ["idle", "working", "offline"] })
     .notNull()
@@ -86,11 +97,35 @@ export const tasks = sqliteTable("tasks", {
   detail: text("detail").notNull().default(""),
   assigneeId: integer("assignee_id").references(() => members.id),
   status: text("status", {
-    enum: ["queued", "working", "review", "done", "cancelled"],
+    // queued=准备中, working=进行中, reviewing=待验收 (delivered, waiting
+    // for the CEO's acceptance — task 95, 2026-12-10: delivered work no
+    // longer sits in 进行中 pretending to still run), blocked=已阻塞
+    // (cannot proceed — platform refusal, stuck login — reported as-is
+    // instead of masquerading as working), done=已完成, cancelled=已取消.
+    // "review" is the pre-2026-12-09 legacy value; migration 0008 already
+    // converted stored rows to done, it stays in the enum only so old
+    // payloads keep parsing.
+    enum: ["queued", "working", "review", "reviewing", "blocked", "done", "cancelled"],
   })
     .notNull()
     .default("queued"),
   progress: integer("progress").notNull().default(0),
+  // The on-duty assistant number that created this task (CEO,
+  // 2026-12-10): assistants are temporary spawned agents, not members —
+  // they carry the GM member id as assignee/sender and are told apart
+  // only by this number, which drives their display identity (a
+  // 总经理特助 with a deterministic English name — see assistantNameOf
+  // in actions.ts). Null = posted by the GM himself or a member.
+  assistantNo: integer("assistant_no"),
+  // Auto-acceptance countdown start (task 99, CEO, 2026-12-11):
+  // stamped every time the task is set to 待验收 (reviewing) — entering
+  // reviewing starts the clock, re-entering refreshes it — and cleared
+  // when the task leaves reviewing. The deadline is never stored: it is
+  // always reviewing_since + the CURRENT 自动验收时长 setting, so a
+  // settings change takes effect on already-counting cards at once.
+  // Null on tasks that are not in reviewing (and on pre-migration rows
+  // until the 0026 backfill / the sweep's defensive stamp).
+  reviewingSince: integer("reviewing_since", { mode: "timestamp_ms" }),
   // The deliverable text the member posted when finishing.
   result: text("result").notNull().default(""),
   dispatchContext: text("dispatch_context", { mode: "json" }).$type<{
@@ -131,6 +166,11 @@ export const messages = sqliteTable("messages", {
     .notNull()
     .default("chat"),
   body: text("body").notNull(),
+  // Display identity only (see tasks.assistantNo): the member id still
+  // names the member who took the work (the GM, id 2, for assistant-run
+  // work); a non-null assistantNo renders the row as that numbered
+  // assistant instead. Null on every historical row — display unchanged.
+  assistantNo: integer("assistant_no"),
   taskId: integer("task_id").references(() => tasks.id),
   // Optional media attachment: the bytes live in ctx.blobs under
   // mediaBlobKey; kind/mime/name describe how the client renders the card
@@ -144,7 +184,8 @@ export const messages = sqliteTable("messages", {
   // inference for the table; the link is resolved in loadState.
   replyToId: integer("reply_to_id"),
   // Who this message @-mentions, as data — not just "@名称" text in the
-  // body — so the GM's patrol can tell exactly who the CEO mentioned.
+  // body — so the on-duty agent spawned on send can tell exactly who
+  // the CEO mentioned.
   // JSON: {"all": boolean, "ids": number[]}; "all" is @所有人 and ids then
   // holds every member's id at send time. Resolved server-side from the
   // composer's picker selections merged with an "@名称" body scan.
@@ -161,14 +202,111 @@ export const messages = sqliteTable("messages", {
 // animation only when the signal landed within 15 seconds of the
 // triggering message, runs its own human-like type/pause rhythm, and
 // drops the animation the moment the member's real message appears.
-export const typingSignals = sqliteTable("typing_signals", {
+// One signal per member per triggering message, enforced by a unique
+// index (task 82): sendMessage lights the first signal synchronously and
+// the inotify watcher backstops it, and the two used to race — the
+// watcher saw the stored message before the action's signal landed and
+// both inserted, leaving two identical indicators hanging. Every
+// insert path now uses onConflictDoNothing against this index.
+export const typingSignals = sqliteTable(
+  "typing_signals",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    memberId: integer("member_id")
+      .notNull()
+      .references(() => members.id),
+    // Set when the signal stands for an on-duty assistant (memberId is
+    // then the GM's): the indicator renders as that numbered assistant.
+    assistantNo: integer("assistant_no"),
+    // When the triggering (CEO) message was sent — the 15-second display
+    // window is measured from the signal's arrival against this instant.
+    triggerAt: integer("trigger_at", { mode: "timestamp_ms" }).notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (table) => [
+    uniqueIndex("typing_signals_member_trigger_unique").on(
+      table.memberId,
+      table.triggerAt,
+    ),
+  ],
+);
+
+// Stage events for the per-message stage status bar: the on-duty agent
+// spawned by sendMessage reports each real stage of handling a CEO
+// message (triaged / dispatching / waiting / replied / done / blocked /
+// no_action / attached / spawn_failed) through the reportStage action.
+// Pure progress data — it carries no speech and never creates a message.
+export const stageEvents = sqliteTable("stage_events", {
   id: integer("id").primaryKey({ autoIncrement: true }),
-  memberId: integer("member_id")
+  // The CEO message that triggered the handling (0 = triage regression test).
+  messageId: integer("message_id").notNull(),
+  // The on-duty assistant that reported this stage (null = the GM
+  // himself or a pre-assistant-system event). The stage bar titles
+  // itself with it: 「助理3 · 正在派发」.
+  assistantNo: integer("assistant_no"),
+  stage: text("stage").notNull(),
+  detail: text("detail").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
-    .references(() => members.id),
-  // When the triggering (CEO) message was sent — the 15-second display
-  // window is measured from the signal's arrival against this instant.
-  triggerAt: integer("trigger_at", { mode: "timestamp_ms" }).notNull(),
+    .$defaultFn(() => new Date()),
+});
+
+// Escalations (CEO, 2026-12-10): an on-duty assistant that hits
+// something only the GM himself can do (artifact builds/deploys, git
+// commits, GM-only decisions) writes one of these through escalateToGm
+// instead of faking completion. Spawned assistants cannot message the
+// main agent directly, so this table is the wake channel: an external
+// watcher sees a pending row and wakes the GM, who does the work and
+// closes the row with resolveEscalation. getState surfaces the pending
+// rows so the GM can verify none are waiting.
+export const escalations = sqliteTable("escalations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  // The task the escalation belongs to, when the assistant had already
+  // created (or attached to) a task card for the work.
+  taskId: integer("task_id").references(() => tasks.id),
+  // The CEO message whose handling hit the wall.
+  messageId: integer("message_id").notNull(),
+  // The assistant that escalated.
+  assistantNo: integer("assistant_no").notNull(),
+  // What is blocked and what the GM needs to do — written by the
+  // assistant, read by the GM verbatim.
+  detail: text("detail").notNull().default(""),
+  status: text("status", { enum: ["pending", "done"] })
+    .notNull()
+    .default("pending"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  resolvedAt: integer("resolved_at", { mode: "timestamp_ms" }),
+});
+
+// Prompt archives (CEO, task 98, 2026-12-11): the verbatim prompt
+// packages behind member/assistant messages, kept so the CEO can open
+// any member or assistant message's context menu →「查看输入提示词」and
+// read exactly what went in. Two kinds of rows:
+//   assistant_input — the full context package sendMessage assembled
+//     when it spawned the on-duty assistant for a CEO message
+//     (assistant_no + trigger_message_id identify it).
+//   member_dispatch — the full input an assistant actually sent into a
+//     member's platform, recorded verbatim by the assistant through
+//     recordDispatchPrompt right after sending (assistant_no +
+//     member_id, task_id when the dispatch served a task).
+// Nothing is ever generated or summarized here — rows store only text
+// that was really assembled / really sent.
+export const promptArchives = sqliteTable("prompt_archives", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", { enum: ["assistant_input", "member_dispatch"] })
+    .notNull(),
+  assistantNo: integer("assistant_no").notNull(),
+  memberId: integer("member_id").references(() => members.id),
+  taskId: integer("task_id").references(() => tasks.id),
+  // The CEO message whose sendMessage spawn produced an assistant_input
+  // row. Null on member_dispatch rows (recordDispatchPrompt carries no
+  // trigger id; those rows associate by assistant/member + time).
+  triggerMessageId: integer("trigger_message_id"),
+  content: text("content").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

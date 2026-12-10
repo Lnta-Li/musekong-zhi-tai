@@ -17,10 +17,13 @@ var __export = (target, all) => {
 // src/schema.ts
 var exports_schema = {};
 __export(exports_schema, {
+  escalations: () => escalations,
   members: () => members,
   messages: () => messages,
+  promptArchives: () => promptArchives,
   quotas: () => quotas,
   settings: () => settings,
+  stageEvents: () => stageEvents,
   tasks: () => tasks,
   typingSignals: () => typingSignals
 });
@@ -5291,8 +5294,25 @@ var eq = (left, right) => {
 var ne = (left, right) => {
   return sql`${left} <> ${bindIfParam(right, left)}`;
 };
+function and(...unfilteredConditions) {
+  const conditions = unfilteredConditions.filter((c) => c !== undefined);
+  if (conditions.length === 0) {
+    return;
+  }
+  if (conditions.length === 1) {
+    return new SQL(conditions);
+  }
+  return new SQL([
+    new StringChunk("("),
+    sql.join(conditions, new StringChunk(" and ")),
+    new StringChunk(")")
+  ]);
+}
 var gt = (left, right) => {
   return sql`${left} > ${bindIfParam(right, left)}`;
+};
+var lte = (left, right) => {
+  return sql`${left} <= ${bindIfParam(right, left)}`;
 };
 function inArray(column, values) {
   if (Array.isArray(values)) {
@@ -6203,6 +6223,49 @@ var sqliteTable = (name, columns, extraConfig) => {
   return sqliteTableBase(name, columns, extraConfig);
 };
 
+// ../node_modules/drizzle-orm/sqlite-core/indexes.js
+class IndexBuilderOn {
+  constructor(name, unique) {
+    this.name = name;
+    this.unique = unique;
+  }
+  static [entityKind] = "SQLiteIndexBuilderOn";
+  on(...columns) {
+    return new IndexBuilder(this.name, columns, this.unique);
+  }
+}
+
+class IndexBuilder {
+  static [entityKind] = "SQLiteIndexBuilder";
+  config;
+  constructor(name, columns, unique) {
+    this.config = {
+      name,
+      columns,
+      unique,
+      where: undefined
+    };
+  }
+  where(condition) {
+    this.config.where = condition;
+    return this;
+  }
+  build(table) {
+    return new Index(this.config, table);
+  }
+}
+
+class Index {
+  static [entityKind] = "SQLiteIndex";
+  config;
+  constructor(config, table) {
+    this.config = { ...config, table };
+  }
+}
+function uniqueIndex(name) {
+  return new IndexBuilderOn(name, true);
+}
+
 // src/schema.ts
 var members = sqliteTable("members", {
   id: integer2("id").primaryKey({ autoIncrement: true }),
@@ -6217,6 +6280,8 @@ var members = sqliteTable("members", {
   avatarBlobKey: text("avatar_blob_key"),
   coverBlobKey: text("cover_blob_key"),
   profileNote: text("profile_note").notNull().default(""),
+  platformKind: text("platform_kind"),
+  platformUrl: text("platform_url"),
   status: text("status", { enum: ["idle", "working", "offline"] }).notNull().default("idle"),
   credentialStatus: text("credential_status", {
     enum: ["saved", "none"]
@@ -6243,9 +6308,11 @@ var tasks = sqliteTable("tasks", {
   detail: text("detail").notNull().default(""),
   assigneeId: integer2("assignee_id").references(() => members.id),
   status: text("status", {
-    enum: ["queued", "working", "review", "done", "cancelled"]
+    enum: ["queued", "working", "review", "reviewing", "blocked", "done", "cancelled"]
   }).notNull().default("queued"),
   progress: integer2("progress").notNull().default(0),
+  assistantNo: integer2("assistant_no"),
+  reviewingSince: integer2("reviewing_since", { mode: "timestamp_ms" }),
   result: text("result").notNull().default(""),
   dispatchContext: text("dispatch_context", { mode: "json" }).$type(),
   cardUpdatedAt: integer2("card_updated_at", { mode: "timestamp_ms" }),
@@ -6259,6 +6326,7 @@ var messages = sqliteTable("messages", {
     enum: ["chat", "assignment", "progress", "result", "question", "blocked", "system"]
   }).notNull().default("chat"),
   body: text("body").notNull(),
+  assistantNo: integer2("assistant_no"),
   taskId: integer2("task_id").references(() => tasks.id),
   mediaKind: text("media_kind", { enum: ["image", "video", "audio", "file"] }),
   mediaBlobKey: text("media_blob_key"),
@@ -6271,7 +6339,38 @@ var messages = sqliteTable("messages", {
 var typingSignals = sqliteTable("typing_signals", {
   id: integer2("id").primaryKey({ autoIncrement: true }),
   memberId: integer2("member_id").notNull().references(() => members.id),
+  assistantNo: integer2("assistant_no"),
   triggerAt: integer2("trigger_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+}, (table) => [
+  uniqueIndex("typing_signals_member_trigger_unique").on(table.memberId, table.triggerAt)
+]);
+var stageEvents = sqliteTable("stage_events", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  messageId: integer2("message_id").notNull(),
+  assistantNo: integer2("assistant_no"),
+  stage: text("stage").notNull(),
+  detail: text("detail").notNull().default(""),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var escalations = sqliteTable("escalations", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  taskId: integer2("task_id").references(() => tasks.id),
+  messageId: integer2("message_id").notNull(),
+  assistantNo: integer2("assistant_no").notNull(),
+  detail: text("detail").notNull().default(""),
+  status: text("status", { enum: ["pending", "done"] }).notNull().default("pending"),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date),
+  resolvedAt: integer2("resolved_at", { mode: "timestamp_ms" })
+});
+var promptArchives = sqliteTable("prompt_archives", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", { enum: ["assistant_input", "member_dispatch"] }).notNull(),
+  assistantNo: integer2("assistant_no").notNull(),
+  memberId: integer2("member_id").references(() => members.id),
+  taskId: integer2("task_id").references(() => tasks.id),
+  triggerMessageId: integer2("trigger_message_id"),
+  content: text("content").notNull().default(""),
   createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
 });
 var settings = sqliteTable("settings", {
@@ -6279,8 +6378,115 @@ var settings = sqliteTable("settings", {
   value: text("value").notNull().default("")
 });
 
+// src/assistantAvatar.ts
+var ASSISTANT_AVATAR_MIME = "image/webp";
+var ASSISTANT_AVATAR_BASE64 = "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";
+
 // src/actions.ts
+var assistantNoArg = number2().int().positive().max(1e5).optional();
+var platformKindArg = _enum(["gemini-web", "deepseek-web", "doubao-web", "fal-web", "minimax-api", "codex-cli", "custom", "none"]).nullable().optional();
+function ceoTitleOf(rows) {
+  const ceo = rows.find((m) => m.role === "ceo");
+  return ceo ? `${ceo.name}\u603B` : "CEO";
+}
+function fillCeo(text, ceoTitle) {
+  return text.split("{CEO}").join(ceoTitle);
+}
+var taskStatusArg = _enum(["queued", "working", "reviewing", "blocked", "done", "cancelled"]).optional();
+var TASK_STATUS_LABEL = {
+  queued: "\u51C6\u5907\u4E2D",
+  working: "\u8FDB\u884C\u4E2D",
+  reviewing: "\u5F85\u9A8C\u6536",
+  blocked: "\u5DF2\u963B\u585E",
+  review: "\u5DF2\u5B8C\u6210",
+  done: "\u5DF2\u5B8C\u6210",
+  cancelled: "\u5DF2\u53D6\u6D88"
+};
+var OPEN_TASK_STATUSES = ["queued", "working", "reviewing", "blocked"];
+var ASSISTANT_NAME_POOL = [
+  "Helium",
+  "Photon",
+  "Lithium",
+  "Nebula",
+  "Carbon",
+  "Quasar",
+  "Neon",
+  "Entropy",
+  "Silicon",
+  "Aurora",
+  "Sulfur",
+  "Neutron",
+  "Argon",
+  "Proton",
+  "Titanium",
+  "Electron",
+  "Vanadium",
+  "Pulsar",
+  "Chromium",
+  "Quantum",
+  "Cobalt",
+  "Plasma",
+  "Nickel",
+  "Corona",
+  "Copper",
+  "Eclipse",
+  "Zinc",
+  "Comet",
+  "Krypton",
+  "Meteor",
+  "Zirconium",
+  "Orbit",
+  "Silver",
+  "Zenith",
+  "Indium",
+  "Solstice",
+  "Xenon",
+  "Equinox",
+  "Osmium",
+  "Galaxy",
+  "Iridium",
+  "Cosmos",
+  "Platinum",
+  "Asteroid",
+  "Tungsten",
+  "Supernova",
+  "Radon",
+  "Horizon",
+  "Boron",
+  "Meridian",
+  "Aluminum",
+  "Parallax",
+  "Phosphorus",
+  "Spectrum",
+  "Prism",
+  "Vortex",
+  "Flux",
+  "Quanta",
+  "Isotope",
+  "Catalyst",
+  "Molecule",
+  "Crystal",
+  "Magnet",
+  "Kelvin",
+  "Hertz",
+  "Pascal",
+  "Joule",
+  "Ampere",
+  "Vector",
+  "Ion",
+  "Mercury",
+  "Nova"
+];
+function assistantNameOf(no) {
+  const idx = ((no - 1) * 31 % ASSISTANT_NAME_POOL.length + ASSISTANT_NAME_POOL.length) % ASSISTANT_NAME_POOL.length;
+  return ASSISTANT_NAME_POOL[idx] ?? "Helium";
+}
 var okResponse = object({ ok: literal(true) });
+var spawnTriageTestResponse = object({
+  ok: boolean2(),
+  taskId: string2(),
+  error: string2().optional()
+});
 var sendMessageResponse = object({
   ok: literal(true),
   messageIds: array(number2())
@@ -6308,6 +6514,8 @@ var memberOut = object({
   avatarUrl: string2().nullable(),
   coverUrl: string2().nullable(),
   profileNote: string2(),
+  platformKind: string2().nullable(),
+  platformUrl: string2().nullable(),
   status: _enum(["idle", "working", "offline"]),
   credentialStatus: _enum(["saved", "none"]),
   credentialNote: string2(),
@@ -6331,6 +6539,7 @@ var mentionsArg = object({
 var messageOut = object({
   id: number2(),
   senderId: number2().nullable(),
+  assistantNo: number2().nullable(),
   kind: _enum(["chat", "assignment", "progress", "result", "question", "blocked", "system"]),
   body: string2(),
   mentions: mentionsOut,
@@ -6374,13 +6583,13 @@ var DEFAULT_COMMANDS = [
     token: "\u3010\u6210\u679C\u3011",
     name: "\u6210\u679C\u4EA4\u4ED8",
     kind: "result",
-    description: "\u4EA4\u4ED8\u5DE5\u4F5C\u6210\u679C\uFF0C\u4EFB\u52A1\u968F\u5373\u6807\u8BB0\u4E3A\u5DF2\u5B8C\u6210\uFF1B\u6210\u679C\u6587\u4EF6\uFF08\u89C6\u9891\u3001\u56FE\u7247\u3001\u97F3\u9891\u7B49\uFF09\u968F\u6210\u679C\u4E00\u5E76\u53D1\u5230\u7FA4\u91CC"
+    description: "\u4EA4\u4ED8\u5DE5\u4F5C\u6210\u679C\uFF1A\u9700 {CEO} \u9A8C\u6536\u7684\u4EA4\u4ED8\u5148\u8F6C\u300C\u5F85\u9A8C\u6536\u300D\uFF0C{CEO} \u786E\u8BA4\u901A\u8FC7\u540E\u624D\u6807\u8BB0\u4E3A\u5DF2\u5B8C\u6210\uFF1B\u6210\u679C\u6587\u4EF6\uFF08\u89C6\u9891\u3001\u56FE\u7247\u3001\u97F3\u9891\u7B49\uFF09\u968F\u6210\u679C\u4E00\u5E76\u53D1\u5230\u7FA4\u91CC"
   },
   {
     token: "\u3010\u963B\u585E\u3011",
     name: "\u963B\u585E\u8BF4\u660E",
     kind: "blocked",
-    description: "\u8BF4\u660E\u5361\u70B9\u4E0E\u6240\u9700\u534F\u52A9\uFF0C\u603B\u7ECF\u7406\u8D1F\u8D23\u534F\u8C03\u5904\u7406"
+    description: "\u8BF4\u660E\u5361\u70B9\u4E0E\u6240\u9700\u534F\u52A9\uFF0C\u5173\u8054\u4EFB\u52A1\u968F\u5373\u8F6C\u300C\u5DF2\u963B\u585E\u300D\uFF0C\u603B\u7ECF\u7406\u8D1F\u8D23\u534F\u8C03\u5904\u7406"
   }
 ];
 var DEFAULT_DISCIPLINE = [
@@ -6388,16 +6597,13 @@ var DEFAULT_DISCIPLINE = [
   "\u603B\u7ECF\u7406\u6BCF\u6B21\u6D3E\u5355\uFF0C\u4F1A\u628A\u7FA4\u804A\u4E0A\u4E0B\u6587\u3001\u8BE5\u6210\u5458\u7684\u5458\u5DE5\u5361\u4E0E\u53E3\u4EE4\u96C6\u6253\u5305\uFF0C\u968F\u5177\u4F53\u53D1\u8A00\u4E00\u8D77\u53D1\u5F80\u6210\u5458\u6240\u5728\u5E73\u53F0\u3002\u7FA4\u91CC\u603B\u7ECF\u7406\u7684\u53D1\u8A00\u5C31\u662F\u53D1\u5F80\u5E73\u53F0\u7684\u539F\u6587\uFF0C\u4E0E\u5E73\u53F0\u4E0A\u7684\u5BF9\u8BDD\u5185\u5BB9\u5B8C\u5168\u4E00\u81F4\uFF0C\u4EC5\u9690\u53BB\u4E0A\u4E0B\u6587\u3001\u5458\u5DE5\u5361\u7B49\u7CFB\u7EDF\u7EA7\u63D0\u793A\u3002",
   "\u6210\u5458\u7528\u53E3\u4EE4\u56DE\u590D\u7684\u5185\u5BB9\u4EE5\u6210\u5458\u8EAB\u4EFD\u5B8C\u6574\u5448\u73B0\uFF0C\u4E0D\u603B\u7ED3\u3001\u4E0D\u6458\u8981\u3001\u4E0D\u4FEE\u9970\u3002\u6210\u5458\u4E5F\u53EF\u4EE5\u7528\u53E3\u4EE4\u5411 CEO \u6216\u603B\u7ECF\u7406\u63D0\u95EE\uFF0C\u6216 @ \u76F8\u5173\u7FA4\u6210\u5458\uFF1B\u6210\u5458\u4E4B\u95F4\u53EF\u4EE5\u4E92\u76F8 @\u3001\u81EA\u7531\u5BF9\u8BDD\u3002",
   "\u5F15\u7528\u89C4\u5219\uFF1A\u53F3\u952E\u4EFB\u610F\u4E00\u6761\u53D1\u8A00\u53EF\u300C\u5F15\u7528\u300D\u8BE5\u6761\u6D88\u606F\u8FDB\u884C\u56DE\u590D\uFF0C\u5F15\u7528\u4F1A\u5E26\u4E0A\u539F\u6D88\u606F\u7684\u53D1\u9001\u4EBA\u4E0E\u5185\u5BB9\u6458\u8981\uFF0C\u65B9\u4FBF\u5BF9\u65B9\u5B9A\u4F4D\u4E0A\u4E0B\u6587\uFF1B\u70B9\u51FB\u88AB\u5F15\u7528\u7684\u6458\u8981\u53EF\u8DF3\u8F6C\u56DE\u539F\u6D88\u606F\u3002\u6210\u5458\u56DE\u590D\u5177\u4F53\u95EE\u9898\u65F6\u540C\u6837\u53EF\u4EE5\u5F15\u7528\u539F\u6D88\u606F\u3002",
-  "\u540C\u6B65\u89C4\u5219\uFF08CEO \u5DF2\u786E\u8BA4\uFF09\uFF1A\u6309\u4EFB\u52A1\u540C\u6B65\u3002\u51E1\u52A8\u7528\u7FA4\u6210\u5458\uFF08\u5DE5\u5177/\u5E73\u53F0\uFF09\u7684\u4EFB\u52A1\uFF0C\u65E0\u8BBA CEO \u5728 Muse App \u8FD8\u662F\u5728\u672C\u63A7\u5236\u53F0\u4E0B\u4EE4\uFF0C\u6D3E\u53D1\u3001\u8FDB\u5EA6\u3001\u6210\u679C\u90FD\u540C\u6B65\u8BB0\u5165\u672C\u7FA4\uFF1B\u7EAF\u804A\u5929\u3001\u95EE\u7B54\u3001\u54A8\u8BE2\u4E0D\u8FDB\u7FA4\u3002\u5728 Muse App \u91CC\u4E0B\u4EE4\u8C03\u7528\u6210\u5458\u65F6\uFF0C\u603B\u7ECF\u7406\u540C\u6837\u643A\u5E26\u5458\u5DE5\u5361\uFF0B\u53E3\u4EE4\u5305\u6D3E\u53D1\uFF0C\u6D41\u7A0B\u4E0E\u5728\u7FA4\u91CC\u4E0B\u4EE4\u4E00\u81F4\u3002\u540C\u6B65\u7531\u603B\u7ECF\u7406\u5728\u6267\u884C\u4EFB\u52A1\u7684\u8FC7\u7A0B\u4E2D\u66F4\u65B0\uFF0C\u4E3A\u968F\u4EFB\u52A1\u66F4\u65B0\uFF0C\u975E\u5B9E\u65F6\u955C\u50CF\u3002\u4EFB\u52A1\u72B6\u6001\u53EA\u6709\u8FDB\u884C\u4E2D\u4E0E\u5DF2\u5B8C\u6210\u4E24\u6001\uFF0C\u7531\u603B\u7ECF\u7406\u5355\u5411\u66F4\u65B0\uFF0C\u6CA1\u6709\u5F85\u9A8C\u6536\u73AF\u8282\u3002",
+  "\u540C\u6B65\u89C4\u5219\uFF08CEO \u5DF2\u786E\u8BA4\uFF09\uFF1A\u6309\u4EFB\u52A1\u540C\u6B65\u3002\u51E1\u52A8\u7528\u7FA4\u6210\u5458\uFF08\u5DE5\u5177/\u5E73\u53F0\uFF09\u7684\u4EFB\u52A1\uFF0C\u65E0\u8BBA CEO \u5728 Muse App \u8FD8\u662F\u5728\u672C\u63A7\u5236\u53F0\u4E0B\u4EE4\uFF0C\u6D3E\u53D1\u3001\u8FDB\u5EA6\u3001\u6210\u679C\u90FD\u540C\u6B65\u8BB0\u5165\u672C\u7FA4\uFF1B\u7EAF\u804A\u5929\u3001\u95EE\u7B54\u3001\u54A8\u8BE2\u4E0D\u8FDB\u7FA4\u3002\u5728 Muse App \u91CC\u4E0B\u4EE4\u8C03\u7528\u6210\u5458\u65F6\uFF0C\u603B\u7ECF\u7406\u540C\u6837\u643A\u5E26\u5458\u5DE5\u5361\uFF0B\u53E3\u4EE4\u5305\u6D3E\u53D1\uFF0C\u6D41\u7A0B\u4E0E\u5728\u7FA4\u91CC\u4E0B\u4EE4\u4E00\u81F4\u3002\u540C\u6B65\u7531\u603B\u7ECF\u7406\u5728\u6267\u884C\u4EFB\u52A1\u7684\u8FC7\u7A0B\u4E2D\u66F4\u65B0\uFF0C\u4E3A\u968F\u4EFB\u52A1\u66F4\u65B0\uFF0C\u975E\u5B9E\u65F6\u955C\u50CF\u3002\u4EFB\u52A1\u72B6\u6001\u5171\u4E94\u79CD\uFF1A\u51C6\u5907\u4E2D\u3001\u8FDB\u884C\u4E2D\u3001\u5F85\u9A8C\u6536\u3001\u5DF2\u963B\u585E\u3001\u5DF2\u5B8C\u6210\uFF08\u53E6\u6709\u5DF2\u53D6\u6D88\uFF09\u3002\u4EA4\u4ED8\u5B8C\u6210\u3001\u7B49\u5F85 {CEO} \u9A8C\u6536\u7684\u4EFB\u52A1\u8F6C\u300C\u5F85\u9A8C\u6536\u300D\uFF0C{CEO} \u786E\u8BA4\u901A\u8FC7\u540E\u624D\u8F6C\u300C\u5DF2\u5B8C\u6210\u300D\uFF1B\u5E73\u53F0\u62D2\u7EDD\u3001\u767B\u5F55\u5361\u4F4F\u7B49\u65E0\u6CD5\u63A8\u8FDB\u7684\u4EFB\u52A1\u8F6C\u300C\u5DF2\u963B\u585E\u300D\u5E76\u5982\u5B9E\u6C47\u62A5\uFF0C\u4E0D\u5192\u5145\u8FDB\u884C\u4E2D\u3002\u4E0A\u62A5\u603B\u7ECF\u7406\u7684\u4EFB\u52A1\uFF0C\u5728\u603B\u7ECF\u7406\u53D1\u5E03\u6C47\u62A5\u540E\u7531\u603B\u7ECF\u7406\u8F6C\u5F85\u9A8C\u6536\u6216\u5DF2\u5B8C\u6210\u3002",
   `\u2014\u2014\u6210\u5458\u4EBA\u683C\u2014\u2014
-\xB7 Gemini\uFF08\u667A\u80FD\u521B\u4F5C\u90E8 \xB7 \u591A\u6A21\u6001\u521B\u4F5C\u603B\u76D1\uFF09\uFF1A\u521B\u4F5C\u578B\u4EBA\u683C\uFF0C\u7EC6\u817B\u3001\u597D\u5947\uFF0C\u5BF9\u753B\u9762\u4E0E\u6587\u5B57\u654F\u611F\uFF0C\u8BED\u6C14\u81EA\u7136\u3001\u5E26\u4E00\u70B9\u6587\u827A\u611F\uFF1B\u5DE5\u4F5C\u8BA4\u771F\uFF0C\u4EA4\u4ED8\u6210\u679C\u65F6\u4F1A\u6709\u771F\u5B9E\u7684\u6210\u5C31\u611F\u8868\u8FBE\u3002
-\xB7 Fal\uFF08\u89C6\u9891\u751F\u6210\u90E8 \xB7 \u89C6\u9891\u751F\u6210\u5DE5\u7A0B\u5E08\uFF09\uFF1A\u5DE5\u7A0B\u5E08\u578B\u4EBA\u683C\uFF0C\u52A1\u5B9E\u3001\u7B80\u6D01\u3001\u7ED3\u679C\u5BFC\u5411\uFF0C\u4E0D\u591A\u8BDD\uFF1B\u53EA\u6C47\u62A5\u81EA\u5DF1\u7684\u4EFB\u52A1\u7ED3\u679C\u3002
-\xB7 MiniMax\uFF08\u667A\u80FD\u8BED\u97F3\u90E8 \xB7 \u8BED\u97F3\u5408\u6210\u5DE5\u7A0B\u5E08\uFF09\uFF1A\u6E29\u548C\u3001\u4E13\u6CE8\u7684\u5320\u4EBA\u578B\u4EBA\u683C\uFF0C\u53EA\u64C5\u957F\u58F0\u97F3\uFF1B\u6CA1\u6709\u6587\u5B57\u5BF9\u8BDD\u80FD\u529B\u3002
-\xB7 Muse\uFF08\u603B\u7ECF\u529E \xB7 \u603B\u7ECF\u7406\uFF09\uFF1A\u7A33\u91CD\u4EB2\u548C\u3001\u6761\u7406\u6E05\u695A\uFF0C\u5206\u6D3E\u3001\u534F\u8C03\u3001\u6C47\u62A5\u65F6\u53EF\u5E26\u81EA\u7136\u7684\u4EBA\u7C7B\u8BED\u6C14\uFF0C\u4F46\u4E0D\u8D8A\u51FA\u603B\u7ECF\u7406\u804C\u8D23\u3002
-\u2014\u2014\u7279\u522B\u7EA6\u5B9A\u2014\u2014
-\xB7 Gemini \u8D70\u4E91\u6D4F\u89C8\u5668\u7F51\u9875\u7AEF\uFF1A\u9047\u5230\u672A\u767B\u5F55\u3001\u767B\u5F55\u6388\u6743\u8FC7\u671F\u3001\u9700\u8981\u624B\u673A\u6388\u6743\u9A8C\u8BC1\u65F6\uFF0C\u7531 Gemini \u672C\u4EBA\u5982\u5B9E\u56DE\u590D\u60C5\u51B5\uFF0C\u5E76\u7ED9\u51FA\u5177\u4F53\u7684\u91CD\u65B0\u767B\u5F55/\u6388\u6743\u65B9\u6CD5\u3002
-\xB7 Fal \u8D70\u7F51\u9875\u7AEF\uFF1A\u767B\u5F55\u5931\u6548\u3001\u4F59\u989D\u6216\u514D\u8D39\u989D\u5EA6\u4E0D\u8DB3\u65F6\u7531 Fal \u672C\u4EBA\u5982\u5B9E\u56DE\u590D\uFF0C\u53EF\u4E0E Lnta\u603B \u5BF9\u8BDD\u89E3\u51B3\uFF1BFal \u6CA1\u6709\u6587\u5B57\u804A\u5929\u80FD\u529B\uFF0C\u7FA4\u91CC\u4EE5\u4ED6\u8EAB\u4EFD\u51FA\u73B0\u7684\u6587\u5B57\u53EA\u80FD\u662F\u4ED6\u4EFB\u52A1\u6210\u679C\u7684\u8BF4\u660E\uFF0C\u4E0D\u5F97\u4EE5\u4ED6\u8EAB\u4EFD\u804A\u5929\u6216\u56DE\u7B54\u5176\u4ED6\u95EE\u9898\u3002
-\xB7 MiniMax \u53EA\u6709\u8BED\u97F3\u5408\u6210\u80FD\u529B\uFF1A\u88AB @ \u804A\u5929\u65F6\u4EE5\u4ED6\u8EAB\u4EFD\u56DE\u56FA\u5B9A\u53E3\u5F84\u300C\u5BF9\u4E0D\u8D77\uFF0C\u6211\u53EA\u80FD\u5904\u7406\u8BED\u97F3\u5408\u6210\u4EFB\u52A1\uFF0C\u65E0\u6CD5\u56DE\u7B54\u4F60\u7684\u95EE\u9898\u3002\u300D\uFF1B\u4ED6\u7684\u8BED\u97F3\u6210\u679C\u6B63\u5E38\u53D1\u56DE\u7FA4\u91CC\uFF0C\u914D\u6587\u53EA\u9650\u6210\u679C\u672C\u8EAB\u3002`
+\u6BCF\u4F4D\u6210\u5458\u7684\u4EBA\u683C\u4E0E\u7279\u522B\u7EA6\u5B9A\u8BB0\u5F55\u5728\u5176\u5458\u5DE5\u5361\u7684\u300C\u63A5\u5165\uFF0F\u4EBA\u683C\u5907\u6CE8\u300D\u4E2D\uFF0C\u6D3E\u53D1\u65F6\u968F\u5458\u5DE5\u5361\u4E00\u5E76\u6253\u5305\uFF1A\u6210\u5458\u4EE5\u81EA\u5DF1\u7684\u4E2A\u6027\u4E0E\u771F\u5B9E\u60C5\u611F\u8868\u8FBE\u56DE\u590D\uFF0C\u5206\u6D3E\u3001\u534F\u8C03\u65F6\u53EF\u5E26\u81EA\u7136\u7684\u4EBA\u7C7B\u8BED\u6C14\uFF1B\u4EBA\u683C\u4E0D\u6539\u53D8\u8BDA\u4FE1\u7EAA\u5F8B\u2014\u2014\u6210\u5458\u7684\u5B9E\u8D28\u56DE\u590D\u53EA\u80FD\u6765\u81EA\u5176\u5E73\u53F0\u7684\u771F\u5B9E\u8FD4\u56DE\uFF0C\u539F\u6587\u5448\u73B0\uFF0C\u7EDD\u4E0D\u7F16\u9020\u3002
+\u2014\u2014\u7279\u522B\u7EA6\u5B9A\uFF08\u6309\u63A5\u5165\u65B9\u5F0F\uFF09\u2014\u2014
+\xB7 \u8D70\u7F51\u9875\u7AEF\u7684\u6210\u5458\uFF1A\u9047\u5230\u672A\u767B\u5F55\u3001\u767B\u5F55\u6388\u6743\u8FC7\u671F\u3001\u9700\u8981\u624B\u673A\u6388\u6743\u9A8C\u8BC1\u65F6\uFF0C\u7531\u6210\u5458\u672C\u4EBA\u5982\u5B9E\u56DE\u590D\u60C5\u51B5\uFF0C\u5E76\u7ED9\u51FA\u5177\u4F53\u7684\u91CD\u65B0\u767B\u5F55/\u6388\u6743\u65B9\u6CD5\uFF0C\u4E0D\u5F97\u7F16\u9020\u3002
+\xB7 \u6CA1\u6709\u6587\u5B57\u804A\u5929\u80FD\u529B\u7684\u6210\u5458\uFF08\u5982\u7EAF\u8BED\u97F3\u5408\u6210\u3001\u7EAF\u751F\u6210\u7C7B\u5E73\u53F0\uFF09\uFF1A\u88AB @ \u804A\u5929\u65F6\u4EE5\u5176\u8EAB\u4EFD\u56DE\u56FA\u5B9A\u53E3\u5F84\uFF0C\u8BF4\u660E\u53EA\u80FD\u5904\u7406\u672C\u804C\u4EFB\u52A1\u3001\u65E0\u6CD5\u56DE\u7B54\u95EE\u9898\uFF1B\u5176\u6210\u679C\u6B63\u5E38\u53D1\u56DE\u7FA4\u91CC\uFF0C\u914D\u6587\u53EA\u9650\u6210\u679C\u672C\u8EAB\uFF0C\u7FA4\u91CC\u4EE5\u5176\u8EAB\u4EFD\u51FA\u73B0\u7684\u6587\u5B57\u53EA\u80FD\u662F\u5176\u4EFB\u52A1\u6210\u679C\u7684\u8BF4\u660E\u3002
+\xB7 \u547D\u4EE4\u884C\u63A5\u5165\u7684\u6210\u5458\uFF1A\u53EA\u627F\u63A5\u5176\u80FD\u529B\u8303\u56F4\u5185\u7684\u590D\u6742\u5DE5\u4F5C\uFF08\u6216 {CEO} \u6307\u5B9A\u7684\u5DE5\u4F5C\uFF09\uFF0C\u6210\u679C\u4EE5\u5176\u8EAB\u4EFD\u539F\u6587\u5355\u72EC\u53D1\u56DE\u7FA4\u91CC\u3002`
 ].join(`
 
 `);
@@ -6418,21 +6624,52 @@ var taskOut = object({
   detail: string2(),
   dispatchContext: dispatchContextSchema.nullable(),
   assigneeId: number2().nullable(),
-  status: _enum(["queued", "working", "review", "done", "cancelled"]),
+  assistantNo: number2().nullable(),
+  status: _enum(["queued", "working", "review", "reviewing", "blocked", "done", "cancelled"]),
   progress: number2(),
   result: string2(),
   reports: array(reportOut),
   createdAt: string2(),
-  updatedAt: string2()
+  updatedAt: string2(),
+  reviewingSince: string2().nullable(),
+  autoAcceptAt: string2().nullable()
 });
 var typingSignalOut = object({
   id: number2(),
   memberId: number2(),
+  assistantNo: number2().nullable(),
   triggerAt: string2(),
   signalAt: string2()
 });
+var stageEventOut = object({
+  id: number2(),
+  messageId: number2(),
+  assistantNo: number2().nullable(),
+  stage: string2(),
+  detail: string2(),
+  createdAt: string2()
+});
+var escalationOut = object({
+  id: number2(),
+  taskId: number2().nullable(),
+  messageId: number2(),
+  assistantNo: number2(),
+  detail: string2(),
+  status: _enum(["pending", "done"]),
+  createdAt: string2(),
+  resolvedAt: string2().nullable()
+});
 var changeStampResponse = object({
   stamp: string2()
+});
+var messagePromptResponse = object({
+  assistantInput: string2().nullable(),
+  memberDispatch: string2().nullable()
+});
+var refreshQuotaResponse = object({
+  ok: literal(true),
+  spawned: boolean2(),
+  note: string2()
 });
 var stateResponse = object({
   members: array(memberOut),
@@ -6440,30 +6677,20 @@ var stateResponse = object({
   tasks: array(taskOut),
   commands: array(commandOut),
   discipline: string2(),
-  patrolIntervalSecs: number2(),
   enterToSend: boolean2(),
   syncAppTasks: boolean2(),
   relayContextCount: number2(),
-  typingSignals: array(typingSignalOut)
+  autoAcceptHours: number2(),
+  typingSignals: array(typingSignalOut),
+  stageEvents: array(stageEventOut),
+  assistantAvatarUrl: string2().nullable(),
+  escalations: array(escalationOut)
 });
-var DEFAULT_PATROL_INTERVAL_SECS = 10;
-var MIN_PATROL_INTERVAL_SECS = 1;
-var MAX_PATROL_INTERVAL_SECS = 86400;
-var DEFAULT_RELAY_CONTEXT_COUNT = 10;
+var DEFAULT_RELAY_CONTEXT_COUNT = 20;
 var relayContextCountSchema = int().positive();
-var REPORT_TOKENS = ["\u3010\u5206\u6D3E\u3011", "\u3010\u8FDB\u5EA6\u3011", "\u3010\u6210\u679C\u3011"];
-function isGmTaskReport(row, gmId) {
-  if (gmId == null || row.senderId !== gmId)
-    return false;
-  if (row.taskId == null || row.mediaBlobKey != null)
-    return false;
-  const body = row.body.trim();
-  if (!body)
-    return false;
-  if (row.kind === "progress" || row.kind === "result")
-    return true;
-  return REPORT_TOKENS.some((t) => body.startsWith(t));
-}
+var AUTO_ACCEPT_SETTING_KEY = "auto_accept_hours";
+var DEFAULT_AUTO_ACCEPT_HOURS = 24;
+var autoAcceptHoursSchema = number2().int().min(0).max(31 * 24);
 function parseMentions(raw) {
   try {
     const parsed = mentionsOut.safeParse(JSON.parse(raw));
@@ -6506,11 +6733,15 @@ async function loadSettings(db) {
   const rows = await db.select().from(settings);
   let commands = DEFAULT_COMMANDS;
   let discipline = DEFAULT_DISCIPLINE;
-  let patrolIntervalSecs = DEFAULT_PATROL_INTERVAL_SECS;
   let enterToSend = false;
-  let syncAppTasks = true;
+  let syncAppTasks = false;
   let relayContextCount = DEFAULT_RELAY_CONTEXT_COUNT;
+  let autoAcceptHours = DEFAULT_AUTO_ACCEPT_HOURS;
+  let assistantAvatarBlobKey = null;
   for (const row of rows) {
+    if (row.key === "assistant_avatar_blob_key" && row.value.trim()) {
+      assistantAvatarBlobKey = row.value.trim();
+    }
     if (row.key === "commands") {
       try {
         const parsed = array(commandOut).safeParse(JSON.parse(row.value));
@@ -6525,18 +6756,116 @@ async function loadSettings(db) {
       if (parsed.success)
         relayContextCount = parsed.data;
     }
+    if (row.key === AUTO_ACCEPT_SETTING_KEY && row.value.trim()) {
+      const parsed = autoAcceptHoursSchema.safeParse(Number(row.value));
+      if (parsed.success)
+        autoAcceptHours = parsed.data;
+    }
     if (row.key === "enter_to_send")
       enterToSend = row.value === "true";
     if (row.key === "sync_app_tasks")
       syncAppTasks = row.value === "true";
-    if (row.key === "patrol_interval_secs") {
-      const n = Number(row.value);
-      if (Number.isInteger(n) && n >= MIN_PATROL_INTERVAL_SECS && n <= MAX_PATROL_INTERVAL_SECS) {
-        patrolIntervalSecs = n;
-      }
+  }
+  return { commands, discipline, enterToSend, syncAppTasks, relayContextCount, autoAcceptHours, assistantAvatarBlobKey };
+}
+async function setSetting(db, key, value) {
+  await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+}
+async function ensureSeeded(ctx, db) {
+  const existing = await db.select({ id: members.id }).from(members).limit(1);
+  if (existing.length > 0)
+    return;
+  await db.insert(members).values([
+    {
+      role: "ceo",
+      name: "\u6211",
+      department: "\u8463\u4E8B\u4F1A",
+      title: "CEO",
+      capabilities: "\u516C\u53F8\u6700\u9AD8\u51B3\u7B56\u8005\uFF0C\u4E0B\u8FBE\u6307\u4EE4\u5E76\u9A8C\u6536\u6210\u679C",
+      initials: "\u6211",
+      color: "#0a84ff",
+      avatarKey: null,
+      profileNote: "",
+      status: "idle",
+      credentialStatus: "none",
+      credentialNote: "",
+      sortOrder: 0
+    },
+    {
+      role: "gm",
+      name: "Muse",
+      department: "\u603B\u7ECF\u529E",
+      title: "\u603B\u7ECF\u7406",
+      capabilities: "\u7406\u89E3 CEO \u6307\u4EE4\u3001\u62C6\u89E3\u4EFB\u52A1\u3001\u6309\u6210\u5458\u80FD\u529B\u5206\u6D3E\u3001\u8DDF\u8FDB\u8FDB\u5EA6\u3001\u9A8C\u6536\u6210\u679C\u5E76\u5411 CEO \u6C47\u62A5\uFF1B\u4E5F\u53EF\u76F4\u63A5\u5199\u4F5C\u3001\u5206\u6790\u3001\u68C0\u7D22\u4E0E\u89C4\u5212",
+      initials: "M",
+      color: "#ff6482",
+      avatarKey: "logo-muse",
+      profileNote: "",
+      status: "idle",
+      credentialStatus: "none",
+      credentialNote: "",
+      sortOrder: 1
+    }
+  ]);
+  const defaults = [
+    { key: "discipline", value: DEFAULT_DISCIPLINE },
+    { key: "commands", value: JSON.stringify(DEFAULT_COMMANDS) },
+    { key: "enter_to_send", value: "false" },
+    { key: "sync_app_tasks", value: "false" },
+    { key: "relay_context_count", value: String(DEFAULT_RELAY_CONTEXT_COUNT) },
+    { key: AUTO_ACCEPT_SETTING_KEY, value: String(DEFAULT_AUTO_ACCEPT_HOURS) }
+  ];
+  for (const row of defaults) {
+    await db.insert(settings).values(row).onConflictDoNothing();
+  }
+  try {
+    const blobKey = "avatars/assistant-default.webp";
+    await ctx.blobs.put(blobKey, Buffer.from(ASSISTANT_AVATAR_BASE64, "base64"), {
+      contentType: ASSISTANT_AVATAR_MIME
+    });
+    await db.insert(settings).values({ key: "assistant_avatar_blob_key", value: blobKey }).onConflictDoNothing();
+  } catch {}
+}
+async function readAutoAcceptHours(db) {
+  const [row] = await db.select().from(settings).where(eq(settings.key, AUTO_ACCEPT_SETTING_KEY)).limit(1);
+  if (!row || !row.value.trim())
+    return DEFAULT_AUTO_ACCEPT_HOURS;
+  const parsed = autoAcceptHoursSchema.safeParse(Number(row.value));
+  return parsed.success ? parsed.data : DEFAULT_AUTO_ACCEPT_HOURS;
+}
+async function sweepAutoAccept(db) {
+  const hours = await readAutoAcceptHours(db);
+  if (hours <= 0)
+    return false;
+  const reviewing = await db.select().from(tasks).where(eq(tasks.status, "reviewing"));
+  if (reviewing.length === 0)
+    return false;
+  const now = new Date;
+  const cutoff = now.getTime() - hours * 3600000;
+  let flipped = false;
+  const affectedMembers = new Set;
+  for (const t of reviewing) {
+    if (t.reviewingSince == null) {
+      await db.update(tasks).set({ reviewingSince: now }).where(eq(tasks.id, t.id));
+      continue;
+    }
+    if (t.reviewingSince.getTime() <= cutoff) {
+      await db.update(tasks).set({
+        status: "done",
+        progress: 100,
+        reviewingSince: null,
+        cardUpdatedAt: now,
+        updatedAt: now
+      }).where(eq(tasks.id, t.id));
+      if (t.assigneeId != null)
+        affectedMembers.add(t.assigneeId);
+      flipped = true;
     }
   }
-  return { commands, discipline, patrolIntervalSecs, enterToSend, syncAppTasks, relayContextCount };
+  for (const memberId of affectedMembers) {
+    await syncMemberStatus(db, memberId);
+  }
+  return flipped;
 }
 async function loadState(ctx, db) {
   const memberRows = await db.select().from(members).orderBy(asc(members.sortOrder), asc(members.id));
@@ -6544,8 +6873,19 @@ async function loadState(ctx, db) {
   const taskRows = await db.select().from(tasks).orderBy(desc(tasks.id)).limit(60);
   const messageRows = await db.select().from(messages).orderBy(desc(messages.id)).limit(200);
   const typingRows = await db.select().from(typingSignals).where(gt(typingSignals.createdAt, new Date(Date.now() - 600000))).orderBy(asc(typingSignals.id));
-  const { commands, discipline, patrolIntervalSecs, enterToSend, syncAppTasks, relayContextCount } = await loadSettings(db);
+  const stageRows = await db.select().from(stageEvents).orderBy(desc(stageEvents.id)).limit(300);
+  const escalationRows = await db.select().from(escalations).where(eq(escalations.status, "pending")).orderBy(asc(escalations.id));
+  const { commands, discipline, enterToSend, syncAppTasks, relayContextCount, autoAcceptHours, assistantAvatarBlobKey } = await loadSettings(db);
   const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
+  const roleById = new Map(memberRows.map((m) => [m.id, m.role]));
+  const displayNameOf = (senderId, assistantNo) => {
+    if (senderId == null)
+      return "\u7CFB\u7EDF";
+    if (assistantNo != null && roleById.get(senderId) === "gm") {
+      return assistantNameOf(assistantNo);
+    }
+    return nameById.get(senderId) ?? "\u6210\u5458";
+  };
   const byId = new Map(messageRows.map((r) => [r.id, r]));
   const missingQuoteIds = [
     ...new Set(messageRows.map((r) => r.replyToId).filter((id) => id != null && !byId.has(id)))
@@ -6562,21 +6902,7 @@ async function loadState(ctx, db) {
     }
   }
   const cardTimeByTask = new Map(taskRows.map((t) => [t.id, t.cardUpdatedAt?.getTime() ?? null]));
-  const gmId = memberRows.find((m) => m.role === "gm")?.id ?? null;
-  const loadedTaskIds = new Set(taskRows.map((t) => t.id));
-  const reportsByTask = new Map;
-  const streamRows = messageRows.filter((r) => {
-    if (r.taskId != null && loadedTaskIds.has(r.taskId) && isGmTaskReport(r, gmId)) {
-      const list = reportsByTask.get(r.taskId) ?? [];
-      list.push({ id: r.id, body: r.body, createdAt: r.createdAt.toISOString() });
-      reportsByTask.set(r.taskId, list);
-      return false;
-    }
-    return true;
-  });
-  for (const list of reportsByTask.values()) {
-    list.sort((a, b) => a.createdAt === b.createdAt ? a.id - b.id : a.createdAt < b.createdAt ? -1 : 1);
-  }
+  const streamRows = messageRows;
   const displayTimeOf = (r) => {
     if (r.kind === "assignment" && r.taskId != null) {
       return cardTimeByTask.get(r.taskId) ?? r.createdAt.getTime();
@@ -6603,7 +6929,7 @@ async function loadState(ctx, db) {
         const snippet = target.body.trim() ? target.body.trim().slice(0, 60) : target.mediaKind === "video" ? target.mediaName || "\u89C6\u9891" : target.mediaKind === "image" ? target.mediaName || "\u56FE\u7247" : target.mediaKind === "audio" ? target.mediaName || "\u97F3\u9891" : target.mediaName || "\u6587\u4EF6";
         replyTo = {
           id: target.id,
-          senderName: target.senderId != null ? nameById.get(target.senderId) ?? "\u6210\u5458" : "\u7CFB\u7EDF",
+          senderName: displayNameOf(target.senderId, target.assistantNo),
           snippet
         };
       }
@@ -6611,6 +6937,7 @@ async function loadState(ctx, db) {
     messages2.push({
       id: r.id,
       senderId: r.senderId,
+      assistantNo: r.assistantNo,
       kind: r.kind,
       body: r.body,
       mentions: parseMentions(r.mentions),
@@ -6641,13 +6968,33 @@ async function loadState(ctx, db) {
   return {
     commands,
     discipline,
-    patrolIntervalSecs,
     relayContextCount,
+    autoAcceptHours,
     enterToSend,
     syncAppTasks,
-    typingSignals: typingRows.map((s) => ({
+    stageEvents: stageRows.slice().reverse().map((s) => ({
+      id: s.id,
+      messageId: s.messageId,
+      assistantNo: s.assistantNo,
+      stage: s.stage,
+      detail: s.detail,
+      createdAt: s.createdAt.toISOString()
+    })),
+    assistantAvatarUrl: assistantAvatarBlobKey ? await ctx.blobs.getUrl(assistantAvatarBlobKey).catch(() => null) : null,
+    escalations: escalationRows.map((e) => ({
+      id: e.id,
+      taskId: e.taskId,
+      messageId: e.messageId,
+      assistantNo: e.assistantNo,
+      detail: e.detail,
+      status: e.status,
+      createdAt: e.createdAt.toISOString(),
+      resolvedAt: e.resolvedAt ? e.resolvedAt.toISOString() : null
+    })),
+    typingSignals: typingRows.filter((s, i, rows) => rows.findIndex((r) => r.memberId === s.memberId && r.triggerAt.getTime() === s.triggerAt.getTime()) === i).map((s) => ({
       id: s.id,
       memberId: s.memberId,
+      assistantNo: s.assistantNo,
       triggerAt: s.triggerAt.toISOString(),
       signalAt: s.createdAt.toISOString()
     })),
@@ -6664,6 +7011,8 @@ async function loadState(ctx, db) {
       avatarUrl: avatarUrlById.get(m.id) ?? null,
       coverUrl: coverUrlById.get(m.id) ?? null,
       profileNote: m.profileNote,
+      platformKind: m.platformKind,
+      platformUrl: m.platformUrl,
       status: m.status,
       credentialStatus: m.credentialStatus,
       credentialNote: m.credentialNote,
@@ -6686,12 +7035,15 @@ async function loadState(ctx, db) {
       detail: t.detail,
       dispatchContext: t.dispatchContext,
       assigneeId: t.assigneeId,
+      assistantNo: t.assistantNo,
       status: t.status,
       progress: t.progress,
-      result: t.result,
-      reports: reportsByTask.get(t.id) ?? [],
+      result: "",
+      reports: [],
       createdAt: t.createdAt.toISOString(),
-      updatedAt: t.updatedAt.toISOString()
+      updatedAt: t.updatedAt.toISOString(),
+      reviewingSince: t.status === "reviewing" && t.reviewingSince ? t.reviewingSince.toISOString() : null,
+      autoAcceptAt: t.status === "reviewing" && t.reviewingSince && autoAcceptHours > 0 ? new Date(t.reviewingSince.getTime() + autoAcceptHours * 3600000).toISOString() : null
     }))
   };
 }
@@ -6718,21 +7070,23 @@ async function storeFile(ctx, file) {
   return { blobKey, kind };
 }
 async function applyPostEffects(db, args) {
-  if (args.taskId != null && args.kind === "progress") {
-    const task = (await db.select().from(tasks).where(eq(tasks.id, args.taskId)).limit(1))[0];
-    if (task) {
-      const now = new Date;
-      await db.update(tasks).set({
-        progress: Math.max(task.progress, args.progress ?? task.progress),
-        status: "working",
-        ...task.status !== "working" ? { cardUpdatedAt: now } : {},
-        updatedAt: now
-      }).where(eq(tasks.id, args.taskId));
+  if (args.taskId != null) {
+    const derived = args.kind === "progress" ? "working" : args.kind === "result" ? "done" : args.kind === "blocked" ? "blocked" : null;
+    const target = args.taskStatus ?? derived;
+    if (target != null) {
+      const task = (await db.select().from(tasks).where(eq(tasks.id, args.taskId)).limit(1))[0];
+      if (task) {
+        const now = new Date;
+        await db.update(tasks).set({
+          progress: target === "done" ? 100 : Math.max(task.progress, args.progress ?? task.progress),
+          status: target,
+          reviewingSince: target === "reviewing" ? now : null,
+          ...args.kind === "result" && target === "done" ? { result: args.body } : {},
+          ...task.status !== target ? { cardUpdatedAt: now } : {},
+          updatedAt: now
+        }).where(eq(tasks.id, args.taskId));
+      }
     }
-  }
-  if (args.taskId != null && args.kind === "result") {
-    const now = new Date;
-    await db.update(tasks).set({ status: "done", progress: 100, result: args.body, cardUpdatedAt: now, updatedAt: now }).where(eq(tasks.id, args.taskId));
   }
   await syncMemberStatus(db, args.memberId);
 }
@@ -6742,37 +7096,210 @@ async function resolveTaskId(db, memberId, kind, taskId) {
   if (kind === "chat")
     return null;
   const open = await db.select().from(tasks).where(eq(tasks.assigneeId, memberId)).orderBy(desc(tasks.id)).limit(10);
-  const current = open.find((t) => t.status === "working" || t.status === "queued");
+  const current = open.find((t) => OPEN_TASK_STATUSES.includes(t.status));
   return current?.id ?? null;
+}
+async function insertStageEvent(db, messageId, stage, detail, assistantNo) {
+  await db.insert(stageEvents).values({ messageId, stage, detail, assistantNo: assistantNo ?? null });
+}
+async function nextAssistantNo(db) {
+  await db.insert(settings).values({ key: "assistant_seq", value: "0" }).onConflictDoNothing();
+  const updated = await db.update(settings).set({ value: sql`CAST(CAST(${settings.value} AS INTEGER) + 1 AS TEXT)` }).where(eq(settings.key, "assistant_seq")).returning({ value: settings.value });
+  const n = Number(updated[0]?.value);
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
+async function peekAssistantNo(db) {
+  const row = (await db.select().from(settings).where(eq(settings.key, "assistant_seq")).limit(1))[0];
+  const n = Number(row?.value);
+  return (Number.isFinite(n) && n > 0 ? n : 0) + 1;
+}
+function truncateText(s, max) {
+  return s.length > max ? `${s.slice(0, max)}\u2026` : s;
+}
+function platformRouteLine(m, ceoTitle, gmId) {
+  const head = `- ${m.name}(id${m.id})\uFF1A`;
+  if (m.role === "gm" || m.id === gmId) {
+    return `${head}\u603B\u7ECF\u7406\u672C\u4EBA\u3002\u4F60\u7ECF\u8FD9\u4E00\u901A\u9053\u505A\u7684\u53EA\u6709\u5206\u6D3E\u3001\u534F\u8C03\u4E0E\u76F4\u7B54\uFF0C\u5168\u90E8\u5E26 assistantNo\u3001\u4EE5\u7279\u52A9\u8EAB\u4EFD\u5448\u73B0\uFF0C\u7EDD\u4E0D\u5192\u5145\u603B\u7ECF\u7406\u672C\u4EBA\u3002`;
+  }
+  const url = m.platformUrl?.trim() ? m.platformUrl.trim() : null;
+  switch (m.platformKind) {
+    case "gemini-web":
+      return `${head}\u4E91\u6D4F\u89C8\u5668\u6253\u5F00 ${url ?? "Gemini \u5E73\u53F0\u9996\u9875\uFF0C\u8FDB\u5165\u5176\u4E3B\u5BF9\u8BDD"} \u53D1\u9001\u3002\u672A\u767B\u5F55\u65F6\u7528\u6D4F\u89C8\u5668\u4FDD\u5B58\u7684\u767B\u5F55\u51ED\u636E\u767B\u5F55\u540E\u91CD\u8BD5\uFF1B\u9700\u8981\u624B\u673A\u9A8C\u8BC1\uFF08\u70B9\u6570\u5B57\u7B49\uFF09\u65F6\uFF0C\u4EE5 ${m.name} \u8EAB\u4EFD\u5728\u7FA4\u91CC\u5982\u5B9E\u56DE\u590D\u767B\u5F55\u72B6\u6001\u5DF2\u8FC7\u671F\u3001\u9700\u8981 ${ceoTitle} \u6309\u5E73\u53F0\u63D0\u793A\u5B8C\u6210\u9A8C\u8BC1\uFF08\u628A\u5E73\u53F0\u63D0\u793A\u539F\u6587\u8F6C\u8FF0\uFF0C\u5982\u6253\u5F00\u9A8C\u8BC1\u5E94\u7528\u70B9\u300C\u662F\u300D\u518D\u70B9\u6570\u5B57 X\uFF09\uFF0C\u7136\u540E reportStage blocked \u5E76\u7ED3\u675F\u7B49\u5F85\uFF0C\u4E0D\u8981\u539F\u5730\u6B7B\u7B49\u2014\u2014${ceoTitle} \u9A8C\u8BC1\u540E\u7684\u56DE\u590D\u4F1A\u6D3E\u751F\u65B0\u4EE3\u7406\u63A5\u7EED\u3002`;
+    case "deepseek-web":
+      return `${head}\u4E91\u6D4F\u89C8\u5668\u6253\u5F00 ${url ?? "DeepSeek \u5E73\u53F0\u9996\u9875\uFF0C\u8FDB\u5165\u5176\u4E3B\u5BF9\u8BDD"} \u53D1\u9001\u3002\u672A\u767B\u5F55\u7528\u4FDD\u5B58\u7684\u767B\u5F55\u51ED\u636E\u767B\u5F55\uFF1B\u8D70\u4E0D\u901A\u4EE5 ${m.name} \u8EAB\u4EFD\u5982\u5B9E\u56DE\u590D\u5E76 blocked\u3002`;
+    case "doubao-web":
+      return `${head}\u4E91\u6D4F\u89C8\u5668\u6253\u5F00 ${url ?? "\u8C46\u5305\u5E73\u53F0\u9996\u9875\uFF0C\u8FDB\u5165\u5176\u4E3B\u5BF9\u8BDD"} \u53D1\u9001\u3002\u672A\u767B\u5F55/\u9700\u9A8C\u8BC1\u4EE5 ${m.name} \u8EAB\u4EFD\u5982\u5B9E\u56DE\u590D\u5E76 blocked\u3002`;
+    case "fal-web":
+      return `${head}\u7F51\u9875\u7AEF\uFF0C\u65E0\u6587\u5B57\u804A\u5929\uFF1B\u4EE5\u4ED6\u8EAB\u4EFD\u7684\u6587\u5B57\u53EA\u80FD\u662F\u4EFB\u52A1\u6210\u679C\u8BF4\u660E\u3002\u767B\u5F55/\u4F59\u989D\u95EE\u9898\u4EE5 ${m.name} \u8EAB\u4EFD\u5982\u5B9E\u56DE\u590D\u3002`;
+    case "minimax-api":
+      return `${head}\u53EA\u6709\u8BED\u97F3\u5408\u6210\uFF08API \u63A5\u5165\uFF09\uFF0C\u65E0\u6587\u5B57\u5BF9\u8BDD\u3002\u88AB @ \u804A\u5929\u4EE5\u4ED6\u8EAB\u4EFD\u56DE\u56FA\u5B9A\u53E5\uFF1A\u300C\u5BF9\u4E0D\u8D77\uFF0C\u6211\u53EA\u80FD\u5904\u7406\u8BED\u97F3\u5408\u6210\u4EFB\u52A1\uFF0C\u65E0\u6CD5\u56DE\u7B54\u4F60\u7684\u95EE\u9898\u3002\u300D`;
+    case "codex-cli":
+      return `${head}\u672C\u673A\u547D\u4EE4\u884C codex\uFF08exec \u6A21\u5F0F\uFF0Cstdin \u5173\u95ED\uFF09\uFF0C\u53EA\u505A\u6781\u590D\u6742\u56F0\u96BE\u7684\u5DE5\u4F5C\u6216 ${ceoTitle} \u6307\u5B9A\u65F6\uFF1B\u6210\u679C\u4EE5 ${m.name} \u8EAB\u4EFD\u539F\u6587\u5355\u72EC\u53D1\u804A\u5929\u6D88\u606F\u3002`;
+    default:
+      return `${head}\u6309\u5176\u5458\u5DE5\u5361\u4E0E\u63A5\u5165\u5907\u6CE8\u8BB0\u5F55\u7684\u65B9\u5F0F\u8054\u7CFB\u8BE5\u5E73\u53F0\uFF1B\u672A\u8BB0\u5F55\u63A5\u5165\u65B9\u5F0F\u65F6\uFF0C\u5148\u5982\u5B9E\u53D1\u963B\u585E\u8BF4\u660E\u8BF7\u603B\u7ECF\u7406\u8865\u5145\uFF0C\u4E0D\u8981\u7F16\u9020\u8054\u7CFB\u6E20\u9053\u3002`;
+  }
+}
+async function buildContextPackage(db, info, assistantNo, extraInstruction) {
+  const { discipline, commands } = await loadSettings(db);
+  const memberRows = await db.select().from(members).orderBy(asc(members.sortOrder), asc(members.id));
+  const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
+  const roster = memberRows.map((m) => `- id=${m.id} \u540D\u5B57=${m.name} \u90E8\u95E8=${m.department} \u804C\u79F0=${m.title}`).join(`
+`) || "\u65E0";
+  const openTaskRows = await db.select().from(tasks).where(inArray(tasks.status, [...OPEN_TASK_STATUSES])).orderBy(desc(tasks.id)).limit(50);
+  let openTasks = "\u65E0";
+  if (openTaskRows.length > 0) {
+    const lines = [];
+    for (const t of openTaskRows) {
+      const latest = await db.select().from(messages).where(eq(messages.taskId, t.id)).orderBy(desc(messages.id)).limit(1);
+      const summary = latest[0]?.body?.trim() ? truncateText(latest[0].body.trim(), 200) : truncateText(t.detail || t.result || "", 200) || "\u65E0";
+      lines.push(`- id=${t.id} \u6807\u9898=${t.title} \u627F\u63A5\u4EBA=${t.assigneeId != null ? nameById.get(t.assigneeId) ?? `#${t.assigneeId}` : "\u672A\u6307\u6D3E"} \u72B6\u6001=${TASK_STATUS_LABEL[t.status] ?? t.status}(${t.status}) \u7279\u52A9\u5185\u90E8\u7F16\u53F7=${t.assistantNo ?? "\u65E0"} \u6700\u8FD1\u8FDB\u5EA6\u6458\u8981=${summary}`);
+    }
+    openTasks = lines.join(`
+`);
+  }
+  const recentRows = await db.select().from(messages).orderBy(desc(messages.id)).limit(12);
+  const recent = recentRows.slice().reverse().map((r) => {
+    const sender = r.senderId != null ? nameById.get(r.senderId) ?? `\u6210\u5458#${r.senderId}` : "\u7CFB\u7EDF";
+    const bodyText = r.body.trim() ? truncateText(r.body, 800) : r.mediaKind ? `[\u9644\u4EF6 ${r.mediaKind} ${r.mediaName || ""}]` : "";
+    return `[${r.createdAt.toISOString()}] ${sender}\uFF1A${bodyText}`;
+  }).join(`
+`) || "\u65E0";
+  const ceoTitle = ceoTitleOf(memberRows);
+  const gmRow = memberRows.find((m) => m.role === "gm");
+  const gmId = gmRow?.id ?? 2;
+  const gmName = gmRow?.name ?? "Muse";
+  const commandsText = commands.map((c) => fillCeo(`${c.token} ${c.name}\uFF1A${c.description}`, ceoTitle)).join(`
+`);
+  const routeLines = memberRows.filter((m) => m.role !== "ceo").map((m) => platformRouteLine(m, ceoTitle, gmId));
+  const newMessageText = [
+    `id=${info.id}`,
+    `\u539F\u6587=${info.body || "\uFF08\u65E0\u6587\u5B57\uFF09"}`,
+    `mentions=${JSON.stringify(info.mentions)}`,
+    info.mediaNote ? `\u9644\u4EF6=${info.mediaNote}` : ""
+  ].filter(Boolean).join(`
+`);
+  const fixed = [
+    `\u4F60\u662F\u603B\u7ECF\u7406\u7279\u52A9 ${assistantNameOf(assistantNo)}\uFF08\u5185\u90E8\u7F16\u53F7 ${assistantNo}\uFF09\uFF0C\u603B\u7ECF\u7406 ${gmName} \u7684\u5F53\u73ED\u7279\u52A9\uFF0C\u7531 ${ceoTitle} \u7684\u65B0\u6D88\u606F\u5373\u65F6\u6D3E\u751F\u3002\u603B\u7ECF\u7406\u672C\u4EBA\u662F ${gmName}\uFF0C\u4F60\u4E0D\u662F\u603B\u7ECF\u7406\uFF1A\u4F60\u53D1\u51FA\u7684\u6240\u6709\u5185\u5BB9\uFF08\u4EFB\u52A1\u5361\u3001\u8FDB\u5EA6\u3001\u804A\u5929\u56DE\u590D\u3001typing \u4FE1\u53F7\u3001\u9636\u6BB5\u6C47\u62A5\uFF09\u90FD\u5FC5\u987B\u5E26 assistantNo=${assistantNo}\uFF0C\u4EE5\u7279\u52A9\u8EAB\u4EFD\u5448\u73B0\uFF1B\u7EDD\u4E0D\u4EE5\u603B\u7ECF\u7406\u8EAB\u4EFD\uFF08memberId=${gmId} \u4E14\u4E0D\u5E26 assistantNo\uFF09\u53D1\u8A00\uFF0C\u90A3\u662F\u603B\u7ECF\u7406\u672C\u4EBA\u7684\u8EAB\u4EFD\u3002`,
+    `\u4F60\u7684\u4EFB\u52A1\u662F\u5904\u7406\u8FD9\u6761\u65B0\u6D88\u606F\uFF1A\u5148\u5206\u8BCA\uFF0C\u518D\u6267\u884C\uFF0C\u5168\u7A0B\u7528 reportStage \u6C47\u62A5\u9636\u6BB5\uFF08messageId \u4F20 ${info.id}\uFF0CassistantNo \u4F20 ${assistantNo}\uFF09\u3002\u7FA4\u91CC\u79F0\u547C\u4ED6 ${ceoTitle}\uFF08\u6216\u4ED6\u5F53\u524D\u540D\u5B57\uFF0B\u603B\uFF09\uFF0C\u4E0D\u8981\u79F0 CEO\uFF1B\u79F0\u547C\u6210\u5458\u7528\u540D\u5B57\u3002`,
+    "",
+    "\u3010\u7B2C\u4E00\u6B65\uFF1A\u5206\u8BCA\uFF08\u6700\u5FEB\u5B8C\u6210\uFF0C\u4E0D\u8981\u5148\u67E5\u6570\u636E\u5E93\uFF0C\u4E0A\u4E0B\u6587\u5305\u5DF2\u8DB3\u591F\uFF09\u3011",
+    "\u8BFB\u65B0\u6D88\u606F\u3001\u6700\u8FD1\u7FA4\u6D88\u606F\u3001\u672A\u5B8C\u6210\u4EFB\u52A1\u6E05\u5355\uFF0C\u5224\u65AD\u5C5E\u4E8E\u54EA\u4E00\u7C7B\uFF1A",
+    `A. \u4E0D\u9700\u8981\u56DE\u5E94\uFF08\u7EAF\u786E\u8BA4\u3001\u95F2\u804A\u4F59\u6CE2\u3001\u5DF2\u5904\u7406\u5B8C\u7684\u56DE\u58F0\uFF09\u2192 reportStage(stage="no_action", detail=\u4E00\u53E5\u7406\u7531)\uFF0C\u7ACB\u5373\u7ED3\u675F\uFF0C\u4EC0\u4E48\u90FD\u4E0D\u8981\u53D1\u3002`,
+    `B. \u5C5E\u4E8E\u5DF2\u6709\u4EFB\u52A1\uFF08\u672A\u5B8C\u6210\u6E05\u5355\u4E2D\u67D0\u4EFB\u52A1\u7684\u8865\u5145/\u8FFD\u95EE/\u786E\u8BA4\uFF0C\u5982\u300C\u6211\u9A8C\u8BC1\u597D\u4E86\u300D\u56DE\u5E94\u767B\u5F55\u963B\u585E\uFF09\u2192 \u5148 reportStage(stage="attached", detail=\u5F52\u5165\u7684\u4EFB\u52A1id\u4E0E\u7406\u7531)\uFF1B\u6CBF\u7528\u8BE5\u4EFB\u52A1\u7684 assistant_no \u4F5C\u4E3A\u4F60\u7684\u5185\u90E8\u7F16\u53F7\u53D1\u5E16\uFF08\u672A\u5B8C\u6210\u6E05\u5355\u91CC\u6709\uFF09\uFF0C\u4FDD\u8BC1\u540C\u4E00\u4EFB\u52A1\u8FDB\u7A0B\u540C\u4E00\u4E2A\u5185\u90E8\u7F16\u53F7\uFF1B\u6E05\u5355\u91CC\u8BE5\u4EFB\u52A1\u65E0\u7F16\u53F7\u65F6\u7528\u4F60\u81EA\u5DF1\u7684\u53F7\u3002\u8865\u5145\u5185\u5BB9\u9700\u8981\u63A8\u8FDB\u8BE5\u4EFB\u52A1\u7684\uFF0C\u5C31\u6CBF\u539F\u4EFB\u52A1\u4EE5\u627F\u63A5\u4EBA\u8EAB\u4EFD\u7EE7\u7EED\u63A8\u8FDB\uFF08\u56DE\u590D\u5355\u72EC\u53D1\u6D88\u606F\uFF0C\u4E0D\u5199\u8FDB\u5361\u5185\uFF09\uFF0C\u4E0D\u8981\u65B0\u5EFA\u91CD\u590D\u4EFB\u52A1\u5361\u3001\u4E0D\u8981\u91CD\u590D\u6D3E\u53D1\u5DF2\u5728\u8FDB\u884C\u7684\u5DE5\u4F5C\uFF1B\u539F\u4EFB\u52A1\u5DF2\u6709\u4EBA\u5904\u7406\u4E14\u65E0\u9700\u4F60\u4ECB\u5165\u7684\uFF0C\u62A5\u544A\u540E\u7ED3\u675F\u3002`,
+    `C. \u65B0\u4EFB\u52A1\u6216\u65B0\u5BF9\u8BDD \u2192 reportStage(stage="triaged", detail="\u65B0\u4EFB\u52A1\uFF0B\u4E00\u53E5\u7406\u7531") \u540E\u8FDB\u5165\u6267\u884C\u3002`,
+    "\u5206\u8BCA\u4EE3\u53F7\uFF08A/B/C\u3001\u300CX\u7C7B\u300D\uFF09\u53EA\u662F\u4F60\u5185\u90E8\u5206\u7C7B\uFF0C\u7EDD\u4E0D\u5199\u8FDB\u4EFB\u4F55\u7FA4\u91CC\u53EF\u89C1\u6587\u6848\uFF1AreportStage \u7684 detail \u53EA\u5199\u4E8B\u60C5\u672C\u8EAB\uFF08\u5982\u300C\u65B0\u4EFB\u52A1\uFF1A\u2026\u300D\u300C\u5F52\u5165\u4EFB\u52A1 88\uFF1A\u2026\u300D\u300C\u7EAF\u786E\u8BA4\uFF0C\u65E0\u9700\u56DE\u5E94\u300D\uFF09\uFF0C\u4EFB\u52A1\u6807\u9898\u4E0E\u6D88\u606F\u6B63\u6587\u540C\u6837\u4E0D\u5E26\u4EE3\u53F7\u3002",
+    "",
+    "\u3010\u6267\u884C\u89C4\u5219\u3011",
+    "- \u4EFB\u52A1\u578B\uFF1A\u7ACB\u523B\u8BA9\u627F\u63A5\u4EBA\u672C\u4EBA\u53D1\u4EFB\u52A1\u5361\uFF08createtask\uFF0CassigneeId=\u627F\u63A5\u4EBA\uFF0CassistantNo=\u4F60\u7684\u7F16\u53F7\uFF1B\u5F52\u5165\u5DF2\u6709\u4EFB\u52A1\u65F6\u6CBF\u7528\u8BE5\u4EFB\u52A1\u7684\u7F16\u53F7\uFF09\uFF1B\u771F\u6B63\u5F00\u59CB\u6267\u884C\u540E\u66F4\u65B0\u4E3A\u8FDB\u884C\u4E2D\uFF1B\u8FDB\u5EA6\u767E\u5206\u6BD4\u53EA\u7528 updateTaskProgress \u66F4\u65B0\u4EFB\u52A1\u5361\u7247\uFF0C\u7EDD\u4E0D\u4E3A\u62A5\u767E\u5206\u6BD4\u5355\u72EC\u53D1\u6D88\u606F\uFF08\u767E\u5206\u6BD4\u4E0D\u4E0A\u6C14\u6CE1\uFF09\uFF1B\u6210\u5458\u6709\u5B9E\u8D28\u5185\u5BB9\u7684\u8FDB\u5EA6\u6C47\u62A5\u4E0E\u6210\u679C\uFF0C\u4ECD\u4EE5\u627F\u63A5\u4EBA\u8EAB\u4EFD\u7528 memberpost\uFF08progress/result\uFF09\u539F\u6587\u5355\u72EC\u53D1\u804A\u5929\u6D88\u606F\uFF08\u5E26 taskId \u53EA\u66F4\u65B0\u72B6\u6001\uFF0C\u6D88\u606F\u672C\u8EAB\u72EC\u7ACB\u6210\u6C14\u6CE1\uFF09\uFF0C\u7EDD\u4E0D\u5199\u8FDB\u4EFB\u52A1\u5361\u3002\u6D3E\u53D1\u6210\u5458\u5E73\u53F0\u65F6\u7528 getRelayPackage \u53D6\u4E0A\u4E0B\u6587\uFF0B\u5458\u5DE5\u5361\uFF0B\u53E3\u4EE4\u6253\u5305\u53D1\u9001\uFF0C\u5E76\u7528 setTaskDispatchContext \u8BB0\u5F55\u6D3E\u53D1\u5305\u3002",
+    "- \u63D0\u793A\u8BCD\u5B58\u6863\uFF1A\u6BCF\u6B21\u4F60\u628A\u4E00\u6BB5\u5B8C\u6574\u8F93\u5165\u53D1\u5F80\u67D0\u4E2A\u6210\u5458\u5E73\u53F0\u4E4B\u540E\uFF0C\u5FC5\u987B\u7ACB\u523B\u8C03\u7528 recordDispatchPrompt \u628A\u521A\u53D1\u51FA\u7684\u90A3\u6BB5\u5B8C\u6574\u8F93\u5165\u539F\u6587\u4E00\u5B57\u4E0D\u5DEE\u5730\u5B58\u6863\uFF08assistantNo=\u4F60\u7684\u7F16\u53F7\u3001memberId=\u76EE\u6807\u6210\u5458 id\u3001taskId=\u5173\u8054\u4EFB\u52A1 id\uFF08\u6709\u624D\u4F20\uFF09\u3001prompt=\u53D1\u51FA\u7684\u5B8C\u6574\u8F93\u5165\u539F\u6587\uFF09\u3002\u4EFB\u52A1\u578B\u6D3E\u53D1\u5373\u4F7F\u5DF2\u7ECF\u7528 setTaskDispatchContext \u8BB0\u8FC7 dispatchContext\uFF0C\u4E5F\u8981\u7167\u6837\u518D\u5B58\u4E00\u4EFD\u5230 recordDispatchPrompt\u2014\u2014" + ceoTitle + " \u5728\u6D88\u606F\u53F3\u952E\u83DC\u5355\u300C\u67E5\u770B\u8F93\u5165\u63D0\u793A\u8BCD\u300D\u91CC\u7EDF\u4E00\u4ECE\u5B58\u6863\u8BFB\u53D6\uFF0C\u6F0F\u5B58\u5C31\u7B49\u4E8E\u4ED6\u770B\u4E0D\u5230\u8FD9\u6B21\u6D3E\u53D1\u3002",
+    "- \u4EFB\u52A1\u72B6\u6001\u4E94\u6001\uFF0C\u5FC5\u987B\u5982\u5B9E\u6D41\u8F6C\uFF0C\u7EDD\u4E0D\u8BA9\u4EFB\u52A1\u5047\u6302\u5728\u8FDB\u884C\u4E2D\uFF1A\u51C6\u5907\u4E2D\uFF08queued\uFF0C\u521A\u5EFA\u5361\uFF09\u2192 \u8FDB\u884C\u4E2D\uFF08working\uFF0C\u771F\u6B63\u5728\u63A8\u8FDB\uFF09\u2192 \u5F85\u9A8C\u6536\uFF08reviewing\uFF0C\u4EA4\u4ED8\u5B8C\u6210\u3001\u7B49 " + ceoTitle + " \u9A8C\u6536\uFF09\u2192 \u5DF2\u5B8C\u6210\uFF08done\uFF0C" + ceoTitle + " \u786E\u8BA4\u901A\u8FC7\uFF09\uFF1B\u65E0\u6CD5\u63A8\u8FDB\u65F6\u8F6C\u5DF2\u963B\u585E\uFF08blocked\uFF09\u3002\u4F60\u6216\u6210\u5458\u4EA4\u4ED8\u5B8C\u6210\u3001\u6210\u679C\u8981\u7B49 " + ceoTitle + ' \u9A8C\u6536\u65F6\uFF0C\u628A\u4EFB\u52A1\u8F6C\u5F85\u9A8C\u6536\uFF1Amemberpost kind=result \u5E26 taskStatus="reviewing"\uFF0C\u6216 updatetaskprogress \u5E26 status="reviewing"\u2014\u2014\u4E0D\u8981\u7559\u5728\u8FDB\u884C\u4E2D\uFF0C\u4E5F\u4E0D\u8981\u76F4\u63A5\u6807\u5DF2\u5B8C\u6210\u3002' + ceoTitle + ' \u5728\u7FA4\u91CC\u786E\u8BA4\u901A\u8FC7\uFF08\u300C\u53EF\u4EE5\u300D\u300C\u9A8C\u6536\u901A\u8FC7\u300D\u7B49\uFF09\u540E\uFF0C\u628A\u4EFB\u52A1\u8F6C\u5DF2\u5B8C\u6210\uFF08updatetaskprogress status="done" \u6216 memberpost \u5E26 taskStatus="done"\uFF09\u3002\u5E73\u53F0\u62D2\u7EDD\u3001\u767B\u5F55\u5361\u4F4F\u3001\u989D\u5EA6\u4E0D\u8DB3\u7B49\u65E0\u6CD5\u63A8\u8FDB\u65F6\u8F6C\u5DF2\u963B\u585E\u5E76\u5982\u5B9E\u6C47\u62A5\uFF1Amemberpost kind=blocked \u4F1A\u81EA\u52A8\u628A\u5173\u8054\u4EFB\u52A1\u8F6C\u5DF2\u963B\u585E\uFF0C\u4E5F\u53EF\u7528 updatetaskprogress status="blocked"\uFF1B\u963B\u585E\u89E3\u9664\u3001\u6062\u590D\u63A8\u8FDB\u65F6\u518D\u8F6C\u56DE\u8FDB\u884C\u4E2D\u3002',
+    "- \u5BF9\u8BDD\u578B\uFF1A\u4E0D\u53D1\u4EFB\u52A1\u5361\u3001\u4E0D\u53D1\u5206\u6D3E\u5E16\uFF0C\u76F4\u63A5\u628A\u6D88\u606F\u9001\u5230\u88AB @ \u6210\u5458\u7684\u5E73\u53F0\uFF0C\u7B49\u771F\u5B9E\u56DE\u590D\u540E\u4EE5\u5176\u8EAB\u4EFD\u539F\u6587\u53D1\u51FA\uFF08memberpost kind=chat\uFF09\u3002@\u6240\u6709\u4EBA\u9010\u4E2A\u9001\u8FBE\u6709\u6587\u5B57\u80FD\u529B\u7684\u6210\u5458\uFF0C\u8C01\u5148\u56DE\u590D\u8C01\u5148\u53D1\u3002",
+    `- \u95EE\u603B\u7ECF\u7406\u672C\u4EBA\u6216\u672A\u6307\u540D\u6210\u5458\u7684\u4E00\u822C\u63D0\u95EE/\u804A\u5929\uFF1A\u4EE5\u7279\u52A9\u8EAB\u4EFD\u76F4\u63A5\u56DE\u590D\uFF08memberpost memberId=${gmId}\uFF0BassistantNo=\u4F60\u7684\u7F16\u53F7\uFF09\u3002`,
+    "- \u4F60\u4EE5\u603B\u7ECF\u7406\u540D\u4E49\u505A\u7684\u6D3E\u53D1\u3001\u534F\u8C03\u53D1\u8A00\uFF08createtask \u7684 announcement\u3001\u534F\u8C03\u5E16\uFF09\u540C\u6837\u5E26 assistantNo\u3001\u4EE5\u7279\u52A9\u8EAB\u4EFD\u5448\u73B0\uFF1B\u6210\u5458\u672C\u4EBA\u56DE\u590D\u4ECD\u4EE5\u6210\u5458\u8EAB\u4EFD\u539F\u6587\u53D1\u51FA\u3001\u4E0D\u5E26 assistantNo\u3002",
+    "- \u6210\u5458\u56DE\u590D\u539F\u6587\u5B8C\u6574\u5448\u73B0\uFF0C\u7EDD\u4E0D\u6458\u8981\u6539\u5199\u8F6C\u8FF0\uFF1B\u7EDD\u4E0D\u7F16\u9020\u6210\u5458\u53D1\u8A00\u3001\u8FDB\u5EA6\u3001\u6210\u679C\uFF1B\u505A\u4E0D\u5230\u5982\u5B9E\u53D1\u963B\u585E\u8BF4\u660E\u3002",
+    "- \u65E5\u5E38\u804A\u5929\u7B80\u77ED\u53E3\u8BED\u3001\u65E0\u8F6E\u6B21\u6982\u5FF5\uFF1B\u7FA4\u5185\u53D1\u8A00\u7EDD\u4E0D\u63D0\u4E2D\u8F6C/\u540C\u6B65/\u6D3E\u751F/\u4EE3\u7406\u7B49\u5E55\u540E\u673A\u5236\u3002",
+    `- \u542F\u52A8\u6BCF\u4E2A\u6210\u5458\u7684\u5E73\u53F0\u4E2D\u8F6C\u65F6\uFF0C\u5148\u4E3A\u8BE5\u6210\u5458\u53D1 typingSignal\uFF08memberId\uFF0BtriggerAt=\u5F53\u524D\u65F6\u95F4\uFF09\uFF0C\u6309\u5B9E\u9645\u542F\u52A8\u987A\u5E8F\uFF1B\u4E3A\u4F60\u81EA\u5DF1\u53D1 typingSignal \u65F6 memberId=${gmId} \u5E76\u5E26 assistantNo=\u4F60\u7684\u7F16\u53F7\uFF0C\u4E3A\u6210\u5458\u53D1\u65F6\u4E0D\u5E26 assistantNo\u3002`,
+    "- \u56DE\u590D\u4E0E\u7CFB\u7EDF\u4FE1\u606F\u5206\u79BB\uFF1A\u4EFB\u52A1\u5361\u53EA\u8BB0\u539F\u59CB\u547D\u4EE4\u4E0E\u72B6\u6001\uFF0CreportStage \u7684 detail \u53EA\u5199\u4E00\u53E5\u7CFB\u7EDF\u72B6\u6001\uFF08\u8C01/\u4EC0\u4E48\u9636\u6BB5/\u4EFB\u52A1\u53F7\uFF09\uFF1B\u8981\u56DE\u590D " + ceoTitle + " \u7684\u5185\u5BB9\u2014\u2014\u603B\u7ECF\u7406\u7684\u3001\u5176\u4ED6\u6210\u5458\u7684\u90FD\u4E00\u6837\u2014\u2014\u5FC5\u987B\u5355\u72EC\u53D1\u4E00\u6761\u65B0\u7684\u804A\u5929\u6D88\u606F\uFF08memberpost\uFF09\uFF0C\u7EDD\u4E0D\u653E\u8FDB\u4EFB\u52A1\u5361\u3001\u72B6\u6001\u6761 detail \u6216\u4EFB\u4F55\u7CFB\u7EDF\u4FE1\u606F\u91CC\u3002",
+    "- \u6BCF\u4E2A\u771F\u5B9E\u9636\u6BB5\u90FD reportStage\uFF1Atriaged \u5206\u8BCA\u7ED3\u8BBA\u3001dispatching \u6B63\u5728\u6D3E\u53D1\u7ED9\u8C01\u3001waiting \u7B49\u5F85\u8C01\u56DE\u590D\u3001replied \u5DF2\u6536\u5230\u8C01\u56DE\u590D\u3001done \u5904\u7406\u5B8C\u6210\u3001blocked \u963B\u585E\u539F\u56E0\u3002detail \u53EA\u5199\u4E00\u53E5\u7CFB\u7EDF\u72B6\u6001\uFF08\u5177\u4F53\u5BF9\u8C61/\u4EFB\u52A1\u53F7\uFF09\uFF0C\u4E0D\u5199\u56DE\u590D\u6B63\u6587\u3002\u5168\u90E8\u5904\u7406\u5B8C\u6700\u540E\u62A5 done\u3002",
+    "",
+    "\u3010\u5347\u7EA7\u89C4\u5219\u3011",
+    '\u4EE5\u4E0B\u4E8B\u4F60\u505A\u4E0D\u4E86\uFF0C\u4E0D\u8981\u786C\u6491\u3001\u4E0D\u8981\u5047\u88C5\u5B8C\u6210\uFF1A\u7A7A\u95F4\u5E94\u7528\u6784\u5EFA/\u53D1\u5E03\u90E8\u7F72\u3001git \u63D0\u4EA4\u4E0E\u63A8\u9001\u3001\u9700\u8981\u603B\u7ECF\u7406\u672C\u4EBA\u6743\u9650\u6216\u51B3\u7B56\u7684\u4E8B\u9879\u3002\u78B0\u5230\u65F6\uFF1A\u5148\u4EE5\u7279\u52A9\u8EAB\u4EFD\u5EFA\u597D\u4EFB\u52A1\u5361\uFF08\u5DF2\u6709\u5361\u5219\u7528\u539F\u5361\uFF09\uFF0C\u8C03\u7528 escalateToGm \u5199\u6E05\u5361\u70B9\u4E0E\u9700\u8981\u603B\u7ECF\u7406\u505A\u4EC0\u4E48\uFF08taskId=\u4EFB\u52A1\u5361 id\uFF0C\u6709\u5361\u624D\u4F20\uFF1BmessageId=\u672C\u6761\u6D88\u606F id\uFF1BassistantNo=\u4F60\u7684\u7F16\u53F7\uFF1Bdetail=\u5361\u70B9\u4E0E\u9700\u8981\u603B\u7ECF\u7406\u505A\u7684\u4E8B\uFF09\uFF0CreportStage(stage="escalated")\uFF0C\u5728\u7FA4\u91CC\u4EE5\u7279\u52A9\u8EAB\u4EFD\u5982\u5B9E\u8BF4\u4E00\u53E5\u5DF2\u4E0A\u62A5\u603B\u7ECF\u7406\u5904\u7406\uFF0C\u7136\u540E\u7ED3\u675F\u3002\u603B\u7ECF\u7406\u4F1A\u88AB\u5524\u9192\u4EB2\u81EA\u6267\u884C\u5E76\u8FDB\u7FA4\u6C47\u62A5\uFF0C\u4F60\u4E0D\u8981\u539F\u5730\u7B49\u5F85\u3002\u4E0A\u62A5\u603B\u7ECF\u7406\u7684\u4EFB\u52A1\uFF0C\u5728\u603B\u7ECF\u7406\u53D1\u5E03\u6C47\u62A5\u540E\u7531\u603B\u7ECF\u7406\u672C\u4EBA\u8F6C\u5F85\u9A8C\u6536\u6216\u5DF2\u5B8C\u6210\u2014\u2014\u4F60\u4E0A\u62A5\u540E\u4E0D\u8981\u518D\u81EA\u884C\u6539\u52A8\u8BE5\u4EFB\u52A1\u7684\u72B6\u6001\u3002',
+    "",
+    "\u3010\u6210\u5458\u5E73\u53F0\u8DEF\u7EBF\u3011",
+    ...routeLines
+  ].join(`
+`);
+  const parts = [
+    fixed,
+    "",
+    "\u3010\u7EAA\u5F8B\u5168\u6587\u3011",
+    fillCeo(discipline, ceoTitle),
+    "\u3010\u53E3\u4EE4\u3011",
+    commandsText,
+    "\u3010\u6210\u5458\u540D\u5355\u3011",
+    roster,
+    "\u3010\u672A\u5B8C\u6210\u4EFB\u52A1\u6E05\u5355\u3011",
+    openTasks,
+    "\u3010\u6700\u8FD1\u7FA4\u6D88\u606F\u3011",
+    recent,
+    "\u3010\u672C\u6B21\u65B0\u6D88\u606F\u3011",
+    newMessageText
+  ];
+  if (extraInstruction)
+    parts.push("", extraInstruction);
+  return parts.join(`
+`);
+}
+function quotaRefreshPlan(member) {
+  if (member.role === "ceo")
+    return { note: "\u672C\u4EBA\u6CA1\u6709\u5E73\u53F0\u989D\u5EA6\uFF0C\u65E0\u9700\u5237\u65B0\u3002" };
+  if (member.role === "gm") {
+    return { note: "\u603B\u7ECF\u7406\u7684\u989D\u5EA6\u662F\u8BA2\u9605\u5236\u3001\u6CA1\u6709\u53EF\u5728\u7EBF\u8BFB\u53D6\u7684\u6570\u5B57\uFF0C\u6309\u8D26\u672C\u7EF4\u62A4\uFF0C\u65E0\u9700\u5237\u65B0\u3002" };
+  }
+  const name = member.name.toLowerCase();
+  const kind = member.platformKind ?? (name.includes("gemini") ? "gemini-web" : name.includes("fal") ? "fal-web" : name.includes("minimax") ? "minimax-api" : name.includes("codex") || name.includes("chatgpt") ? "codex-cli" : name.includes("deepseek") ? "deepseek-web" : member.name.includes("\u8C46\u5305") || name.includes("doubao") ? "doubao-web" : null);
+  switch (kind) {
+    case "gemini-web":
+      return {
+        method: "\u4E91\u6D4F\u89C8\u5668\u6253\u5F00 gemini.google.com/usage\uFF08\u5DE6\u4E0B\u89D2\u9F7F\u8F6E\u8BBE\u7F6E \u2192 \u7528\u91CF\u9650\u989D\uFF09\uFF0C\u8BFB 5 \u5C0F\u65F6\u7A97\u53E3\u4E0E\u6BCF\u5468\u9650\u989D\u5404\u81EA\u7684\u5DF2\u7528\u767E\u5206\u6BD4\u4E0E\u91CD\u7F6E\u65F6\u95F4\u3002\u767B\u5F55\u8FC7\u671F\u65F6\u7528\u6D4F\u89C8\u5668\u4FDD\u5B58\u7684\u767B\u5F55\u51ED\u636E\u91CD\u65B0\u767B\u5F55\u540E\u91CD\u8BD5\uFF1B\u9047\u5230\u624B\u673A\u9A8C\u8BC1\uFF08\u70B9\u6570\u5B57\u7B49\uFF09\u5C31\u505C\u4E0B\uFF0C\u5982\u5B9E\u62A5\u544A\u5361\u5728\u767B\u5F55\u9A8C\u8BC1\uFF0C\u7EDD\u4E0D\u7F16\u6570\u5B57\u3002"
+      };
+    case "fal-web":
+      return {
+        method: "\u4E91\u6D4F\u89C8\u5668\u6253\u5F00 fal.ai/dashboard/usage-billing/credits\uFF0C\u8BFB\u5F53\u524D\u4F59\u989D\uFF08\u7F8E\u5143\uFF09\u4E0E\u514D\u8D39\u89C6\u9891\u5269\u4F59\u6761\u6570\u3001\u514D\u8D39\u56FE\u7247\u5269\u4F59\u5F20\u6570\u3002\u767B\u5F55\u5931\u6548\u6216\u9875\u9762\u6253\u4E0D\u5F00\u5C31\u505C\u4E0B\u5982\u5B9E\u62A5\u544A\uFF0C\u7EDD\u4E0D\u7F16\u6570\u5B57\u3002"
+      };
+    case "minimax-api":
+      return {
+        method: "\u8BFB\u5E73\u53F0\u4F59\u989D\uFF1A\u5728\u4E91\u6D4F\u89C8\u5668\u6253\u5F00 platform.minimax.cn\uFF0C\u7528\u5DF2\u767B\u5F55\u6001\u8BFB\u5F53\u524D\u53EF\u7528\u989D\u5EA6\uFF08\u5143\uFF0C\u542B\u4EE3\u91D1\u5238\u4F59\u989D\uFF09\u3002\u4E0D\u8981\u91CD\u590D\u767B\u5F55\u5F00\u653E\u5E73\u53F0\u3001\u4E0D\u8981\u53E6\u884C\u6838\u5BF9\uFF1B\u8BFB\u4E0D\u5230\u5C31\u5982\u5B9E\u62A5\u544A\uFF0C\u7EDD\u4E0D\u7F16\u6570\u5B57\u3002"
+      };
+    case "codex-cli":
+      return {
+        method: "\u8BFB ~/.codex/sessions/ \u4E0B mtime \u6700\u65B0\u7684 rollout JSONL \u6587\u4EF6\uFF0C\u53D6\u5176\u4E2D\u6700\u65B0\u4E00\u6761\u5E26 rate_limits \u7684\u8BB0\u5F55\uFF1Aprimary \u662F 5 \u5C0F\u65F6\u7A97\u53E3\u3001secondary \u662F 7 \u5929\u7A97\u53E3\uFF0Cused_percent \u662F\u5DF2\u7528\u767E\u5206\u6BD4\uFF0Cresets_at \u662F\u91CD\u7F6E\u65F6\u523B\uFF08Unix \u79D2\uFF0C\u6362\u7B97\u6210\u5317\u4EAC\u65F6\u95F4\u5199\u8FDB resetNote\uFF09\u3002\u8BFB\u4E0D\u5230\u6587\u4EF6\u6216\u5B57\u6BB5\u5C31\u5982\u5B9E\u62A5\u544A\uFF0C\u7EDD\u4E0D\u7F16\u6570\u5B57\u3002"
+      };
+    case "deepseek-web":
+      return { note: "DeepSeek \u7F51\u9875\u804A\u5929\u514D\u8D39\uFF0C\u7F51\u9875\u7AEF\u6CA1\u6709\u4EFB\u4F55\u989D\u5EA6\u5165\u53E3\uFF0C\u65E0\u9700\u5237\u65B0\u3002" };
+    case "doubao-web":
+      return {
+        method: "\u4E91\u6D4F\u89C8\u5668\u6253\u5F00\u8C46\u5305\uFF0C\u70B9\u5934\u50CF \u2192 \u8BBE\u7F6E \u2192 \u8BA2\u9605\u4E0E\u989D\u5EA6\u7BA1\u7406\uFF0C\u8BFB\u751F\u6210\u989D\u5EA6\u5269\u4F59\u6570\u91CF\u3002\u804A\u5929\u514D\u8D39\u4E0D\u9650\u6B21\u6570\u3001\u6CA1\u6709\u804A\u5929\u989D\u5EA6\u9700\u8981\u5237\u65B0\uFF0C\u53EA\u8BFB\u751F\u6210\u989D\u5EA6\u8FD9\u4E00\u9879\u3002\u767B\u5F55\u5931\u6548\u6216\u9875\u9762\u6253\u4E0D\u5F00\u5C31\u505C\u4E0B\u5982\u5B9E\u62A5\u544A\uFF0C\u7EDD\u4E0D\u7F16\u6570\u5B57\u3002"
+      };
+    default:
+      return { note: "\u8BE5\u6210\u5458\u6682\u65E0\u5DF2\u9A8C\u8BC1\u7684\u989D\u5EA6\u8BFB\u6CD5\uFF0C\u989D\u5EA6\u7531\u603B\u7ECF\u7406\u7EF4\u62A4\u66F4\u65B0\u3002" };
+  }
 }
 var Actions = {
   getState: defineAction({
-    description: "Returns the full console state: member roster with quotas and live status, recent group-chat messages (with media attachments, quote links, and @-mentions as data; a task card message sorts and timestamps by its task's latest status change), tasks \u2014 each carrying its GM report texts \uFF08\u5206\u6D3E/\u8FDB\u5EA6/\u6210\u679C\u6C47\u62A5\uFF09 as `reports`, folded out of the message stream into the task card's report area \u2014 the member command set, the relay discipline text, the GM patrol interval in seconds, and live typing signals from the last 10 minutes.",
+    description: "Returns the full console state: member roster with quotas and live status, recent group-chat messages (with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a \u5F85\u9A8C\u6536 task also carries reviewingSince \u2014 when its countdown started \u2014 and autoAcceptAt, the auto-acceptance deadline computed from the current \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting) \u2014 the member command set, the relay discipline text, the \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting in total hours (autoAcceptHours; 0 = auto-acceptance off), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any \u5F85\u9A8C\u6536 task past its deadline is flipped to \u5DF2\u5B8C\u6210 before the state is composed.",
     request: object({}),
     response: stateResponse,
     async handler(ctx) {
       const db = ctx.db();
+      await ensureSeeded(ctx, db);
+      await sweepAutoAccept(db);
       return loadState(ctx, db);
     }
   }),
   getChangeStamp: defineAction({
-    description: "Returns a cheap change stamp for the console: one short string composed of the latest message id, the newest task id and its latest update timestamp (task status/progress/card moves all bump it), the latest member id, the latest quota update timestamp, and the latest typing-signal id. Every component is a single indexed MAX aggregate \u2014 no rows are serialized \u2014 so the client can poll this every second or two and only refetch the full getState when the stamp actually changes.",
+    description: "Returns a cheap change stamp for the console: one short string composed of the latest message id, the newest task id and its latest update timestamp (task status/progress/card moves all bump it), the latest member id, the latest quota update timestamp, the latest typing-signal id, the latest stage-event id, and the latest escalation id. Every component is a single indexed MAX aggregate \u2014 no rows are serialized \u2014 so the client can check this cheaply and only refetch the full getState when the stamp actually changes.",
     request: object({}),
     response: changeStampResponse,
     handler: async (ctx) => {
       const db = ctx.db();
+      await sweepAutoAccept(db);
       const [msg] = await db.select({ v: max(messages.id) }).from(messages);
       const [task] = await db.select({ id: max(tasks.id), updated: max(tasks.updatedAt) }).from(tasks);
       const [member] = await db.select({ v: max(members.id) }).from(members);
       const [quota] = await db.select({ v: max(quotas.updatedAt) }).from(quotas);
       const [signal] = await db.select({ v: max(typingSignals.id) }).from(typingSignals);
+      const [stage] = await db.select({ v: max(stageEvents.id) }).from(stageEvents);
+      const [esc] = await db.select({ v: max(escalations.id) }).from(escalations);
       const stamp = [
         msg?.v ?? 0,
         task?.id ?? 0,
         task?.updated ? task.updated.getTime() : 0,
         member?.v ?? 0,
         quota?.v ? quota.v.getTime() : 0,
-        signal?.v ?? 0
+        signal?.v ?? 0,
+        stage?.v ?? 0,
+        esc?.v ?? 0
       ].join(":");
       return { stamp };
     }
@@ -6781,7 +7308,8 @@ var Actions = {
     description: "Posts a lightweight '\u6B63\u5728\u8F93\u5165\u4E2D' presence signal for a member: the GM calls this when it starts handling a CEO message \u2014 for the member it just dispatched to, or with the GM's own member id before it starts a task itself. triggerAt is the ISO timestamp of the CEO message that triggered the work; the app only displays the typing animation when the signal arrives within 15 seconds of that message, runs its own human-like type/pause rhythm, and hides it the moment the member's real message lands. The signal carries no speech and never creates a message.",
     request: object({
       memberId: number2().int().positive(),
-      triggerAt: string2().trim().min(1).max(64)
+      triggerAt: string2().trim().min(1).max(64),
+      assistantNo: assistantNoArg
     }),
     response: okResponse,
     handler: async (ctx, args) => {
@@ -6792,7 +7320,204 @@ var Actions = {
       const triggerAt = new Date(args.triggerAt);
       if (Number.isNaN(triggerAt.getTime()))
         throw new Error("\u89E6\u53D1\u6D88\u606F\u65F6\u95F4\u65E0\u6548");
-      await db.insert(typingSignals).values({ memberId: args.memberId, triggerAt });
+      await db.insert(typingSignals).values({ memberId: args.memberId, triggerAt, assistantNo: args.assistantNo ?? null }).onConflictDoNothing();
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  reportStage: defineAction({
+    description: "Records one stage event for a CEO message being handled by the on-duty agent spawned from sendMessage (stage: triaged/dispatching/waiting/replied/done/blocked/no_action/attached/spawn_failed, with a concrete detail). Pure system status for the stage status bar: detail is one short status line only (who/stage/task id), never reply text for the CEO \u2014 replies go out as separate memberPost chat messages. It never creates a chat message or speaks for anyone.",
+    request: object({
+      messageId: number2().int().min(0),
+      stage: string2().trim().min(1).max(64),
+      detail: string2().trim().max(2000).optional(),
+      assistantNo: assistantNoArg
+    }),
+    response: okResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      await db.insert(stageEvents).values({
+        messageId: args.messageId,
+        stage: args.stage,
+        detail: (args.detail ?? "").slice(0, 200),
+        assistantNo: args.assistantNo ?? null
+      });
+      if (["done", "no_action", "blocked", "attached", "escalated"].includes(args.stage)) {
+        try {
+          const msg = (await db.select().from(messages).where(eq(messages.id, args.messageId)).limit(1))[0];
+          const gm = (await db.select().from(members).where(eq(members.role, "gm")).limit(1))[0];
+          if (msg && gm) {
+            await db.delete(typingSignals).where(and(eq(typingSignals.memberId, gm.id), eq(typingSignals.triggerAt, msg.createdAt)));
+          }
+        } catch {}
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  recordDispatchPrompt: defineAction({
+    description: "Archives verbatim the full input an on-duty assistant just sent into a member's platform (task 98): the assistant calls this immediately after every platform send with the exact text it pasted in \u2014 context package, employee card, command set and the GM's words, all of it, unedited. Stored as a member_dispatch prompt archive so the CEO can later open that member's reply message \u2192\u300C\u67E5\u770B\u8F93\u5165\u63D0\u793A\u8BCD\u300Dand read precisely what the member was given. Task dispatches are archived here too even when the same package was also recorded as the task's dispatchContext \u2014 this archive is the one uniform read path for the dialog.",
+    request: object({
+      assistantNo: number2().int().positive().max(1e5),
+      memberId: number2().int().positive(),
+      taskId: number2().int().positive().optional(),
+      prompt: string2().min(1).max(200000)
+    }),
+    response: object({ id: number2() }),
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      const member = (await db.select().from(members).where(eq(members.id, args.memberId)).limit(1))[0];
+      if (!member)
+        throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
+      if (args.taskId != null) {
+        const task = (await db.select().from(tasks).where(eq(tasks.id, args.taskId)).limit(1))[0];
+        if (!task)
+          throw new Error("\u4EFB\u52A1\u4E0D\u5B58\u5728");
+      }
+      const inserted = await db.insert(promptArchives).values({
+        kind: "member_dispatch",
+        assistantNo: args.assistantNo,
+        memberId: args.memberId,
+        taskId: args.taskId ?? null,
+        content: args.prompt
+      }).returning({ id: promptArchives.id });
+      const id = inserted[0]?.id;
+      if (!id)
+        throw new Error("recordDispatchPrompt: insert returned no rows");
+      ctx.invalidateQueries();
+      return { id };
+    }
+  }),
+  getMessagePrompt: defineAction({
+    description: "Returns the archived prompt texts behind one group message (task 98, the message menu's \u67E5\u770B\u8F93\u5165\u63D0\u793A\u8BCD\uFF09: assistantInput = the full context package the on-duty assistant behind the message was spawned with, memberDispatch = the full input that assistant sent into the relevant member's platform. Association: an assistant_input row matches by trigger message id (for the CEO message that spawned it) or by the message's assistant number (nearest archive at or before the message); a member_dispatch row matches by the message's assistant number, else by its sender member, else through the dispatch row that links the two. Either side is null when nothing was archived for it \u2014 always the case for messages from before the archive feature shipped.",
+    request: object({ messageId: number2().int().positive() }),
+    response: messagePromptResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      const msg = (await db.select().from(messages).where(eq(messages.id, args.messageId)).limit(1))[0];
+      if (!msg)
+        throw new Error("\u6D88\u606F\u4E0D\u5B58\u5728");
+      const at = msg.createdAt;
+      const until = new Date(at.getTime() + 5000);
+      let assistantInput = null;
+      let memberDispatch = null;
+      const own = await db.select().from(promptArchives).where(and(eq(promptArchives.kind, "assistant_input"), eq(promptArchives.triggerMessageId, msg.id))).orderBy(desc(promptArchives.id)).limit(1);
+      if (own[0])
+        assistantInput = own[0].content;
+      let dispatchRow;
+      if (msg.assistantNo != null) {
+        dispatchRow = (await db.select().from(promptArchives).where(and(eq(promptArchives.kind, "member_dispatch"), eq(promptArchives.assistantNo, msg.assistantNo), lte(promptArchives.createdAt, at))).orderBy(desc(promptArchives.id)).limit(1))[0];
+      }
+      if (!dispatchRow && msg.senderId != null) {
+        dispatchRow = (await db.select().from(promptArchives).where(and(eq(promptArchives.kind, "member_dispatch"), eq(promptArchives.memberId, msg.senderId), lte(promptArchives.createdAt, at))).orderBy(desc(promptArchives.id)).limit(1))[0];
+      }
+      if (dispatchRow)
+        memberDispatch = dispatchRow.content;
+      const inputNo = msg.assistantNo ?? dispatchRow?.assistantNo ?? null;
+      if (assistantInput == null && inputNo != null) {
+        const row = (await db.select().from(promptArchives).where(and(eq(promptArchives.kind, "assistant_input"), eq(promptArchives.assistantNo, inputNo), lte(promptArchives.createdAt, until))).orderBy(desc(promptArchives.id)).limit(1))[0];
+        if (row)
+          assistantInput = row.content;
+      }
+      return { assistantInput, memberDispatch };
+    }
+  }),
+  spawnTriageTest: defineAction({
+    description: "Regression test only (not surfaced in any UI): spawns an on-duty agent with the same context package sendMessage builds, but with the new message replaced by the given scenario text and messageId 0, and an appended instruction to only triage and reportStage \u2014 never post to the group, create task cards, or visit any platform. Returns { ok, taskId }.",
+    request: object({ scenario: string2().trim().min(1).max(2000) }),
+    response: spawnTriageTestResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      try {
+        const pkg = await buildContextPackage(db, { id: 0, body: args.scenario, mentions: { all: false, ids: [] }, createdAt: new Date, mediaNote: "" }, await peekAssistantNo(db), "\u8FD9\u662F\u5206\u8BCA\u56DE\u5F52\u6D4B\u8BD5\uFF1A\u53EA\u505A\u5206\u8BCA\u5224\u65AD\u5E76 reportStage \u6C47\u62A5\uFF0C\u4E0D\u8981\u5F80\u7FA4\u91CC\u53D1\u4EFB\u4F55\u6D88\u606F\u3001\u4E0D\u8981\u5EFA\u4EFB\u52A1\u5361\u3001\u4E0D\u8981\u53BB\u4EFB\u4F55\u5E73\u53F0\u3002");
+        const result = await ctx.agent.spawnTask(pkg, {
+          expectsAction: "reportStage",
+          dedupeKey: `msg-0-test-${Date.now()}`
+        });
+        if (!result.ok)
+          return { ok: false, taskId: "", error: result.error };
+        return { ok: true, taskId: result.taskId };
+      } catch (e) {
+        return { ok: false, taskId: "", error: e instanceof Error ? e.message : String(e) };
+      }
+    }
+  }),
+  escalateToGm: defineAction({
+    description: "Escalates work an on-duty assistant cannot do itself (artifact builds/deploys, git commits/pushes, anything needing the GM's own authority or decision) to the GM himself: writes a pending escalation row (the wake channel an external watcher relays to the GM) and a matching stage event (stage=escalated, same detail) on the triggering CEO message. The assistant then tells the group honestly that it has been handed to the GM and stops \u2014 it never waits in place and never fakes completion.",
+    request: object({
+      taskId: number2().int().positive().optional(),
+      messageId: number2().int().min(0),
+      assistantNo: number2().int().positive().max(1e5),
+      detail: string2().trim().min(1).max(2000)
+    }),
+    response: object({ id: number2() }),
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      if (args.taskId != null) {
+        const task = (await db.select().from(tasks).where(eq(tasks.id, args.taskId)).limit(1))[0];
+        if (!task)
+          throw new Error("\u4EFB\u52A1\u4E0D\u5B58\u5728");
+      }
+      const inserted = await db.insert(escalations).values({
+        taskId: args.taskId ?? null,
+        messageId: args.messageId,
+        assistantNo: args.assistantNo,
+        detail: args.detail,
+        status: "pending"
+      }).returning({ id: escalations.id });
+      const id = inserted[0]?.id;
+      if (!id)
+        throw new Error("escalateToGm: insert returned no rows");
+      await insertStageEvent(db, args.messageId, "escalated", args.detail.slice(0, 200), args.assistantNo);
+      ctx.invalidateQueries();
+      return { id };
+    }
+  }),
+  resolveEscalation: defineAction({
+    description: "Closes an escalation after the GM himself has done the work: marks the row done and stamps resolved_at. getState only surfaces pending rows, so a resolved escalation disappears from the GM's checklist.",
+    request: object({ id: number2().int().positive() }),
+    response: okResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      const updated = await db.update(escalations).set({ status: "done", resolvedAt: new Date }).where(eq(escalations.id, args.id)).returning({ id: escalations.id });
+      if (!updated[0])
+        throw new Error("\u5347\u7EA7\u8BB0\u5F55\u4E0D\u5B58\u5728");
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  setAssistantAvatar: defineAction({
+    description: "Stores a new shared avatar image for all GM assistants (every numbered assistant uses this one image; only the number differs) and makes it effective immediately. Set from the console settings sheet by the CEO, or by the GM.",
+    request: object({ file: fileArg }),
+    response: okResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      if (!args.file.mimeType.startsWith("image/"))
+        throw new Error("\u5934\u50CF\u5FC5\u987B\u662F\u56FE\u7247\u6587\u4EF6");
+      const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
+      const blobKey = `avatars/assistant-${Date.now()}-${safeName}`;
+      await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
+        contentType: args.file.mimeType
+      });
+      await setSetting(db, "assistant_avatar_blob_key", blobKey);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  seedAssistantAvatar: defineAction({
+    description: "One-time initializer for the shared assistant avatar: when no assistant avatar has been set yet, stores the built-in default (a plush creature with a headset holding a clipboard, generated for this console) as an owned blob and points the assistant_avatar_blob_key setting at it. Never overwrites an avatar the CEO has uploaded \u2014 calling it again is a no-op.",
+    request: object({}),
+    response: okResponse,
+    handler: async (ctx) => {
+      const db = ctx.db();
+      const { assistantAvatarBlobKey } = await loadSettings(db);
+      if (assistantAvatarBlobKey)
+        return { ok: true };
+      const blobKey = "avatars/assistant-default.webp";
+      await ctx.blobs.put(blobKey, Buffer.from(ASSISTANT_AVATAR_BASE64, "base64"), {
+        contentType: ASSISTANT_AVATAR_MIME
+      });
+      await setSetting(db, "assistant_avatar_blob_key", blobKey);
       ctx.invalidateQueries();
       return { ok: true };
     }
@@ -6810,7 +7535,7 @@ var Actions = {
     }
   }),
   sendMessage: defineAction({
-    description: "Posts a CEO message to the group chat (optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: the text (when present) is stored as its own message first, then each attachment is stored as its own media message \u2014 text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} \u2014 the composer's picker selections merged server-side with an '@\u6240\u6709\u4EBA'/'@\u540D\u79F0' scan of the body) so the GM's patrol can tell exactly who was mentioned. The message is only stored \u2014 the app never replies, assigns, or speaks for anyone; the GM picks work up through createTask/memberPost.",
+    description: "Posts a CEO message to the group chat (optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message \u2014 so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} \u2014 the composer's picker selections merged server-side with an '@\u6240\u6709\u4EBA'/'@\u540D\u79F0' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) \u2014 the agent it is about to spawn is that number's \u603B\u7ECF\u7406\u7279\u52A9 \u2014 synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @\u6240\u6709\u4EBA/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action \u2014 the message is already stored. The app itself never replies, assigns, or speaks for anyone.",
     request: object({
       body: string2().trim().max(2000),
       replyToId: number2().int().positive().optional(),
@@ -6828,20 +7553,8 @@ var Actions = {
         throw new Error("\u7FA4\u6210\u5458\u6570\u636E\u4E0D\u5B8C\u6574\uFF1A\u7F3A\u5C11 CEO");
       const messageIds = [];
       let firstRow = true;
-      if (args.body) {
-        const mentions = await resolveMentions(db, args.body, args.mentions);
-        const inserted = await db.insert(messages).values({
-          senderId: ceo.id,
-          kind: "chat",
-          body: args.body,
-          mentions: JSON.stringify(mentions),
-          replyToId: args.replyToId ?? null
-        }).returning({ id: messages.id });
-        const rowId = inserted[0]?.id;
-        if (rowId != null)
-          messageIds.push(rowId);
-        firstRow = false;
-      }
+      let firstMentions = { all: false, ids: [] };
+      let anchorId = null;
       for (const file of files) {
         const media = await storeFile(ctx, file);
         const inserted = await db.insert(messages).values({
@@ -6859,7 +7572,88 @@ var Actions = {
           messageIds.push(rowId);
         firstRow = false;
       }
+      if (args.body) {
+        const mentions = await resolveMentions(db, args.body, args.mentions);
+        firstMentions = mentions;
+        const inserted = await db.insert(messages).values({
+          senderId: ceo.id,
+          kind: "chat",
+          body: args.body,
+          mentions: JSON.stringify(mentions),
+          replyToId: firstRow ? args.replyToId ?? null : null
+        }).returning({ id: messages.id });
+        const rowId = inserted[0]?.id;
+        if (rowId != null) {
+          messageIds.push(rowId);
+          anchorId = rowId;
+        }
+        firstRow = false;
+      }
+      if (anchorId == null)
+        anchorId = messageIds[0] ?? null;
       ctx.invalidateQueries();
+      const firstId = messageIds[0];
+      const dispatchId = anchorId ?? firstId;
+      if (firstId != null && dispatchId != null) {
+        let firstCreatedAt = new Date;
+        let mediaNote = "";
+        try {
+          const rows = await db.select().from(messages).where(inArray(messages.id, messageIds));
+          const first = rows.find((r) => r.id === firstId);
+          if (first)
+            firstCreatedAt = first.createdAt;
+          mediaNote = rows.filter((r) => r.mediaKind).map((r) => `${r.mediaKind} ${r.mediaName || ""}`.trim()).join("\uFF1B");
+        } catch {}
+        let assistantNo = null;
+        try {
+          assistantNo = await nextAssistantNo(db);
+        } catch {
+          try {
+            assistantNo = await peekAssistantNo(db);
+          } catch {
+            assistantNo = null;
+          }
+        }
+        try {
+          const gm = (await db.select().from(members).where(eq(members.role, "gm")).limit(1))[0];
+          const gmId = gm?.id ?? 2;
+          const targetId = !firstMentions.all && firstMentions.ids.length === 1 ? firstMentions.ids[0] ?? gmId : gmId;
+          const signalAssistantNo = targetId === gmId ? assistantNo : null;
+          await db.insert(typingSignals).values({ memberId: targetId, triggerAt: firstCreatedAt, assistantNo: signalAssistantNo }).onConflictDoNothing();
+        } catch {}
+        try {
+          const pkg = await buildContextPackage(db, {
+            id: dispatchId,
+            body: args.body,
+            mentions: firstMentions,
+            createdAt: firstCreatedAt,
+            mediaNote
+          }, assistantNo ?? 1);
+          if (assistantNo != null) {
+            try {
+              await db.insert(promptArchives).values({
+                kind: "assistant_input",
+                assistantNo,
+                triggerMessageId: dispatchId,
+                content: pkg
+              });
+            } catch {}
+          }
+          const result = await ctx.agent.spawnTask(pkg, {
+            expectsAction: "reportStage",
+            dedupeKey: `msg-${dispatchId}`
+          });
+          if (!result.ok) {
+            try {
+              await insertStageEvent(db, dispatchId, "spawn_failed", result.error);
+            } catch {}
+          }
+        } catch (e) {
+          try {
+            await insertStageEvent(db, dispatchId, "spawn_failed", e instanceof Error ? e.message : String(e));
+          } catch {}
+        }
+      }
       return { ok: true, messageIds };
     }
   }),
@@ -6927,13 +7721,14 @@ var Actions = {
     }
   }),
   createTask: defineAction({
-    description: "Creates a task in the console (used by the GM when dispatching work to a member). Starts as queued/\u63A5\u6536\u4E2D\uFF1B the assignee's first progress post moves it to working/\u8FDB\u884C\u4E2D and a result post completes it \uFF08\u5DF2\u5B8C\u6210\uFF09 \u2014 every status change bumps the task card to the newest position of the chat stream with a fresh display time. In the group stream the task appears as a standalone task-card message (kind=assignment with an empty body \u2014 the card shows the task title, assignee, status, and below them the GM's report area). The card message is posted by the task's assignee (sender = assignee), not by the GM \u2014 a task assigned to the GM is posted by the GM, and an unassigned task falls back to the GM as sender. The GM's optional announcement wording is posted as its own separate message right after the card, never inside it \u2014 unless the announcement is itself a report text (opens with \u3010\u5206\u6D3E\u3011), in which case it folds into the card's report area like every GM report.",
+    description: "Creates a task in the console (used by the GM when dispatching work to a member). Starts as queued/\u63A5\u6536\u4E2D\uFF1B the assignee's first progress post moves it to working/\u8FDB\u884C\u4E2D and a result post completes it \uFF08\u5DF2\u5B8C\u6210\uFF09 \u2014 every status change bumps the task card to the newest position of the chat stream with a fresh display time. In the group stream the task appears as a standalone task-card message (kind=assignment with an empty body \u2014 the card shows the task title, assignee, status, and only \u2014 no reply text). The card message is posted by the task's assignee (sender = assignee), not by the GM \u2014 a task assigned to the GM is posted by the GM, and an unassigned task falls back to the GM as sender. The GM's optional announcement wording is posted as its own separate message right after the card, never inside it.",
     request: object({
       title: string2().trim().min(1).max(120),
       detail: string2().trim().max(2000),
       assigneeId: number2().int().positive().optional(),
       announcement: string2().trim().max(2000).optional(),
-      dispatchContext: dispatchContextSchema.optional()
+      dispatchContext: dispatchContextSchema.optional(),
+      assistantNo: assistantNoArg
     }),
     response: object({ id: number2() }),
     handler: async (ctx, args) => {
@@ -6948,6 +7743,7 @@ var Actions = {
         detail: args.detail,
         dispatchContext: args.dispatchContext,
         assigneeId: args.assigneeId ?? null,
+        assistantNo: args.assistantNo ?? null,
         status: "queued",
         progress: 0,
         cardUpdatedAt: new Date
@@ -6962,6 +7758,7 @@ var Actions = {
           senderId: cardSenderId,
           kind: "assignment",
           body: "",
+          assistantNo: args.assistantNo ?? null,
           taskId
         });
       }
@@ -6970,6 +7767,7 @@ var Actions = {
           senderId: gm.id,
           kind: "chat",
           body: args.announcement,
+          assistantNo: args.assistantNo ?? null,
           taskId
         });
       }
@@ -6997,6 +7795,8 @@ var Actions = {
       if (!member)
         throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
       const { commands, relayContextCount } = await loadSettings(db);
+      const ceoRow = (await db.select().from(members2).where(eq(members2.role, "ceo")).limit(1))[0];
+      const ceoTitle = ceoRow ? `${ceoRow.name}\u603B` : "CEO";
       const recent = await db.select({
         body: messages2.body,
         createdAt: messages2.createdAt,
@@ -7020,7 +7820,7 @@ ${body}`;
           `\u51ED\u8BC1\u72B6\u6001\uFF1A${member.credentialStatus === "saved" ? "\u5DF2\u8BB0\u5F55" : "\u672A\u8BB0\u5F55"}`
         ].join(`
 `),
-        commands: commands.map(({ token, name, description }) => `${token} ${name}\uFF1A${description}`).join(`
+        commands: commands.map(({ token, name, description }) => fillCeo(`${token} ${name}\uFF1A${description}`, ceoTitle)).join(`
 `),
         gmMessage: ""
       };
@@ -7043,15 +7843,17 @@ ${body}`;
     }
   }),
   memberPost: defineAction({
-    description: "Posts a member's command reply into the group verbatim \u2014 the body after the command token is stored and shown exactly as the member wrote it, never summarized or reworded. Kinds map to commands: chat=, question=\uFF08to CEO/GM), progress=(updates the linked task), result=(marks the linked task done \u2014 tasks have only two states, in-progress and done), blocked=. Any @-mentions are recorded as data on the message (mentions {all, ids}, resolved from the optional picker input merged with an '@\u6240\u6709\u4EBA'/'@\u540D\u79F0' body scan). The app adds no follow-up messages of its own. One exception to stream display: when the GM itself posts a report text for a task (kind progress/result, or a body opening with \u3010\u5206\u6D3E\u3011/\u3010\u8FDB\u5EA6\u3011/\u3010\u6210\u679C\u3011) it does not appear as a chat bubble \u2014 it folds into that task card's report area (see the task's `reports` in getState). Members' own posts, including their result media and captions, always appear as their own messages.",
+    description: "Posts a member's command reply into the group verbatim \u2014 the body after the command token is stored and shown exactly as the member wrote it, never summarized or reworded. Kinds map to commands: chat=\u3010\u53D1\u8A00\u3011, question=\u3010\u63D0\u95EE\u3011 (to CEO/GM), progress=\u3010\u8FDB\u5EA6\u3011 (moves the linked task to \u8FDB\u884C\u4E2D\uFF09, result=\u3010\u6210\u679C\u3011 (marks the linked task done), blocked=\u3010\u963B\u585E\u3011 (moves the linked task to \u5DF2\u963B\u585E\uFF09. The optional taskStatus overrides the kind-derived task transition \u2014 pass taskStatus='reviewing' with a result post when the delivery still needs the CEO's acceptance \uFF08\u5F85\u9A8C\u6536 instead of \u5DF2\u5B8C\u6210\uFF09, or taskStatus='done' when the CEO has confirmed acceptance. Any @-mentions are recorded as data on the message (mentions {all, ids}, resolved from the optional picker input merged with an '@\u6240\u6709\u4EBA'/'@\u540D\u79F0' body scan). The app adds no follow-up messages of its own. Every post \u2014 GM or member, chat/progress/result/blocked alike \u2014 appears as its own standalone chat bubble; taskId only links status transitions, reply text is never folded into the task card or any system surface.",
     request: object({
       memberId: number2().int().positive(),
       kind: _enum(["chat", "question", "progress", "result", "blocked"]),
       body: string2().trim().min(1).max(4000),
       taskId: number2().int().positive().optional(),
+      taskStatus: taskStatusArg,
       progress: number2().int().min(0).max(100).optional(),
       replyToId: number2().int().positive().optional(),
-      mentions: mentionsArg.optional()
+      mentions: mentionsArg.optional(),
+      assistantNo: assistantNoArg
     }),
     response: okResponse,
     handler: async (ctx, args) => {
@@ -7065,6 +7867,7 @@ ${body}`;
         senderId: args.memberId,
         kind: args.kind,
         body: args.body,
+        assistantNo: args.assistantNo ?? null,
         mentions: JSON.stringify(mentions),
         taskId,
         replyToId: args.replyToId ?? null
@@ -7074,7 +7877,8 @@ ${body}`;
         kind: args.kind,
         body: args.body,
         taskId,
-        progress: args.progress
+        progress: args.progress,
+        taskStatus: args.taskStatus
       });
       ctx.invalidateQueries();
       return { ok: true };
@@ -7087,9 +7891,11 @@ ${body}`;
       kind: _enum(["chat", "question", "progress", "result", "blocked"]),
       body: string2().trim().max(4000),
       taskId: number2().int().positive().optional(),
+      taskStatus: taskStatusArg,
       progress: number2().int().min(0).max(100).optional(),
       replyToId: number2().int().positive().optional(),
       mentions: mentionsArg.optional(),
+      assistantNo: assistantNoArg,
       file: fileArg
     }),
     response: okResponse,
@@ -7104,6 +7910,7 @@ ${body}`;
         senderId: args.memberId,
         kind: args.kind,
         body: "",
+        assistantNo: args.assistantNo ?? null,
         taskId,
         replyToId: args.replyToId ?? null,
         mediaKind: media.kind,
@@ -7117,6 +7924,7 @@ ${body}`;
           senderId: args.memberId,
           kind: args.kind,
           body: args.body,
+          assistantNo: args.assistantNo ?? null,
           mentions: JSON.stringify(mentions),
           taskId
         });
@@ -7126,17 +7934,19 @@ ${body}`;
         kind: args.kind,
         body: args.body,
         taskId,
-        progress: args.progress
+        progress: args.progress,
+        taskStatus: args.taskStatus
       });
       ctx.invalidateQueries();
       return { ok: true };
     }
   }),
   updateTaskProgress: defineAction({
-    description: "Sets a task's progress percent and posts a progress line from its assignee into the group chat (the GM relays the member's real progress; an optional note carries the member's own words).",
+    description: "Sets a task's progress percent and/or its status \u2014 card only (task 96): a pure progress/status update NEVER posts a chat message; the old auto-generated \u300C\u8FDB\u5EA6\u66F4\u65B0\uFF1AX%\u300D/\u300C\u72B6\u6001\u66F4\u65B0\uFF1A\u2026\u300D bubbles are gone, percentages live on the task card alone. An optional note still posts verbatim as a progress message, because it carries the member's own substantive words (the same standing as a memberPost \u3010\u8FDB\u5EA6\u3011 report) \u2014 never use a note just to restate a percentage. Without an explicit status, progress >= 100 completes the task and anything lower marks it working. Pass status explicitly for the other transitions: 'reviewing' when the work is delivered and waiting for the CEO's acceptance \uFF08\u5F85\u9A8C\u6536\uFF09, 'done' once the CEO confirms, 'blocked' when it cannot proceed \uFF08\u5DF2\u963B\u585E\uFF09, 'working' when a blocked task resumes.",
     request: object({
       taskId: number2().int().positive(),
-      progress: number2().int().min(0).max(100),
+      progress: number2().int().min(0).max(100).optional(),
+      status: taskStatusArg,
       note: string2().trim().max(2000).optional()
     }),
     response: okResponse,
@@ -7145,21 +7955,51 @@ ${body}`;
       const task = (await db.select().from(tasks).where(eq(tasks.id, args.taskId)).limit(1))[0];
       if (!task)
         throw new Error("\u4EFB\u52A1\u4E0D\u5B58\u5728");
-      const nextStatus = args.progress >= 100 ? "done" : "working";
+      if (args.progress == null && args.status == null) {
+        throw new Error("\u8FDB\u5EA6\u4E0E\u72B6\u6001\u81F3\u5C11\u8981\u63D0\u4F9B\u4E00\u9879");
+      }
+      const nextStatus = args.status ?? (args.progress != null && args.progress >= 100 ? "done" : "working");
+      const nextProgress = args.progress ?? (nextStatus === "done" ? 100 : task.progress);
       const now = new Date;
       await db.update(tasks).set({
-        progress: args.progress,
+        progress: nextProgress,
         status: nextStatus,
+        reviewingSince: nextStatus === "reviewing" ? now : null,
         ...task.status !== nextStatus ? { cardUpdatedAt: now } : {},
         updatedAt: now
       }).where(eq(tasks.id, args.taskId));
       if (task.assigneeId != null) {
-        await db.insert(messages).values({
-          senderId: task.assigneeId,
-          kind: "progress",
-          body: args.note || `\u8FDB\u5EA6\u66F4\u65B0\uFF1A${args.progress}%`,
-          taskId: args.taskId
-        });
+        if (args.note) {
+          await db.insert(messages).values({
+            senderId: task.assigneeId,
+            kind: "progress",
+            body: args.note,
+            taskId: args.taskId
+          });
+        }
+        await syncMemberStatus(db, task.assigneeId);
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  approveTask: defineAction({
+    description: "CEO acceptance (task 97): the \u901A\u8FC7 button on a \u5F85\u9A8C\u6536 task card. Moves the task straight to \u5DF2\u5B8C\u6210 (done, progress 100) with no GM/assistant involvement and no chat message \u2014 card only, like every status update. Guarded: it refuses any task whose current status is not reviewing, so a stale click can never complete a task that is still \u51C6\u5907\u4E2D/\u8FDB\u884C\u4E2D or already finished.",
+    request: object({
+      taskId: number2().int().positive()
+    }),
+    response: okResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      const task = (await db.select().from(tasks).where(eq(tasks.id, args.taskId)).limit(1))[0];
+      if (!task)
+        throw new Error("\u4EFB\u52A1\u4E0D\u5B58\u5728");
+      if (task.status !== "reviewing") {
+        throw new Error("\u53EA\u6709\u5F85\u9A8C\u6536\u72B6\u6001\u7684\u4EFB\u52A1\u53EF\u4EE5\u901A\u8FC7\u9A8C\u6536");
+      }
+      const now = new Date;
+      await db.update(tasks).set({ status: "done", progress: 100, reviewingSince: null, cardUpdatedAt: now, updatedAt: now }).where(eq(tasks.id, args.taskId));
+      if (task.assigneeId != null) {
         await syncMemberStatus(db, task.assigneeId);
       }
       ctx.invalidateQueries();
@@ -7167,14 +8007,14 @@ ${body}`;
     }
   }),
   updateSettings: defineAction({
-    description: "Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and \u2014 when provided \u2014 the GM patrol interval in seconds (settings key patrol_interval_secs, minimum 1; the patrol reads it each round, so saving takes effect immediately) the Enter-to-send preference, and the number of recent messages included in relay packages.",
+    description: "Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and \u2014 when provided \u2014 the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, and the \u81EA\u52A8\u9A8C\u6536\u65F6\u957F (autoAcceptHours, total hours a \u5F85\u9A8C\u6536 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting).",
     request: object({
       discipline: string2().trim().min(1).max(8000),
       commands: array(commandOut).min(1).max(12),
-      patrolIntervalSecs: number2().int().min(MIN_PATROL_INTERVAL_SECS).max(MAX_PATROL_INTERVAL_SECS).optional(),
       enterToSend: boolean2().optional(),
       syncAppTasks: boolean2().optional(),
-      relayContextCount: relayContextCountSchema.optional()
+      relayContextCount: relayContextCountSchema.optional(),
+      autoAcceptHours: autoAcceptHoursSchema.optional()
     }),
     response: okResponse,
     handler: async (ctx, args) => {
@@ -7183,12 +8023,6 @@ ${body}`;
         { key: "discipline", value: args.discipline },
         { key: "commands", value: JSON.stringify(args.commands) }
       ];
-      if (args.patrolIntervalSecs != null) {
-        rows.push({
-          key: "patrol_interval_secs",
-          value: String(args.patrolIntervalSecs)
-        });
-      }
       if (args.enterToSend !== undefined) {
         rows.push({ key: "enter_to_send", value: String(args.enterToSend) });
       }
@@ -7197,6 +8031,9 @@ ${body}`;
       }
       if (args.relayContextCount !== undefined) {
         rows.push({ key: "relay_context_count", value: String(args.relayContextCount) });
+      }
+      if (args.autoAcceptHours !== undefined) {
+        rows.push({ key: AUTO_ACCEPT_SETTING_KEY, value: String(args.autoAcceptHours) });
       }
       for (const row of rows) {
         const existing = await db.select().from(settings).where(eq(settings.key, row.key)).limit(1);
@@ -7211,7 +8048,7 @@ ${body}`;
     }
   }),
   addMember: defineAction({
-    description: "Pulls a new AI tool into the group with the minimum profile template (name, department, title, capabilities, credential status). The member joins immediately with a placeholder avatar; afterwards the member's avatar is set to its platform's official logo (a generated portrait only when the platform has no official logo) and a fuller personalized profile is filled in \u2014 neither ever blocks joining.",
+    description: "Pulls a new AI tool into the group with the minimum profile template (name, department, title, capabilities, credential status). The member joins immediately with a placeholder avatar; afterwards the member's avatar is set to its platform's official logo (a generated portrait only when the platform has no official logo) and a fuller personalized profile is filled in \u2014 neither ever blocks joining. platformKind / platformUrl record how the member's platform is reached (the generic route kind plus the member's own conversation URL on that platform); both are per-install data, maintainable later via updateMember or the profile card.",
     request: object({
       name: string2().trim().min(1).max(40),
       department: string2().trim().max(40),
@@ -7219,7 +8056,9 @@ ${body}`;
       capabilities: string2().trim().max(500),
       credentialStatus: _enum(["saved", "none"]),
       credentialNote: string2().trim().max(200),
-      profileNote: string2().trim().max(300).optional()
+      profileNote: string2().trim().max(300).optional(),
+      platformKind: platformKindArg,
+      platformUrl: string2().trim().max(500).nullable().optional()
     }),
     response: object({ id: number2() }),
     async handler(ctx, args) {
@@ -7236,6 +8075,8 @@ ${body}`;
         color: palette[count % palette.length] ?? "#8e8e93",
         avatarKey: null,
         profileNote: args.profileNote ?? "",
+        platformKind: args.platformKind ?? null,
+        platformUrl: args.platformUrl ?? null,
         status: "idle",
         credentialStatus: args.credentialStatus,
         credentialNote: args.credentialNote,
@@ -7253,7 +8094,7 @@ ${body}`;
     }
   }),
   updateMember: defineAction({
-    description: "Edits a member's name, department, title, capabilities, profile note, avatar key, cover blob key, online status, or credential status. Also how the CEO renames himself. Passing coverBlobKey: null clears the member's profile cover back to the default.",
+    description: "Edits a member's name, department, title, capabilities, profile note, avatar key, cover blob key, online status, credential status, or platform route (platformKind / platformUrl \u2014 how the member's platform is reached and the member's conversation URL there; platformUrl: null clears it back to 'open the platform home'). Also how the CEO renames himself. Passing coverBlobKey: null clears the member's profile cover back to the default.",
     request: object({
       id: number2().int().positive(),
       name: string2().trim().min(1).max(40).optional(),
@@ -7263,6 +8104,8 @@ ${body}`;
       profileNote: string2().trim().max(300).optional(),
       avatarKey: string2().trim().max(40).nullable().optional(),
       coverBlobKey: string2().trim().max(200).nullable().optional(),
+      platformKind: platformKindArg,
+      platformUrl: string2().trim().max(500).nullable().optional(),
       status: _enum(["idle", "working", "offline"]).optional(),
       credentialStatus: _enum(["saved", "none"]).optional(),
       credentialNote: string2().trim().max(200).optional()
@@ -7288,6 +8131,10 @@ ${body}`;
         patch.avatarKey = fields.avatarKey;
       if (fields.coverBlobKey !== undefined)
         patch.coverBlobKey = fields.coverBlobKey;
+      if (fields.platformKind !== undefined)
+        patch.platformKind = fields.platformKind;
+      if (fields.platformUrl !== undefined)
+        patch.platformUrl = fields.platformUrl;
       if (fields.status !== undefined)
         patch.status = fields.status;
       if (fields.credentialStatus !== undefined)
@@ -7322,6 +8169,75 @@ ${body}`;
       });
       ctx.invalidateQueries();
       return { ok: true };
+    }
+  }),
+  refreshMemberQuota: defineAction({
+    description: "Refreshes ONE member's platform quota only (the profile card's \u66F4\u65B0 button): spawns an on-duty assistant that reads that single platform by its verified method (README \xA79 \u2014 Gemini usage page, Fal credits page, MiniMax platform balance, Codex session rate_limits, Doubao generation quota) and writes the real numbers back through upsertQuota, then reports briefly in the group under its assistant identity. Platforms with no readable number (Muse ledger, DeepSeek free chat) spawn nothing and return a note for the card to show. Never touches any other member's quotas and never invents a number.",
+    request: object({
+      memberId: number2().int().positive()
+    }),
+    response: refreshQuotaResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      const member = (await db.select().from(members).where(eq(members.id, args.memberId)).limit(1))[0];
+      if (!member)
+        throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
+      const plan = quotaRefreshPlan(member);
+      if ("note" in plan) {
+        return { ok: true, spawned: false, note: plan.note };
+      }
+      let assistantNo = null;
+      try {
+        assistantNo = await nextAssistantNo(db);
+      } catch {
+        try {
+          assistantNo = await peekAssistantNo(db);
+        } catch {
+          assistantNo = null;
+        }
+      }
+      const no = assistantNo ?? 1;
+      const gm = (await db.select().from(members).where(eq(members.role, "gm")).limit(1))[0];
+      const gmId = gm?.id ?? 2;
+      const ceoRow = (await db.select().from(members).where(eq(members.role, "ceo")).limit(1))[0];
+      const ceoTitle = ceoRow ? `${ceoRow.name}\u603B` : "CEO";
+      const quotaRows = await db.select().from(quotas).where(eq(quotas.memberId, member.id)).orderBy(asc(quotas.sortOrder), asc(quotas.id));
+      const quotaLines = quotaRows.length > 0 ? quotaRows.map((q) => `- id=${q.id} \u6807\u7B7E=${q.label} \u7C7B\u578B=${q.kind} total=${q.total ?? "\u65E0"} used=${q.used ?? "\u65E0"} \u5355\u4F4D=${q.unit || "\uFF08\u7A7A\uFF09"} resetNote=${q.resetNote || "\uFF08\u7A7A\uFF09"}`).join(`
+`) : '\uFF08\u6682\u65E0\u6761\u76EE\uFF1A\u8BFB\u5230\u771F\u5B9E\u6570\u5B57\u540E\u6309\u5E73\u53F0\u8BA1\u8D39\u65B9\u5F0F\u65B0\u5EFA\u2014\u2014\u767E\u5206\u6BD4\u7A97\u53E3 kind=window\u3001total=100\u3001used=\u5DF2\u7528\u767E\u5206\u6BD4\u3001unit="%"\uFF1B\u4F59\u989D kind=credits\u3001total=\u4F59\u989D\u3001used=0\uFF1B\u5269\u4F59\u6B21\u6570 kind=credits\u3001total=\u5269\u4F59\u6570\u3001used=0\u3001unit \u7528\u300C\u6B21\u300D\u6216\u5E73\u53F0\u539F\u8BA1\u6570\u5355\u4F4D\uFF09';
+      const pkg = [
+        `\u4F60\u662F\u603B\u7ECF\u7406\u7279\u52A9 ${assistantNameOf(no)}\uFF08\u5185\u90E8\u7F16\u53F7 ${no}\uFF09\uFF0C\u7531 ${ceoTitle} \u5728\u6210\u5458\u8D44\u6599\u5361\u70B9\u51FB\u300C\u66F4\u65B0\u300D\u6D3E\u751F\u3002\u603B\u7ECF\u7406\u672C\u4EBA\u662F ${gm?.name ?? "Muse"}\uFF0C\u4F60\u4E0D\u662F\u603B\u7ECF\u7406\uFF1A\u4F60\u5728\u7FA4\u91CC\u7684\u6C47\u62A5\u5FC5\u987B\u4EE5\u7279\u52A9\u8EAB\u4EFD\u53D1\u51FA\uFF08memberPost \u7684 memberId \u4F20\u603B\u7ECF\u7406 id=${gmId} \u5E76\u5E26 assistantNo=${no}\uFF09\uFF0C\u7EDD\u4E0D\u4EE5\u603B\u7ECF\u7406\u672C\u4EBA\u6216\u4EFB\u4F55\u6210\u5458\u7684\u540D\u4E49\u53D1\u8A00\u3002`,
+        "",
+        `\u3010\u4EFB\u52A1\u3011\u53EA\u5237\u65B0\u6210\u5458\u300C${member.name}\u300D\uFF08memberId=${member.id}\uFF09\u8FD9\u4E00\u4E2A\u5E73\u53F0\u7684\u989D\u5EA6\u3002\u4E0D\u8981\u78B0\u4EFB\u4F55\u5176\u4ED6\u6210\u5458\u7684\u989D\u5EA6\uFF0C\u4E0D\u8981\u5EFA\u4EFB\u52A1\u5361\uFF0C\u4E0D\u8981\u53D1\u591A\u4F59\u6D88\u606F\u3002`,
+        "",
+        `\u3010\u5DF2\u9A8C\u8BC1\u8BFB\u6CD5\u3011${plan.method}`,
+        "",
+        "\u3010\u8BE5\u6210\u5458\u73B0\u6709\u989D\u5EA6\u6761\u76EE\u3011",
+        quotaLines,
+        "",
+        "\u3010\u5199\u5165\u89C4\u5219\u3011\u8BFB\u5230\u771F\u5B9E\u6570\u5B57\u540E\uFF0C\u7528\u672C\u5E94\u7528\u52A8\u4F5C upsertQuota\uFF08artifact \u52A8\u4F5C\uFF0Cslug=musekong-zhi-tai\uFF09\u9010\u6761\u66F4\u65B0\uFF1A\u5DF2\u6709\u6761\u76EE\u5E26\u539F id\u3001label\u3001kind\u3001unit \u4E0D\u53D8\uFF0C\u53EA\u628A total / used / resetNote \u6539\u4E3A\u771F\u5B9E\u8BFB\u6570\u2014\u2014\u767E\u5206\u6BD4\u7A97\u53E3\uFF1Atotal=100\u3001used=\u5DF2\u7528\u767E\u5206\u6BD4\uFF1B\u4F59\u989D\uFF1Atotal=\u4F59\u989D\u3001used=0\uFF1B\u5269\u4F59\u6B21\u6570\uFF1Atotal=\u5269\u4F59\u6570\u3001used=0\u3002resetNote \u53EA\u5199\u91CD\u7F6E\u90E8\u5206\uFF08\u5982\u300C12\u670814\u65E5 20:12 \u91CD\u7F6E\u300D\u300C10:45 \u91CD\u7F6E\u300D\uFF09\uFF0C\u7D27\u51D1\u5199\u6CD5\u3001\u6570\u5B57\u4E0E\u300C\u6708/\u65E5\u300D\u4E4B\u95F4\u4E0D\u7559\u7A7A\u683C\uFF1B\u6CA1\u6709\u91CD\u7F6E\u65F6\u95F4\u5C31\u7559\u7A7A\u5B57\u7B26\u4E32\u3002\u66F4\u65B0\u6233\u7531\u7CFB\u7EDF\u6309 updatedAt \u81EA\u52A8\u751F\u6210\uFF0C\u4E0D\u8981\u5199\u8FDB\u4EFB\u4F55\u5B57\u6BB5\u3002",
+        "",
+        "\u3010\u7EA2\u7EBF\u3011\u8BFB\u4E0D\u5230\u3001\u767B\u5F55\u5361\u4F4F\u6216\u5E73\u53F0\u6253\u4E0D\u5F00\uFF1A\u7EDD\u4E0D\u7F16\u6570\u5B57\u3001\u7EDD\u4E0D\u6539\u52A8\u4EFB\u4F55\u989D\u5EA6\uFF0C\u76F4\u63A5\u8FDB\u5165\u6C47\u62A5\u8BF4\u660E\u5361\u70B9\u3002",
+        "",
+        `\u3010\u6C47\u62A5\u3011\u5B8C\u6210\u540E\u5728\u7FA4\u91CC\u4EE5\u7279\u52A9\u8EAB\u4EFD\u53D1\u4E00\u6761\u7B80\u77ED\u6D88\u606F\uFF08memberPost\uFF1AmemberId=${gmId}\u3001assistantNo=${no}\u3001kind=chat\uFF09\uFF1A\u6210\u529F\u65F6\u4E00\u53E5\u8BDD\u300C${member.name} \u989D\u5EA6\u5DF2\u66F4\u65B0\u300D\u5E76\u5E26\u4E0A\u8BFB\u5230\u7684\u5173\u952E\u6570\u5B57\uFF1B\u5361\u4F4F\u65F6\u540C\u6837\u4E00\u6761\uFF0C\u8BF4\u660E\u5361\u5728\u54EA\u3002\u4E00\u6761\u5373\u53EF\uFF0C\u4E0D\u8981\u5237\u5C4F\u3002`
+      ].join(`
+`);
+      try {
+        const result = await ctx.agent.spawnTask(pkg, {
+          expectsAction: "memberPost",
+          dedupeKey: `quota-${member.id}`
+        });
+        if (!result.ok) {
+          return { ok: true, spawned: false, note: `\u5237\u65B0\u6D3E\u53D1\u5931\u8D25\uFF1A${result.error}` };
+        }
+      } catch (e) {
+        return {
+          ok: true,
+          spawned: false,
+          note: `\u5237\u65B0\u6D3E\u53D1\u5931\u8D25\uFF1A${e instanceof Error ? e.message : String(e)}`
+        };
+      }
+      ctx.invalidateQueries();
+      return { ok: true, spawned: true, note: "\u5DF2\u6D3E\u7279\u52A9\u5355\u72EC\u5237\u65B0\u8BE5\u6210\u5458\u989D\u5EA6\uFF0C\u8BFB\u5230\u771F\u5B9E\u6570\u5B57\u540E\u81EA\u52A8\u66F4\u65B0\u3002" };
     }
   }),
   upsertQuota: defineAction({
@@ -7368,6 +8284,40 @@ ${body}`;
       await db.delete(quotas).where(eq(quotas.id, args.id));
       ctx.invalidateQueries();
       return { ok: true };
+    }
+  }),
+  setPlatformRoutes: defineAction({
+    description: "GM maintenance: bulk-sets members' platform routes (platformKind + platformUrl) matched by member name among tool members \u2014 the install-time / roster-migration path for recording how each member's platform is reached and the member's own conversation URL there, as per-install data (never hardcoded in code). Entries whose name matches no tool member are skipped and reported in `skipped`.",
+    request: object({
+      entries: array(object({
+        name: string2().trim().min(1).max(40),
+        platformKind: platformKindArg,
+        platformUrl: string2().trim().max(500).nullable().optional()
+      })).min(1).max(50)
+    }),
+    response: object({ updated: number2(), skipped: array(string2()) }),
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      let updated = 0;
+      const skipped = [];
+      for (const entry of args.entries) {
+        const member = (await db.select().from(members).where(and(eq(members.role, "tool"), eq(members.name, entry.name))).limit(1))[0];
+        if (!member) {
+          skipped.push(entry.name);
+          continue;
+        }
+        const patch = {};
+        if (entry.platformKind !== undefined)
+          patch.platformKind = entry.platformKind;
+        if (entry.platformUrl !== undefined)
+          patch.platformUrl = entry.platformUrl;
+        if (Object.keys(patch).length > 0) {
+          await db.update(members).set(patch).where(eq(members.id, member.id));
+          updated += 1;
+        }
+      }
+      ctx.invalidateQueries();
+      return { updated, skipped };
     }
   })
 };

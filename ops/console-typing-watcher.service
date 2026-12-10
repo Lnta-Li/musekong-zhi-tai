@@ -1,11 +1,16 @@
+# Muse console typing-signal watcher (systemd user service).
+# Setup: replace <APP_DIR> with this artifact's directory (the folder
+# that contains app.db) in the Python watcher's DB_PATH, copy
+# console-typing-watcher.py to ~/hooks/scripts/, replace <HOME> below
+# with the user's home directory, then enable the service.
 [Unit]
-Description=Muse console typing-signal watcher (fires the in-group typing presence signal within ~2s of a new CEO message)
+Description=Muse console typing-signal watcher (inotify instant detection; fallback lighter for CEO messages, sendMessage lights synchronously)
 After=default.target
 
 [Service]
 Type=simple
-ExecStart=/home/hatch/hooks/scripts/console-typing-watcher.sh
-WorkingDirectory=/home/hatch
+ExecStart=/usr/bin/python3 <HOME>/hooks/scripts/console-typing-watcher.py
+WorkingDirectory=<HOME>
 Restart=always
 RestartSec=2
 TimeoutStopSec=5
