@@ -31,6 +31,7 @@ CircleCheck,
 CircleHelp,
 Coins,
 Copy,
+Download,
 Eye,
 FileText,
 ImagePlus,
@@ -396,6 +397,251 @@ function useLongPress(onLongPress: (clientX: number, clientY: number) => void) {
   };
 
   return { handlers, consumeLongPressClick };
+}
+
+/* --------------------- viewer image long-press menu ---------------------- */
+// In the media viewer — which always shows the complete original, both
+// for a plain image tap and for the 「查看原图」 entry — a ~500ms press
+// opens the app's context menu at the press point, carrying the
+// 「下载图片」 item (see MediaViewer). Gesture arbitration: moving more
+// than the tolerance cancels the press (a pan or scroll wins), a
+// second finger cancels it outright (pinch zoom wins), and once the
+// press has fired, the click the finger lift leaves behind is
+// swallowed so it cannot also close the viewer or trigger anything
+// underneath. Desktop mice keep their existing behaviour (the native
+// right-click menu is untouched); the press is touch-driven, with the
+// same phone-width mouse simulation the context-menu long press
+// allows.
+function useViewerImageLongPress(onFire: (x: number, y: number) => void) {
+  const timerRef = useRef<number | null>(null);
+  const startRef = useRef<{ x: number; y: number } | null>(null);
+  const pointersRef = useRef(new Set<number>());
+  const firedAtRef = useRef(0);
+  const callbackRef = useRef(onFire);
+  callbackRef.current = onFire;
+
+  const cancel = useCallback(() => {
+    if (timerRef.current != null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    startRef.current = null;
+  }, []);
+
+  useEffect(() => cancel, [cancel]);
+
+  const start = useCallback((x: number, y: number, pointerType: string) => {
+    if (
+      pointerType === "mouse" &&
+      typeof window !== "undefined" &&
+      window.innerWidth >= 1024
+    ) {
+      return;
+    }
+    if (timerRef.current != null) return;
+    startRef.current = { x, y };
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      const s = startRef.current;
+      startRef.current = null;
+      if (!s) return;
+      firedAtRef.current = Date.now();
+      try {
+        window.getSelection()?.removeAllRanges();
+      } catch {
+        /* selection cleanup is best-effort */
+      }
+      try {
+        navigator.vibrate?.(10);
+      } catch {
+        /* haptics are best-effort */
+      }
+      callbackRef.current(s.x, s.y);
+    }, LONG_PRESS_MS);
+  }, []);
+
+  const move = useCallback(
+    (x: number, y: number) => {
+      const s = startRef.current;
+      if (!s || timerRef.current == null) return;
+      if (Math.hypot(x - s.x, y - s.y) > LONG_PRESS_TOLERANCE) cancel();
+    },
+    [cancel],
+  );
+
+  const pressHandlers = {
+    onPointerDown: (e: RPointerEvent) => {
+      pointersRef.current.add(e.pointerId);
+      // A second finger means a pinch: the zoom gesture wins outright.
+      if (pointersRef.current.size > 1) {
+        cancel();
+        return;
+      }
+      start(e.clientX, e.clientY, e.pointerType);
+    },
+    onPointerMove: (e: RPointerEvent) => {
+      move(e.clientX, e.clientY);
+    },
+    onPointerUp: (e: RPointerEvent) => {
+      pointersRef.current.delete(e.pointerId);
+      cancel();
+    },
+    onPointerCancel: (e: RPointerEvent) => {
+      pointersRef.current.delete(e.pointerId);
+      cancel();
+    },
+    onPointerLeave: (e: RPointerEvent) => {
+      pointersRef.current.delete(e.pointerId);
+      cancel();
+    },
+    onTouchStart: (e: RTouchEvent) => {
+      if (e.touches.length > 1) {
+        cancel();
+        return;
+      }
+      const t = e.touches[0];
+      if (t) start(t.clientX, t.clientY, "touch");
+    },
+    onTouchMove: (e: RTouchEvent) => {
+      if (e.touches.length > 1) {
+        cancel();
+        return;
+      }
+      const t = e.touches[0];
+      if (t) move(t.clientX, t.clientY);
+    },
+    onTouchEnd: () => cancel(),
+    onTouchCancel: () => cancel(),
+  };
+
+  // Capture-phase click guard for the whole viewer: when the long
+  // press just fired, swallow the click the finger lift produces
+  // before it can reach the close button or anything else.
+  const guardClickCapture = (e: React.MouseEvent) => {
+    if (firedAtRef.current !== 0 && Date.now() - firedAtRef.current < 500) {
+      e.preventDefault();
+      e.stopPropagation();
+      firedAtRef.current = 0;
+    }
+  };
+
+  return { pressHandlers, guardClickCapture };
+}
+
+// Saves the viewer's original image through the browser's own save
+// capability. An a[download] click alone does not actually save on
+// mobile browsers (iOS Safari ignores it), so the primary path is the
+// Web Share API with a File: the system share sheet offers the native
+// 「保存图像 / 存储到相册」 entry. navigator.share must be invoked from
+// inside the user-gesture task, so MediaViewer prefetches the File
+// when the viewer opens and the menu item's onSelect (which runs
+// synchronously in the menu button's click handler) hands that ready
+// File straight to shareImageFile — no await sits between the tap and
+// the share call. Fallbacks, in order: a[download] on the File's
+// object URL (the desktop path), then opening the original's direct
+// URL. Every outcome is reported honestly through onNotify — a
+// cancelled share sheet stays silent, and a failure says so.
+type FileShareNavigator = Navigator & {
+  canShare?: (data: { files: File[] }) => boolean;
+  share?: (data: { files: File[] }) => Promise<void>;
+};
+
+async function fetchImageFile(media: Media): Promise<File | null> {
+  if (!media.url) return null;
+  try {
+    const res = await fetch(media.url);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    return new File([blob], media.name || "image", {
+      type: blob.type || media.mime || "image/png",
+    });
+  } catch {
+    return null;
+  }
+}
+
+function canShareImageFile(file: File): boolean {
+  const nav = navigator as FileShareNavigator;
+  try {
+    return (
+      typeof nav.canShare === "function" &&
+      typeof nav.share === "function" &&
+      nav.canShare({ files: [file] })
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Invokes the system share sheet for the image file. Returns true when
+// the sheet was invoked; a non-abort failure falls back to a plain
+// download of the same File.
+function shareImageFile(
+  file: File,
+  onNotify?: (text: string) => void,
+): boolean {
+  if (!canShareImageFile(file)) return false;
+  const nav = navigator as FileShareNavigator;
+  void nav.share!({ files: [file] }).then(
+    () => onNotify?.("已保存"),
+    (err: unknown) => {
+      // The user dismissed the sheet — not a failure, stay silent.
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      downloadImageFile(file, onNotify);
+    },
+  );
+  return true;
+}
+
+// a[download] hand-off for a ready File (desktop path, and the
+// fallback when file sharing is unavailable or itself fails).
+function downloadImageFile(file: File, onNotify?: (text: string) => void) {
+  try {
+    const objectUrl = URL.createObjectURL(file);
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = file.name || "image";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 4000);
+    onNotify?.("已开始下载");
+  } catch {
+    onNotify?.("保存失败，请重试");
+  }
+}
+
+// The 「下载图片」 menu item's action. With the prefetched File ready,
+// the share sheet is invoked synchronously inside the click task,
+// keeping the gesture chain the Web Share API requires; if the fetch
+// is somehow still in flight, it is awaited first (a same-origin fetch
+// lands well inside the browser's transient-activation window).
+function saveOriginalImage(
+  media: Media,
+  readyFile: File | null,
+  pendingFile: Promise<File | null> | null,
+  onNotify?: (text: string) => void,
+) {
+  if (readyFile) {
+    if (shareImageFile(readyFile, onNotify)) return;
+    downloadImageFile(readyFile, onNotify);
+    return;
+  }
+  void (async () => {
+    const file =
+      (pendingFile ? await pendingFile : null) ?? (await fetchImageFile(media));
+    if (!file) {
+      if (media.url) {
+        window.open(media.url, "_blank", "noopener,noreferrer");
+        onNotify?.("已打开原图");
+      } else {
+        onNotify?.("保存失败，请重试");
+      }
+      return;
+    }
+    if (shareImageFile(file, onNotify)) return;
+    downloadImageFile(file, onNotify);
+  })();
 }
 
 /* --------------------------------- avatar --------------------------------- */
@@ -1731,12 +1977,88 @@ function MessageRow({
 function MediaViewer({
   media,
   onClose,
+  onNotify,
   closing = false,
 }: {
   media: Media;
   onClose: () => void;
+  onNotify?: (text: string) => void;
   closing?: boolean;
 }) {
+  // Prefetch the original as a File the moment the viewer opens an
+  // image, so the 「下载图片」 menu item can hand it to the system
+  // share sheet synchronously inside its click — the gesture chain
+  // the Web Share API requires (see saveOriginalImage).
+  const fileRef = useRef<File | null>(null);
+  const filePromiseRef = useRef<Promise<File | null> | null>(null);
+  useEffect(() => {
+    fileRef.current = null;
+    filePromiseRef.current = null;
+    if (media.kind !== "image" || !media.url) return;
+    const pending = fetchImageFile(media);
+    filePromiseRef.current = pending;
+    void pending.then((file) => {
+      if (filePromiseRef.current === pending) fileRef.current = file;
+    });
+  }, [media]);
+
+  // The viewer's own context menu (the same ContextMenu component and
+  // styling as the message/member menus), carrying the single
+  // 「下载图片」 item. It is rendered inside the viewer's stacking
+  // context so it sits above the viewer's backdrop, and it closes
+  // through the same ~200ms fade as every other menu. Desktop
+  // right-click keeps the native browser menu — no app menu is forced
+  // there.
+  const [imgMenu, setImgMenu] = useState<MenuState>(null);
+  const [imgMenuClosing, setImgMenuClosing] = useState(false);
+  const imgMenuTimerRef = useRef<number | null>(null);
+  const closeImgMenu = useCallback(() => {
+    setImgMenuClosing(true);
+    if (imgMenuTimerRef.current != null) {
+      window.clearTimeout(imgMenuTimerRef.current);
+    }
+    imgMenuTimerRef.current = window.setTimeout(() => {
+      setImgMenu(null);
+      setImgMenuClosing(false);
+    }, 200);
+  }, []);
+  useEffect(
+    () => () => {
+      if (imgMenuTimerRef.current != null) {
+        window.clearTimeout(imgMenuTimerRef.current);
+      }
+    },
+    [],
+  );
+  const openImgMenu = useCallback(
+    (x: number, y: number) => {
+      if (imgMenuTimerRef.current != null) {
+        window.clearTimeout(imgMenuTimerRef.current);
+      }
+      setImgMenuClosing(false);
+      setImgMenu({
+        x,
+        y,
+        items: [
+          {
+            label: "下载图片",
+            icon: <Download size={16} />,
+            onSelect: () =>
+              saveOriginalImage(
+                media,
+                fileRef.current,
+                filePromiseRef.current,
+                onNotify,
+              ),
+          },
+        ],
+      });
+    },
+    [media, onNotify],
+  );
+  // Long-pressing the image (~500ms) opens that menu at the press
+  // point; see useViewerImageLongPress for the gesture rules.
+  const imageLongPress = useViewerImageLongPress(openImgMenu);
   return (
     <div className="fixed inset-0 z-[80] flex items-center justify-center p-4">
       <button
@@ -1748,6 +2070,7 @@ function MediaViewer({
       />
       <div
         className={`${closing ? "viewer-out" : "viewer-in"} relative flex max-h-[92dvh] w-full max-w-3xl flex-col items-center`}
+        onClickCapture={imageLongPress.guardClickCapture}
       >
         <button
           type="button"
@@ -1762,7 +2085,19 @@ function MediaViewer({
           <img
             src={media.url}
             alt={media.name}
-            className="max-h-[86dvh] w-auto max-w-full rounded-xl object-contain"
+            draggable={false}
+            className="long-press-target max-h-[86dvh] w-auto max-w-full select-none rounded-xl object-contain"
+            style={{ WebkitTouchCallout: "none" }}
+            {...imageLongPress.pressHandlers}
+            onContextMenu={(e) => {
+              // Touch devices get no system callout/menu here — the
+              // long press opens the app's own menu instead. A fine
+              // pointer (desktop mouse) keeps its usual right-click
+              // menu.
+              if (window.matchMedia("(pointer: coarse)").matches) {
+                e.preventDefault();
+              }
+            }}
           />
         )}
         {media.kind === "video" && media.url && (
@@ -1808,6 +2143,9 @@ function MediaViewer({
           <p className="mt-3 max-w-full truncate text-xs text-white/70">{media.name}</p>
         )}
       </div>
+      {imgMenu && (
+        <ContextMenu menu={imgMenu} onClose={closeImgMenu} closing={imgMenuClosing} />
+      )}
     </div>
   );
 }
@@ -3087,6 +3425,49 @@ export function App() {
   // the same 160px threshold; returning within it clears the count.
   const [unreadPillCount, setUnreadPillCount] = useState(0);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
+  /* ---------------- own-send hold & confirm matching -------------------
+     Two guards keep a message the CEO just sent from ever being drawn
+     twice (the reported flicker: the bubble showed, vanished, then
+     played its entrance over again):
+     · pendingSendRef lists the optimistic rows of in-flight sends
+       (temp id + body + media name, in send order). When a state
+       refetch lands the confirmed rows BEFORE the send's own response
+       is processed (the change-stamp poll races the send), the reveal
+       effect matches them against this list and pins each real id to
+       its temp row key at once — the row keeps the identity it
+       already entered with, so nothing remounts and the entrance
+       cannot replay.
+     · heldOwnRef holds the temp ids of sends made while the reader
+       was scrolled up into history: those rows stay unrendered while
+       the view first glides back to the bottom, and release — with
+       their one entrance animation — only once the bottom is reached
+       (releaseHeldOwn; a timer is the fallback). A release that finds
+       the reader has taken the view back over lands them settled,
+       under the same no-animation rule as any off-screen arrival. */
+  const pendingSendRef = useRef<{ tempId: number; body: string; mediaName: string }[]>([]);
+  const heldOwnRef = useRef(new Set<number>());
+  const heldTimerRef = useRef<number | null>(null);
+  const releaseHeldOwn = useCallback(() => {
+    if (heldTimerRef.current != null) {
+      window.clearTimeout(heldTimerRef.current);
+      heldTimerRef.current = null;
+    }
+    if (heldOwnRef.current.size === 0) return;
+    const ids = [...heldOwnRef.current];
+    heldOwnRef.current.clear();
+    // Released while following (the normal case: the glide back to
+    // the bottom completed) the rows play their entrance as they
+    // land; released into a view the reader has taken back over, they
+    // land settled like any off-screen arrival (task 66).
+    if (!followingRef.current) {
+      for (const id of ids) noAnimateKeysRef.current.add(id);
+    }
+    setRevealedIds((prev) => {
+      const copy = new Set(prev);
+      for (const id of ids) copy.add(id);
+      return copy;
+    });
+  }, []);
   // Every programmatic scroll goes through here: it opens the window
   // during which scroll events must not move the follow state (the
   // animation is still travelling; its transient distances say nothing
@@ -3113,7 +3494,16 @@ export function App() {
     if (Date.now() >= programmaticScrollUntilRef.current) {
       followingRef.current = !away;
     }
-  }, []);
+    // A held own-send releases the moment the glide back to the
+    // bottom lands: the rows then enter with their animation inside
+    // the follow positioning, exactly like a followed arrival.
+    if (
+      heldOwnRef.current.size > 0 &&
+      el.scrollHeight - el.scrollTop - el.clientHeight <= 24
+    ) {
+      releaseHeldOwn();
+    }
+  }, [releaseHeldOwn]);
   const jumpToLatest = useCallback(() => {
     const el = scrollRef.current;
     if (el) {
@@ -3374,8 +3764,17 @@ export function App() {
   // had not arrived yet. Until the reveal state is initialized (the
   // first data render), the full list shows, so first paint and the
   // initial scroll-to-bottom see the real history.
+  // Visibility follows the row's stable identity, not the raw message
+  // id: a confirmed own message counts as revealed when its temp row
+  // key is revealed (and vice versa), so the optimistic → confirmed
+  // swap can never drop the row out of the stream for a frame — the
+  // gap that made a sent bubble vanish and then re-enter.
   const visibleMessages = data
-    ? (revealInitRef.current ? data.messages.filter((m) => revealedIds.has(m.id)) : data.messages)
+    ? (revealInitRef.current
+        ? data.messages.filter(
+            (m) => revealedIds.has(m.id) || revealedIds.has(rowKeyByIdRef.current.get(m.id) ?? m.id),
+          )
+        : data.messages)
     : [];
 
   /* ---------------------------- @ mention picker ---------------------------- */
@@ -3515,6 +3914,15 @@ export function App() {
         const pushTemp = (row: Omit<Message, "id" | "createdAt">) => {
           tempSeqRef.current -= 1;
           tempIds.push(tempSeqRef.current);
+          // Remember what this optimistic row carries (in send order)
+          // so a state refetch that lands its confirmed row before
+          // this send's response is processed can be matched back to
+          // the temp id — see the reveal effect's confirm matching.
+          pendingSendRef.current.push({
+            tempId: tempSeqRef.current,
+            body: row.body,
+            mediaName: row.media?.name ?? "",
+          });
           optimistic.push({
             ...row,
             id: tempSeqRef.current,
@@ -3560,9 +3968,37 @@ export function App() {
           const tempId = context.tempIds[i];
           if (tempId != null) rowKeyByIdRef.current.set(realId, tempId);
         });
+        // Pre-reveal the confirmed ids in the same breath: the
+        // refetch that onSettled triggers then renders them already
+        // revealed under their temp keys, so a sent row never leaves
+        // the stream for a frame between the optimistic and confirmed
+        // data — the vanish half of the flicker. A held send (the
+        // reader was up in history) is the exception: its rows stay
+        // unrevealed until the hold releases, and its descriptors stay
+        // in pendingSendRef so a racing refetch can still match them.
+        const revealNow: number[] = [];
+        result.messageIds.forEach((realId, i) => {
+          const tempId = context.tempIds[i];
+          if (tempId == null || heldOwnRef.current.has(tempId)) return;
+          pendingSendRef.current = pendingSendRef.current.filter((d) => d.tempId !== tempId);
+          revealNow.push(realId);
+        });
+        if (revealNow.length > 0) {
+          setRevealedIds((prev) => {
+            const copy = new Set(prev);
+            for (const id of revealNow) copy.add(id);
+            return copy;
+          });
+        }
       }
     },
     onError: (e, _vars, context) => {
+      if (context?.tempIds) {
+        for (const t of context.tempIds) heldOwnRef.current.delete(t);
+        pendingSendRef.current = pendingSendRef.current.filter(
+          (d) => !context.tempIds.includes(d.tempId),
+        );
+      }
       if (context?.prev) queryClient.setQueryData(["state"], context.prev);
       setSendError(e instanceof Error ? e.message : "发送失败，请重试");
     },
@@ -3652,20 +4088,80 @@ export function App() {
       return;
     }
     const queuedIds = new Set(revealQueueRef.current);
-    const fresh = data.messages.filter((m) => !revealedIds.has(m.id) && !queuedIds.has(m.id));
-    if (fresh.length === 0) return;
-    const immediateIds = new Set(
-      fresh
-        .filter((m) => (ceo != null && m.senderId === ceo.id) || rowKeyByIdRef.current.has(m.id))
-        .map((m) => m.id),
+    // "Fresh" is judged by the row's stable identity too: a confirmed
+    // own message whose temp row key is already revealed (or held) is
+    // not a new arrival and must never be processed a second time.
+    const fresh = data.messages.filter(
+      (m) =>
+        !revealedIds.has(m.id) &&
+        !revealedIds.has(rowKeyByIdRef.current.get(m.id) ?? m.id) &&
+        !queuedIds.has(m.id),
     );
-    const queued = fresh.filter((m) => !immediateIds.has(m.id));
+    if (fresh.length === 0) return;
+    // Confirm matching: a refetch can land the confirmed rows of a
+    // send whose own response this client has not processed yet (the
+    // change-stamp poll races the send POST). Those rows are not new
+    // arrivals — match them against the in-flight sends' optimistic
+    // descriptors (same body / media name, first match in send order)
+    // and pin each real id to its temp row key right away, so the row
+    // renders under the identity that already entered (or is held)
+    // instead of mounting as a stranger and replaying its entrance.
+    if (ceo != null && pendingSendRef.current.length > 0) {
+      for (const m of fresh) {
+        if (m.id < 0 || m.senderId !== ceo.id) continue;
+        const idx = pendingSendRef.current.findIndex(
+          (d) => d.body === m.body && d.mediaName === (m.media?.name ?? ""),
+        );
+        if (idx < 0) continue;
+        const [matched] = pendingSendRef.current.splice(idx, 1);
+        if (matched) rowKeyByIdRef.current.set(m.id, matched.tempId);
+      }
+    }
+    const freshRest = fresh.filter((m) => {
+      const key = rowKeyByIdRef.current.get(m.id) ?? m.id;
+      if (key === m.id) return true;
+      // Matched above: already revealed under its temp key — done.
+      // Held under its temp key — stays unrendered until the release.
+      if (heldOwnRef.current.has(key)) return false;
+      return !revealedIds.has(key);
+    });
+    const heldNow: number[] = [];
+    const immediateIds = new Set<number>();
+    for (const m of freshRest) {
+      const isCeoMsg = ceo != null && m.senderId === ceo.id;
+      if (!isCeoMsg && !rowKeyByIdRef.current.has(m.id)) continue;
+      // A send made while the reader was up in history does not pop
+      // in off screen: its optimistic rows are held back (below)
+      // while the view glides to the bottom, then released with
+      // their entrance. Sending re-enters follow mode, as it always
+      // has — the glide below is that re-entry, sequenced BEFORE the
+      // rows instead of together with them.
+      if (isCeoMsg && m.id < 0 && !followingRef.current) heldNow.push(m.id);
+      else immediateIds.add(m.id);
+    }
+    const queued = freshRest.filter((m) => !immediateIds.has(m.id) && !heldNow.includes(m.id));
     if (immediateIds.size > 0) {
       setRevealedIds((prev) => {
         const copy = new Set(prev);
         for (const id of immediateIds) copy.add(id);
         return copy;
       });
+    }
+    if (heldNow.length > 0) {
+      for (const id of heldNow) heldOwnRef.current.add(id);
+      followingRef.current = true;
+      const el = scrollRef.current;
+      if (el) programmaticScroll(el, el.scrollHeight, "smooth");
+      // Fallback: if the glide never reports a bottom landing (a
+      // gesture took the view over mid-flight), release anyway — the
+      // release itself decides animate vs. settled by the follow
+      // state it finds.
+      if (heldTimerRef.current == null) {
+        heldTimerRef.current = window.setTimeout(() => {
+          heldTimerRef.current = null;
+          releaseHeldOwn();
+        }, 1200);
+      }
     }
     if (queued.length === 0) return;
     // Follow batch (task 69): a wave that arrives while the reader is
@@ -3699,11 +4195,12 @@ export function App() {
     }
     for (const m of queued) revealQueueRef.current.push(m.id);
     drainRevealQueue();
-  }, [data, ceo, revealedIds, drainRevealQueue]);
+  }, [data, ceo, revealedIds, drainRevealQueue, programmaticScroll, releaseHeldOwn]);
 
-  // Stop a pending reveal timer with the component.
+  // Stop pending reveal / hold timers with the component.
   useEffect(() => () => {
     if (revealTimerRef.current != null) window.clearTimeout(revealTimerRef.current);
+    if (heldTimerRef.current != null) window.clearTimeout(heldTimerRef.current);
   }, []);
 
   // Receive sound: a genuinely new latest message from someone else.
@@ -4733,7 +5230,12 @@ export function App() {
         />
       )}
       {viewer && (
-        <MediaViewer media={viewer} onClose={closeViewer} closing={closingOverlays.has("viewer")} />
+        <MediaViewer
+          media={viewer}
+          onClose={closeViewer}
+          onNotify={showToast}
+          closing={closingOverlays.has("viewer")}
+        />
       )}
       {liveMember && (
         <MemberSheet
