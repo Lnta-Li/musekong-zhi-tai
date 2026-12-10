@@ -5323,6 +5323,9 @@ function inArray(column, values) {
   }
   return sql`${column} in ${bindIfParam(values, column)}`;
 }
+function isNotNull(value) {
+  return sql`${value} is not null`;
+}
 
 // ../node_modules/drizzle-orm/sql/expressions/select.js
 function asc(column) {
@@ -6551,7 +6554,7 @@ var messageOut = object({
 var commandOut = object({
   token: string2(),
   name: string2(),
-  kind: _enum(["chat", "question", "progress", "result", "blocked"]),
+  kind: _enum(["chat", "question", "progress", "result", "blocked", "noreply"]),
   description: string2()
 });
 var DEFAULT_COMMANDS = [
@@ -6590,8 +6593,28 @@ var DEFAULT_COMMANDS = [
     name: "\u963B\u585E\u8BF4\u660E",
     kind: "blocked",
     description: "\u8BF4\u660E\u5361\u70B9\u4E0E\u6240\u9700\u534F\u52A9\uFF0C\u5173\u8054\u4EFB\u52A1\u968F\u5373\u8F6C\u300C\u5DF2\u963B\u585E\u300D\uFF0C\u603B\u7ECF\u7406\u8D1F\u8D23\u534F\u8C03\u5904\u7406"
+  },
+  {
+    token: "\u3010\u4E0D\u56DE\u590D\u3011",
+    name: "\u4E0D\u56DE\u590D",
+    kind: "noreply",
+    description: "\u4E0D\u5FC5\u56DE\u590D\u6BCF\u6761\u6D88\u606F\uFF1A\u51B3\u5B9A\u4E0D\u56DE\u590D\u67D0\u6761\u6D88\u606F\u65F6\uFF0C\u53EA\u56DE\u3010\u4E0D\u56DE\u590D\u3011\u5373\u53EF\uFF0C\u4E0D\u8981\u9644\u5E26\u5176\u4ED6\u5185\u5BB9\uFF1B\u4E2D\u8F6C\u5B50\u8FDB\u7A0B\u770B\u5230\u3010\u4E0D\u56DE\u590D\u3011\uFF08\u6216\u4EE5\u3010\u4E0D\u56DE\u590D\u3011\u5F00\u5934\u7684\u56DE\u590D\uFF09\u65F6\uFF0C\u4E0D\u628A\u4EFB\u4F55\u5185\u5BB9\u53D1\u8FDB\u7FA4\u91CC\uFF0C\u9759\u9ED8\u7ED3\u675F\u8BE5\u6210\u5458\u7684\u8FD9\u6B21\u4E2D\u8F6C"
   }
 ];
+var COMMAND_GENERAL_RULES = [
+  "\u3010\u53E3\u4EE4\u901A\u7528\u89C4\u5219\u3011",
+  "\u53E3\u4EE4\u5254\u9664\uFF1A\u6240\u6709\u53E3\u4EE4\u5728\u4E2D\u8F6C\u8FDB\u7FA4\u65F6\u4E00\u5F8B\u5254\u9664\uFF0C\u53EA\u5448\u73B0\u53E3\u4EE4\u540E\u9762\u7684\u6B63\u6587\uFF0C\u53E3\u4EE4\u672C\u8EAB\u4E0D\u663E\u793A\u3002\u4F8B\u5982\u6210\u5458\u8F93\u51FA\u300C\u3010\u56DE\u590D\u3011\u597D\u7684\u300D\uFF0C\u7FA4\u91CC\u53EA\u663E\u793A\u300C\u597D\u7684\u300D\u3002\u3010\u53D1\u8A00\u3011\u3010\u56DE\u590D\u3011\u3010\u63D0\u95EE\u3011\u3010\u8FDB\u5EA6\u3011\u3010\u6210\u679C\u3011\u3010\u963B\u585E\u3011\u3010@\u6210\u5458\u540D\u3011\u7B49\u53E3\u4EE4\u4E00\u5F8B\u5982\u6B64\uFF1B\u6B63\u6587\u4E2D\u7684 @\u63D0\u53CA\u4FDD\u7559\u4E3A\u63D0\u53CA\u6570\u636E\uFF0C\u6B63\u6587\u6309\u89C4\u5219\u5448\u73B0\u3002",
+  "\u4E0D\u56DE\u590D\uFF1A\u7FA4\u6210\u5458\u4E0D\u4E00\u5B9A\u975E\u8981\u56DE\u590D\u6BCF\u6761\u6D88\u606F\uFF1B\u51B3\u5B9A\u4E0D\u56DE\u590D\u67D0\u6761\u6D88\u606F\u65F6\uFF0C\u53EA\u56DE\u3010\u4E0D\u56DE\u590D\u3011\u5373\u53EF\u3002\u4E2D\u8F6C\u5B50\u8FDB\u7A0B\u770B\u5230\u6210\u5458\u56DE\u590D\u4E3A\u3010\u4E0D\u56DE\u590D\u3011\uFF08\u6216\u4EE5\u3010\u4E0D\u56DE\u590D\u3011\u5F00\u5934\uFF09\u65F6\uFF0C\u4E0D\u628A\u4EFB\u4F55\u5185\u5BB9\u53D1\u8FDB\u7FA4\u91CC\uFF0C\u9759\u9ED8\u7ED3\u675F\u8BE5\u6210\u5458\u7684\u4E2D\u8F6C\u3002"
+].join(`
+`);
+function renderCommandsText(commands, ceoTitle) {
+  return [
+    ...commands.map((c) => fillCeo(`${c.token} ${c.name}\uFF1A${c.description}`, ceoTitle)),
+    "",
+    COMMAND_GENERAL_RULES
+  ].join(`
+`);
+}
 var DEFAULT_DISCIPLINE = [
   "\u672C\u7FA4\u662F\u56DE\u5408\u5236\u5DE5\u4F5C\u7FA4\uFF0C\u4E0D\u662F\u5373\u65F6\u804A\u5929\uFF1A\u6210\u5458\u7684\u5DE5\u4F5C\u4E0E\u53D1\u8A00\u4EE5\u72B6\u6001\u66F4\u65B0\u7684\u5F62\u5F0F\u9646\u7EED\u51FA\u73B0\uFF1BCEO \u4E0E\u603B\u7ECF\u7406\u4E4B\u95F4\u53EF\u4EE5\u5373\u65F6\u5BF9\u8BDD\u3002",
   "\u603B\u7ECF\u7406\u6BCF\u6B21\u6D3E\u5355\uFF0C\u4F1A\u628A\u7FA4\u804A\u4E0A\u4E0B\u6587\u3001\u8BE5\u6210\u5458\u7684\u5458\u5DE5\u5361\u4E0E\u53E3\u4EE4\u96C6\u6253\u5305\uFF0C\u968F\u5177\u4F53\u53D1\u8A00\u4E00\u8D77\u53D1\u5F80\u6210\u5458\u6240\u5728\u5E73\u53F0\u3002\u7FA4\u91CC\u603B\u7ECF\u7406\u7684\u53D1\u8A00\u5C31\u662F\u53D1\u5F80\u5E73\u53F0\u7684\u539F\u6587\uFF0C\u4E0E\u5E73\u53F0\u4E0A\u7684\u5BF9\u8BDD\u5185\u5BB9\u5B8C\u5168\u4E00\u81F4\uFF0C\u4EC5\u9690\u53BB\u4E0A\u4E0B\u6587\u3001\u5458\u5DE5\u5361\u7B49\u7CFB\u7EDF\u7EA7\u63D0\u793A\u3002",
@@ -6679,8 +6702,10 @@ var stateResponse = object({
   discipline: string2(),
   enterToSend: boolean2(),
   syncAppTasks: boolean2(),
+  showStageBar: boolean2(),
   relayContextCount: number2(),
   autoAcceptHours: number2(),
+  staleCheckSecs: number2(),
   typingSignals: array(typingSignalOut),
   stageEvents: array(stageEventOut),
   assistantAvatarUrl: string2().nullable(),
@@ -6691,6 +6716,9 @@ var relayContextCountSchema = int().positive();
 var AUTO_ACCEPT_SETTING_KEY = "auto_accept_hours";
 var DEFAULT_AUTO_ACCEPT_HOURS = 24;
 var autoAcceptHoursSchema = number2().int().min(0).max(31 * 24);
+var STALE_CHECK_SETTING_KEY = "stale_check_secs";
+var DEFAULT_STALE_CHECK_SECS = 30;
+var staleCheckSecsSchema = union([literal(10), literal(30), literal(60)]);
 function parseMentions(raw) {
   try {
     const parsed = mentionsOut.safeParse(JSON.parse(raw));
@@ -6735,8 +6763,10 @@ async function loadSettings(db) {
   let discipline = DEFAULT_DISCIPLINE;
   let enterToSend = false;
   let syncAppTasks = false;
+  let showStageBar = true;
   let relayContextCount = DEFAULT_RELAY_CONTEXT_COUNT;
   let autoAcceptHours = DEFAULT_AUTO_ACCEPT_HOURS;
+  let staleCheckSecs = DEFAULT_STALE_CHECK_SECS;
   let assistantAvatarBlobKey = null;
   for (const row of rows) {
     if (row.key === "assistant_avatar_blob_key" && row.value.trim()) {
@@ -6761,12 +6791,19 @@ async function loadSettings(db) {
       if (parsed.success)
         autoAcceptHours = parsed.data;
     }
+    if (row.key === STALE_CHECK_SETTING_KEY && row.value.trim()) {
+      const parsed = staleCheckSecsSchema.safeParse(Number(row.value));
+      if (parsed.success)
+        staleCheckSecs = parsed.data;
+    }
     if (row.key === "enter_to_send")
       enterToSend = row.value === "true";
     if (row.key === "sync_app_tasks")
       syncAppTasks = row.value === "true";
+    if (row.key === "show_stage_bar")
+      showStageBar = row.value === "true";
   }
-  return { commands, discipline, enterToSend, syncAppTasks, relayContextCount, autoAcceptHours, assistantAvatarBlobKey };
+  return { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey };
 }
 async function setSetting(db, key, value) {
   await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
@@ -6813,7 +6850,8 @@ async function ensureSeeded(ctx, db) {
     { key: "enter_to_send", value: "false" },
     { key: "sync_app_tasks", value: "false" },
     { key: "relay_context_count", value: String(DEFAULT_RELAY_CONTEXT_COUNT) },
-    { key: AUTO_ACCEPT_SETTING_KEY, value: String(DEFAULT_AUTO_ACCEPT_HOURS) }
+    { key: AUTO_ACCEPT_SETTING_KEY, value: String(DEFAULT_AUTO_ACCEPT_HOURS) },
+    { key: STALE_CHECK_SETTING_KEY, value: String(DEFAULT_STALE_CHECK_SECS) }
   ];
   for (const row of defaults) {
     await db.insert(settings).values(row).onConflictDoNothing();
@@ -6867,6 +6905,53 @@ async function sweepAutoAccept(db) {
   }
   return flipped;
 }
+async function sweepUnresponsiveAssistants(db) {
+  const now = Date.now();
+  const staleBefore = new Date(now - 3 * 60000);
+  const floor = new Date(now - 2 * 3600000);
+  const ceo = (await db.select().from(members).where(eq(members.role, "ceo")).limit(1))[0];
+  if (!ceo)
+    return;
+  const candidates = await db.select().from(messages).where(and(eq(messages.senderId, ceo.id), lte(messages.createdAt, staleBefore), gt(messages.createdAt, floor))).orderBy(desc(messages.id)).limit(50);
+  if (candidates.length === 0)
+    return;
+  const staged = await db.select({ messageId: stageEvents.messageId }).from(stageEvents).where(inArray(stageEvents.messageId, candidates.map((m) => m.id)));
+  const stagedIds = new Set(staged.map((s) => s.messageId));
+  for (const m of candidates) {
+    if (stagedIds.has(m.id))
+      continue;
+    let isAnchor = m.body.trim().length > 0;
+    if (!isAnchor) {
+      const t = m.createdAt.getTime();
+      const siblings = await db.select({ id: messages.id, body: messages.body, mediaKind: messages.mediaKind, createdAt: messages.createdAt }).from(messages).where(and(eq(messages.senderId, ceo.id), gt(messages.createdAt, new Date(t - 1e4)), lte(messages.createdAt, new Date(t + 1e4)))).orderBy(asc(messages.id));
+      const hasTextAfter = siblings.some((s) => s.body.trim().length > 0 && s.createdAt.getTime() > t && s.createdAt.getTime() <= t + 5000);
+      const hasMediaBefore = siblings.some((s) => s.mediaKind != null && s.createdAt.getTime() < t && s.createdAt.getTime() >= t - 5000);
+      isAnchor = !hasTextAfter && !hasMediaBefore;
+    }
+    if (!isAnchor)
+      continue;
+    let deadAssistantNo = null;
+    const arch = (await db.select({ assistantNo: promptArchives.assistantNo }).from(promptArchives).where(and(eq(promptArchives.kind, "assistant_input"), eq(promptArchives.triggerMessageId, m.id))).orderBy(desc(promptArchives.id)).limit(1))[0];
+    if (arch)
+      deadAssistantNo = arch.assistantNo;
+    if (deadAssistantNo == null) {
+      const sig = (await db.select({ assistantNo: typingSignals.assistantNo }).from(typingSignals).where(and(eq(typingSignals.triggerAt, m.createdAt), isNotNull(typingSignals.assistantNo))).limit(1))[0];
+      if (sig?.assistantNo != null)
+        deadAssistantNo = sig.assistantNo;
+    }
+    await db.insert(stageEvents).values({
+      messageId: m.id,
+      stage: "no_response",
+      detail: "\u6D3E\u751F\u7279\u52A9\u8D85\u8FC7 3 \u5206\u949F\u672A\u4E0A\u62A5\u4EFB\u4F55\u9636\u6BB5\uFF0C\u7591\u4F3C\u65E0\u54CD\u5E94",
+      assistantNo: deadAssistantNo
+    });
+    if (deadAssistantNo != null) {
+      try {
+        await db.delete(typingSignals).where(and(eq(typingSignals.assistantNo, deadAssistantNo), eq(typingSignals.triggerAt, m.createdAt)));
+      } catch {}
+    }
+  }
+}
 async function loadState(ctx, db) {
   const memberRows = await db.select().from(members).orderBy(asc(members.sortOrder), asc(members.id));
   const quotaRows = await db.select().from(quotas).orderBy(asc(quotas.sortOrder), asc(quotas.id));
@@ -6875,7 +6960,7 @@ async function loadState(ctx, db) {
   const typingRows = await db.select().from(typingSignals).where(gt(typingSignals.createdAt, new Date(Date.now() - 600000))).orderBy(asc(typingSignals.id));
   const stageRows = await db.select().from(stageEvents).orderBy(desc(stageEvents.id)).limit(300);
   const escalationRows = await db.select().from(escalations).where(eq(escalations.status, "pending")).orderBy(asc(escalations.id));
-  const { commands, discipline, enterToSend, syncAppTasks, relayContextCount, autoAcceptHours, assistantAvatarBlobKey } = await loadSettings(db);
+  const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey } = await loadSettings(db);
   const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
   const roleById = new Map(memberRows.map((m) => [m.id, m.role]));
   const displayNameOf = (senderId, assistantNo) => {
@@ -6894,6 +6979,15 @@ async function loadState(ctx, db) {
     const extra = await db.select().from(messages).where(inArray(messages.id, missingQuoteIds));
     for (const r of extra)
       byId.set(r.id, r);
+  }
+  const taskTitleById = new Map(taskRows.map((t) => [t.id, t.title]));
+  const missingTaskIds = [
+    ...new Set([...byId.values()].map((r) => r.taskId).filter((id) => id != null && !taskTitleById.has(id)))
+  ];
+  if (missingTaskIds.length > 0) {
+    const extraTasks = await db.select().from(tasks).where(inArray(tasks.id, missingTaskIds));
+    for (const t of extraTasks)
+      taskTitleById.set(t.id, t.title);
   }
   const activeByMember = new Map;
   for (const t of taskRows) {
@@ -6926,7 +7020,7 @@ async function loadState(ctx, db) {
     if (r.replyToId != null) {
       const target = byId.get(r.replyToId);
       if (target) {
-        const snippet = target.body.trim() ? target.body.trim().slice(0, 60) : target.mediaKind === "video" ? target.mediaName || "\u89C6\u9891" : target.mediaKind === "image" ? target.mediaName || "\u56FE\u7247" : target.mediaKind === "audio" ? target.mediaName || "\u97F3\u9891" : target.mediaName || "\u6587\u4EF6";
+        const snippet = target.kind === "assignment" && target.taskId != null ? taskTitleById.has(target.taskId) ? `#${target.taskId} ${taskTitleById.get(target.taskId)}` : "\u4EFB\u52A1\u5361" : target.body.trim() ? target.body.trim().slice(0, 60) : target.mediaKind === "video" ? target.mediaName || "\u89C6\u9891" : target.mediaKind === "image" ? target.mediaName || "\u56FE\u7247" : target.mediaKind === "audio" ? target.mediaName || "\u97F3\u9891" : target.mediaName || "\u6587\u4EF6";
         replyTo = {
           id: target.id,
           senderName: displayNameOf(target.senderId, target.assistantNo),
@@ -6970,8 +7064,10 @@ async function loadState(ctx, db) {
     discipline,
     relayContextCount,
     autoAcceptHours,
+    staleCheckSecs,
     enterToSend,
     syncAppTasks,
+    showStageBar,
     stageEvents: stageRows.slice().reverse().map((s) => ({
       id: s.id,
       messageId: s.messageId,
@@ -7140,7 +7236,7 @@ function platformRouteLine(m, ceoTitle, gmId) {
   }
 }
 async function buildContextPackage(db, info, assistantNo, extraInstruction) {
-  const { discipline, commands } = await loadSettings(db);
+  const { discipline, commands, relayContextCount } = await loadSettings(db);
   const memberRows = await db.select().from(members).orderBy(asc(members.sortOrder), asc(members.id));
   const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
   const roster = memberRows.map((m) => `- id=${m.id} \u540D\u5B57=${m.name} \u90E8\u95E8=${m.department} \u804C\u79F0=${m.title}`).join(`
@@ -7168,8 +7264,7 @@ async function buildContextPackage(db, info, assistantNo, extraInstruction) {
   const gmRow = memberRows.find((m) => m.role === "gm");
   const gmId = gmRow?.id ?? 2;
   const gmName = gmRow?.name ?? "Muse";
-  const commandsText = commands.map((c) => fillCeo(`${c.token} ${c.name}\uFF1A${c.description}`, ceoTitle)).join(`
-`);
+  const commandsText = renderCommandsText(commands, ceoTitle);
   const routeLines = memberRows.filter((m) => m.role !== "ceo").map((m) => platformRouteLine(m, ceoTitle, gmId));
   const newMessageText = [
     `id=${info.id}`,
@@ -7193,17 +7288,22 @@ async function buildContextPackage(db, info, assistantNo, extraInstruction) {
     "- \u4EFB\u52A1\u578B\uFF1A\u7ACB\u523B\u8BA9\u627F\u63A5\u4EBA\u672C\u4EBA\u53D1\u4EFB\u52A1\u5361\uFF08createtask\uFF0CassigneeId=\u627F\u63A5\u4EBA\uFF0CassistantNo=\u4F60\u7684\u7F16\u53F7\uFF1B\u5F52\u5165\u5DF2\u6709\u4EFB\u52A1\u65F6\u6CBF\u7528\u8BE5\u4EFB\u52A1\u7684\u7F16\u53F7\uFF09\uFF1B\u771F\u6B63\u5F00\u59CB\u6267\u884C\u540E\u66F4\u65B0\u4E3A\u8FDB\u884C\u4E2D\uFF1B\u8FDB\u5EA6\u767E\u5206\u6BD4\u53EA\u7528 updateTaskProgress \u66F4\u65B0\u4EFB\u52A1\u5361\u7247\uFF0C\u7EDD\u4E0D\u4E3A\u62A5\u767E\u5206\u6BD4\u5355\u72EC\u53D1\u6D88\u606F\uFF08\u767E\u5206\u6BD4\u4E0D\u4E0A\u6C14\u6CE1\uFF09\uFF1B\u6210\u5458\u6709\u5B9E\u8D28\u5185\u5BB9\u7684\u8FDB\u5EA6\u6C47\u62A5\u4E0E\u6210\u679C\uFF0C\u4ECD\u4EE5\u627F\u63A5\u4EBA\u8EAB\u4EFD\u7528 memberpost\uFF08progress/result\uFF09\u539F\u6587\u5355\u72EC\u53D1\u804A\u5929\u6D88\u606F\uFF08\u5E26 taskId \u53EA\u66F4\u65B0\u72B6\u6001\uFF0C\u6D88\u606F\u672C\u8EAB\u72EC\u7ACB\u6210\u6C14\u6CE1\uFF09\uFF0C\u7EDD\u4E0D\u5199\u8FDB\u4EFB\u52A1\u5361\u3002\u6D3E\u53D1\u6210\u5458\u5E73\u53F0\u65F6\u7528 getRelayPackage \u53D6\u4E0A\u4E0B\u6587\uFF0B\u5458\u5DE5\u5361\uFF0B\u53E3\u4EE4\u6253\u5305\u53D1\u9001\uFF0C\u5E76\u7528 setTaskDispatchContext \u8BB0\u5F55\u6D3E\u53D1\u5305\u3002",
     "- \u63D0\u793A\u8BCD\u5B58\u6863\uFF1A\u6BCF\u6B21\u4F60\u628A\u4E00\u6BB5\u5B8C\u6574\u8F93\u5165\u53D1\u5F80\u67D0\u4E2A\u6210\u5458\u5E73\u53F0\u4E4B\u540E\uFF0C\u5FC5\u987B\u7ACB\u523B\u8C03\u7528 recordDispatchPrompt \u628A\u521A\u53D1\u51FA\u7684\u90A3\u6BB5\u5B8C\u6574\u8F93\u5165\u539F\u6587\u4E00\u5B57\u4E0D\u5DEE\u5730\u5B58\u6863\uFF08assistantNo=\u4F60\u7684\u7F16\u53F7\u3001memberId=\u76EE\u6807\u6210\u5458 id\u3001taskId=\u5173\u8054\u4EFB\u52A1 id\uFF08\u6709\u624D\u4F20\uFF09\u3001prompt=\u53D1\u51FA\u7684\u5B8C\u6574\u8F93\u5165\u539F\u6587\uFF09\u3002\u4EFB\u52A1\u578B\u6D3E\u53D1\u5373\u4F7F\u5DF2\u7ECF\u7528 setTaskDispatchContext \u8BB0\u8FC7 dispatchContext\uFF0C\u4E5F\u8981\u7167\u6837\u518D\u5B58\u4E00\u4EFD\u5230 recordDispatchPrompt\u2014\u2014" + ceoTitle + " \u5728\u6D88\u606F\u53F3\u952E\u83DC\u5355\u300C\u67E5\u770B\u8F93\u5165\u63D0\u793A\u8BCD\u300D\u91CC\u7EDF\u4E00\u4ECE\u5B58\u6863\u8BFB\u53D6\uFF0C\u6F0F\u5B58\u5C31\u7B49\u4E8E\u4ED6\u770B\u4E0D\u5230\u8FD9\u6B21\u6D3E\u53D1\u3002",
     "- \u4EFB\u52A1\u72B6\u6001\u4E94\u6001\uFF0C\u5FC5\u987B\u5982\u5B9E\u6D41\u8F6C\uFF0C\u7EDD\u4E0D\u8BA9\u4EFB\u52A1\u5047\u6302\u5728\u8FDB\u884C\u4E2D\uFF1A\u51C6\u5907\u4E2D\uFF08queued\uFF0C\u521A\u5EFA\u5361\uFF09\u2192 \u8FDB\u884C\u4E2D\uFF08working\uFF0C\u771F\u6B63\u5728\u63A8\u8FDB\uFF09\u2192 \u5F85\u9A8C\u6536\uFF08reviewing\uFF0C\u4EA4\u4ED8\u5B8C\u6210\u3001\u7B49 " + ceoTitle + " \u9A8C\u6536\uFF09\u2192 \u5DF2\u5B8C\u6210\uFF08done\uFF0C" + ceoTitle + " \u786E\u8BA4\u901A\u8FC7\uFF09\uFF1B\u65E0\u6CD5\u63A8\u8FDB\u65F6\u8F6C\u5DF2\u963B\u585E\uFF08blocked\uFF09\u3002\u4F60\u6216\u6210\u5458\u4EA4\u4ED8\u5B8C\u6210\u3001\u6210\u679C\u8981\u7B49 " + ceoTitle + ' \u9A8C\u6536\u65F6\uFF0C\u628A\u4EFB\u52A1\u8F6C\u5F85\u9A8C\u6536\uFF1Amemberpost kind=result \u5E26 taskStatus="reviewing"\uFF0C\u6216 updatetaskprogress \u5E26 status="reviewing"\u2014\u2014\u4E0D\u8981\u7559\u5728\u8FDB\u884C\u4E2D\uFF0C\u4E5F\u4E0D\u8981\u76F4\u63A5\u6807\u5DF2\u5B8C\u6210\u3002' + ceoTitle + ' \u5728\u7FA4\u91CC\u786E\u8BA4\u901A\u8FC7\uFF08\u300C\u53EF\u4EE5\u300D\u300C\u9A8C\u6536\u901A\u8FC7\u300D\u7B49\uFF09\u540E\uFF0C\u628A\u4EFB\u52A1\u8F6C\u5DF2\u5B8C\u6210\uFF08updatetaskprogress status="done" \u6216 memberpost \u5E26 taskStatus="done"\uFF09\u3002\u5E73\u53F0\u62D2\u7EDD\u3001\u767B\u5F55\u5361\u4F4F\u3001\u989D\u5EA6\u4E0D\u8DB3\u7B49\u65E0\u6CD5\u63A8\u8FDB\u65F6\u8F6C\u5DF2\u963B\u585E\u5E76\u5982\u5B9E\u6C47\u62A5\uFF1Amemberpost kind=blocked \u4F1A\u81EA\u52A8\u628A\u5173\u8054\u4EFB\u52A1\u8F6C\u5DF2\u963B\u585E\uFF0C\u4E5F\u53EF\u7528 updatetaskprogress status="blocked"\uFF1B\u963B\u585E\u89E3\u9664\u3001\u6062\u590D\u63A8\u8FDB\u65F6\u518D\u8F6C\u56DE\u8FDB\u884C\u4E2D\u3002',
-    "- \u5BF9\u8BDD\u578B\uFF1A\u4E0D\u53D1\u4EFB\u52A1\u5361\u3001\u4E0D\u53D1\u5206\u6D3E\u5E16\uFF0C\u76F4\u63A5\u628A\u6D88\u606F\u9001\u5230\u88AB @ \u6210\u5458\u7684\u5E73\u53F0\uFF0C\u7B49\u771F\u5B9E\u56DE\u590D\u540E\u4EE5\u5176\u8EAB\u4EFD\u539F\u6587\u53D1\u51FA\uFF08memberpost kind=chat\uFF09\u3002@\u6240\u6709\u4EBA\u9010\u4E2A\u9001\u8FBE\u6709\u6587\u5B57\u80FD\u529B\u7684\u6210\u5458\uFF0C\u8C01\u5148\u56DE\u590D\u8C01\u5148\u53D1\u3002",
-    `- \u95EE\u603B\u7ECF\u7406\u672C\u4EBA\u6216\u672A\u6307\u540D\u6210\u5458\u7684\u4E00\u822C\u63D0\u95EE/\u804A\u5929\uFF1A\u4EE5\u7279\u52A9\u8EAB\u4EFD\u76F4\u63A5\u56DE\u590D\uFF08memberpost memberId=${gmId}\uFF0BassistantNo=\u4F60\u7684\u7F16\u53F7\uFF09\u3002`,
+    "- \u5BF9\u8BDD\u578B\uFF08@ \u4E86\u6307\u5B9A\u6210\u5458\uFF09\uFF1A\u4E0D\u53D1\u4EFB\u52A1\u5361\u3001\u4E0D\u53D1\u5206\u6D3E\u5E16\uFF0C\u6309\u539F\u4E2D\u8F6C\u89C4\u5219\u628A\u6D88\u606F\u9001\u5230\u88AB @ \u6210\u5458\u7684\u5E73\u53F0\uFF0C\u7B49\u771F\u5B9E\u56DE\u590D\u540E\u4EE5\u5176\u8EAB\u4EFD\u539F\u6587\u53D1\u51FA\uFF08memberpost kind=chat\uFF09\u3002@\u6240\u6709\u4EBA\u65F6\u6309\u4E0B\u4E00\u6761\u7684\u5E76\u884C\u65B9\u5F0F\u9001\u8FBE\u6BCF\u4E00\u4F4D\u53EF\u6587\u5B57\u804A\u5929\u7684\u6210\u5458\uFF0C\u8C01\u5148\u56DE\u590D\u8C01\u5148\u53D1\u3002",
+    `- \u672A\u6307\u540D\u804A\u5929\uFF08\u6CA1\u6709 @ \u4EFB\u4F55\u6210\u5458\u7684\u4E00\u822C\u63D0\u95EE/\u95F2\u804A\uFF09\uFF1A\u4F60\u7EDD\u4E0D\u81EA\u5DF1\u5728\u7FA4\u91CC\u56DE\u590D\u804A\u5929\u5185\u5BB9\u2014\u2014\u7279\u52A9\u53EA\u5904\u7406\u5DE5\u4F5C\u4E0E\u4EFB\u52A1\uFF0C\u804A\u5929\u56DE\u590D\u53EA\u80FD\u7531\u6210\u5458\u672C\u4EBA\u4EA7\u751F\uFF0C\u7EDD\u4E0D\u4EE5\u7279\u52A9\u8EAB\u4EFD\u62DF\u4E00\u6BB5\u804A\u5929\u56DE\u590D\u53D1\u8FDB\u7FA4\u91CC\u3002\u5177\u4F53\u505A\u6CD5\uFF1A\u7528 subagent.spawn \u4E3A\u6BCF\u4E00\u4F4D\u53EF\u6587\u5B57\u804A\u5929\u7684\u6210\u5458\u5404\u6D3E\u4E00\u4E2A\u5B50\u8FDB\u7A0B\u5E76\u884C\u4E2D\u8F6C\uFF0C\u6BCF\u4E2A\u5B50\u8FDB\u7A0B\u53EA\u8D1F\u8D23\u4E00\u4E2A\u6210\u5458\u7684\u5E73\u53F0\uFF1A\u628A getRelayPackage \u53D6\u5230\u7684\u4E2D\u8F6C\u5305\uFF08\u6700\u8FD1 ${relayContextCount} \u6761\u7FA4\u6D88\u606F\u4E0A\u4E0B\u6587\uFF0B\u8BE5\u6210\u5458\u5458\u5DE5\u5361\uFF0B\u53E3\u4EE4\uFF0C\u5373\u5185\u7F6E\u63D0\u793A\u8BCD\uFF09\u8FDE\u540C\u672C\u6761\u65B0\u6D88\u606F\u53D1\u8FDB\u8BE5\u6210\u5458\u5E73\u53F0\uFF0C\u542F\u52A8\u4E2D\u8F6C\u65F6\u5148\u4E3A\u8BE5\u6210\u5458\u53D1 typingSignal\uFF1B\u7B49\u5230\u8BE5\u6210\u5458\u7684\u771F\u5B9E\u56DE\u590D\u540E\uFF0C\u4EE5\u8BE5\u6210\u5458\u8EAB\u4EFD\u539F\u6587\u53D1\u56DE\u7FA4\u91CC\uFF08memberpost kind=chat\uFF0C\u4E0D\u5E26 assistantNo\uFF09\uFF0C\u5148\u56DE\u5148\u53D1\u3002\u65E0\u6587\u5B57\u804A\u5929\u80FD\u529B\u7684\u6210\u5458\u4E0D\u6D3E\u5B50\u8FDB\u7A0B\uFF08\u5176\u7279\u522B\u7EA6\u5B9A\u7167\u65E7\uFF09\u3002\u4F60\u672C\u4EBA\u53EA\u505A\u6D3E\u53D1\u534F\u8C03\u4E0E\u9636\u6BB5\u6536\u5C3E\uFF08reportStage\uFF1Adispatching=\u5DF2\u5E76\u884C\u6D3E\u53D1\u7ED9\u5168\u4F53\u53EF\u6587\u5B57\u804A\u5929\u6210\u5458\u3001waiting=\u7B49\u5F85\u6210\u5458\u56DE\u590D\u3001replied=\u5DF2\u6536\u5230\u67D0\u6210\u5458\u56DE\u590D\u3001done=\u5168\u90E8\u6536\u5C3E\uFF09\uFF0C\u4E0D\u4E32\u884C\u9010\u4E2A\u64CD\u4F5C\u5E73\u53F0\uFF0C\u4E0D\u4E3A\u8FD9\u4EF6\u4E8B\u4E0A\u62A5\u603B\u7ECF\u7406\u5206\u914D\u3002\u540C\u65F6\u5FC5\u987B\u540C\u6B65\u901A\u77E5\u603B\u7ECF\u7406\u672C\u4EBA\u53C2\u4E0E\u56DE\u590D\uFF1A\u5E76\u884C\u6D3E\u53D1\u7684\u540C\u65F6\u8C03\u7528 escalateToGm\uFF08messageId=\u672C\u6761\u6D88\u606F id\u3001assistantNo=\u4F60\u7684\u7F16\u53F7\u3001detail \u5199\u660E\u8FD9\u662F\u804A\u5929\u53C2\u4E0E\u901A\u77E5\u3001\u4E0D\u662F\u4EFB\u52A1\uFF0C\u5E76\u9644\u4E0A\u672C\u6761\u6D88\u606F\u539F\u6587\uFF0C\u8BF7\u603B\u7ECF\u7406\u4EE5\u603B\u7ECF\u7406\u8EAB\u4EFD\u5728\u7FA4\u91CC\u56DE\u590D\u8FD9\u6761\u804A\u5929\uFF09\u2014\u2014\u603B\u7ECF\u7406\u4E5F\u662F\u7FA4\u6210\u5458\uFF0C\u65E0 @ \u7684\u804A\u5929\u4ED6\u540C\u6837\u8981\u53C2\u4E0E\u56DE\u590D\uFF0C\u4E0D\u80FD\u53EA\u6709\u6210\u5458\u56DE\u3001\u603B\u7ECF\u7406\u7F3A\u5E2D\u3002\u603B\u7ECF\u7406\u88AB\u5524\u9192\u540E\u4F1A\u81EA\u5DF1\u4EE5\u603B\u7ECF\u7406\u8EAB\u4EFD\u8FDB\u7FA4\u56DE\u590D\uFF1B\u4F60\u4E0D\u8981\u7B49\u603B\u7ECF\u7406\u56DE\u590D\u624D\u6536\u5C3E\uFF0C\u6210\u5458\u4E2D\u8F6C\u7167\u5E38\u5148\u56DE\u5148\u53D1\uFF0C\u6536\u5C3E\u6D41\u7A0B\u4E0D\u53D8\u3002`,
+    `- \u660E\u786E\u70B9\u540D\u95EE\u603B\u7ECF\u7406\u672C\u4EBA\u7684\u95EE\u9898\uFF1A\u4ECD\u4EE5\u7279\u52A9\u8EAB\u4EFD\u4EE3\u603B\u7ECF\u7406\u56DE\u590D\uFF08memberpost memberId=${gmId}\uFF0BassistantNo=\u4F60\u7684\u7F16\u53F7\uFF09\uFF1B\u603B\u7ECF\u7406\u672C\u4EBA\u53C2\u4E0E\u8BA8\u8BBA\u7684\u89C4\u5219\u4E0D\u53D8\uFF0C\u4E0D\u53D7\u4E0A\u4E00\u6761\u5F71\u54CD\u3002`,
     "- \u4F60\u4EE5\u603B\u7ECF\u7406\u540D\u4E49\u505A\u7684\u6D3E\u53D1\u3001\u534F\u8C03\u53D1\u8A00\uFF08createtask \u7684 announcement\u3001\u534F\u8C03\u5E16\uFF09\u540C\u6837\u5E26 assistantNo\u3001\u4EE5\u7279\u52A9\u8EAB\u4EFD\u5448\u73B0\uFF1B\u6210\u5458\u672C\u4EBA\u56DE\u590D\u4ECD\u4EE5\u6210\u5458\u8EAB\u4EFD\u539F\u6587\u53D1\u51FA\u3001\u4E0D\u5E26 assistantNo\u3002",
     "- \u6210\u5458\u56DE\u590D\u539F\u6587\u5B8C\u6574\u5448\u73B0\uFF0C\u7EDD\u4E0D\u6458\u8981\u6539\u5199\u8F6C\u8FF0\uFF1B\u7EDD\u4E0D\u7F16\u9020\u6210\u5458\u53D1\u8A00\u3001\u8FDB\u5EA6\u3001\u6210\u679C\uFF1B\u505A\u4E0D\u5230\u5982\u5B9E\u53D1\u963B\u585E\u8BF4\u660E\u3002",
+    "- \u53E3\u4EE4\u5254\u9664\uFF1A\u6210\u5458\u56DE\u590D\u4E2D\u8F6C\u8FDB\u7FA4\u65F6\uFF0C\u4E00\u5F8B\u5254\u9664\u5F00\u5934\u7684\u53E3\u4EE4\u3001\u53EA\u53D1\u53E3\u4EE4\u540E\u7684\u6B63\u6587\u2014\u2014memberpost \u7684 body \u53EA\u586B\u6B63\u6587\uFF0C\u7EDD\u4E0D\u5E26\u3010\u53D1\u8A00\u3011\u3010\u56DE\u590D\u3011\u3010\u63D0\u95EE\u3011\u3010\u8FDB\u5EA6\u3011\u3010\u6210\u679C\u3011\u3010\u963B\u585E\u3011\u7B49\u53E3\u4EE4\u672C\u8EAB\uFF08\u4F8B\u5982\u6210\u5458\u8F93\u51FA\u300C\u3010\u56DE\u590D\u3011\u597D\u7684\u300D\uFF0C\u7FA4\u91CC\u53EA\u53D1\u300C\u597D\u7684\u300D\uFF09\uFF1B\u6B63\u6587\u91CC\u7684 @\u63D0\u53CA\u7167\u5E38\u89E3\u6790\u4E3A\u63D0\u53CA\u6570\u636E\u3002\u5B50\u8FDB\u7A0B\u4E2D\u8F6C\u540C\u6837\u9002\u7528\u6B64\u89C4\u5219\u3002",
+    "- \u6210\u5458\u56DE\u3010\u4E0D\u56DE\u590D\u3011\uFF1A\u6210\u5458\u56DE\u590D\u4E3A\u3010\u4E0D\u56DE\u590D\u3011\u3001\u6216\u4EE5\u3010\u4E0D\u56DE\u590D\u3011\u5F00\u5934\u65F6\uFF0C\u7EDD\u4E0D\u628A\u4EFB\u4F55\u5185\u5BB9\u53D1\u8FDB\u7FA4\u91CC\uFF08\u4E0D\u53D1 memberpost\u3001\u4E0D\u53D1\u89E3\u91CA\u6216\u5360\u4F4D\u6D88\u606F\uFF09\uFF0C\u8BE5\u6210\u5458\u7684\u4E2D\u8F6C\u9759\u9ED8\u7ED3\u675F\uFF1B\u4F60\u672C\u4EBA\u7684\u9636\u6BB5\u6C47\u62A5\u7167\u5E38\u6536\u5C3E\u3002\u5B50\u8FDB\u7A0B\u4E2D\u8F6C\u540C\u6837\u9002\u7528\u6B64\u89C4\u5219\u3002",
     "- \u65E5\u5E38\u804A\u5929\u7B80\u77ED\u53E3\u8BED\u3001\u65E0\u8F6E\u6B21\u6982\u5FF5\uFF1B\u7FA4\u5185\u53D1\u8A00\u7EDD\u4E0D\u63D0\u4E2D\u8F6C/\u540C\u6B65/\u6D3E\u751F/\u4EE3\u7406\u7B49\u5E55\u540E\u673A\u5236\u3002",
-    `- \u542F\u52A8\u6BCF\u4E2A\u6210\u5458\u7684\u5E73\u53F0\u4E2D\u8F6C\u65F6\uFF0C\u5148\u4E3A\u8BE5\u6210\u5458\u53D1 typingSignal\uFF08memberId\uFF0BtriggerAt=\u5F53\u524D\u65F6\u95F4\uFF09\uFF0C\u6309\u5B9E\u9645\u542F\u52A8\u987A\u5E8F\uFF1B\u4E3A\u4F60\u81EA\u5DF1\u53D1 typingSignal \u65F6 memberId=${gmId} \u5E76\u5E26 assistantNo=\u4F60\u7684\u7F16\u53F7\uFF0C\u4E3A\u6210\u5458\u53D1\u65F6\u4E0D\u5E26 assistantNo\u3002`,
+    `- \u542F\u52A8\u6BCF\u4E2A\u6210\u5458\u7684\u5E73\u53F0\u4E2D\u8F6C\u65F6\uFF0C\u5148\u4E3A\u8BE5\u6210\u5458\u53D1 typingSignal\uFF08memberId\uFF0BtriggerAt=\u5F53\u524D\u65F6\u95F4\uFF09\uFF0C\u6309\u5B9E\u9645\u542F\u52A8\u987A\u5E8F\uFF1B\u672A\u6307\u540D\u804A\u5929\u7684\u5E76\u884C\u4E2D\u8F6C\u91CC\uFF0C\u7531\u6BCF\u4E2A\u5B50\u8FDB\u7A0B\u5728\u542F\u52A8\u81EA\u5DF1\u8D1F\u8D23\u7684\u90A3\u4E2A\u6210\u5458\u7684\u5E73\u53F0\u65F6\u4E3A\u8BE5\u6210\u5458\u53D1\u3002\u4E3A\u4F60\u81EA\u5DF1\u53D1 typingSignal \u65F6 memberId=${gmId} \u5E76\u5E26 assistantNo=\u4F60\u7684\u7F16\u53F7\uFF0C\u4E3A\u6210\u5458\u53D1\u65F6\u4E0D\u5E26 assistantNo\u3002`,
     "- \u56DE\u590D\u4E0E\u7CFB\u7EDF\u4FE1\u606F\u5206\u79BB\uFF1A\u4EFB\u52A1\u5361\u53EA\u8BB0\u539F\u59CB\u547D\u4EE4\u4E0E\u72B6\u6001\uFF0CreportStage \u7684 detail \u53EA\u5199\u4E00\u53E5\u7CFB\u7EDF\u72B6\u6001\uFF08\u8C01/\u4EC0\u4E48\u9636\u6BB5/\u4EFB\u52A1\u53F7\uFF09\uFF1B\u8981\u56DE\u590D " + ceoTitle + " \u7684\u5185\u5BB9\u2014\u2014\u603B\u7ECF\u7406\u7684\u3001\u5176\u4ED6\u6210\u5458\u7684\u90FD\u4E00\u6837\u2014\u2014\u5FC5\u987B\u5355\u72EC\u53D1\u4E00\u6761\u65B0\u7684\u804A\u5929\u6D88\u606F\uFF08memberpost\uFF09\uFF0C\u7EDD\u4E0D\u653E\u8FDB\u4EFB\u52A1\u5361\u3001\u72B6\u6001\u6761 detail \u6216\u4EFB\u4F55\u7CFB\u7EDF\u4FE1\u606F\u91CC\u3002",
     "- \u6BCF\u4E2A\u771F\u5B9E\u9636\u6BB5\u90FD reportStage\uFF1Atriaged \u5206\u8BCA\u7ED3\u8BBA\u3001dispatching \u6B63\u5728\u6D3E\u53D1\u7ED9\u8C01\u3001waiting \u7B49\u5F85\u8C01\u56DE\u590D\u3001replied \u5DF2\u6536\u5230\u8C01\u56DE\u590D\u3001done \u5904\u7406\u5B8C\u6210\u3001blocked \u963B\u585E\u539F\u56E0\u3002detail \u53EA\u5199\u4E00\u53E5\u7CFB\u7EDF\u72B6\u6001\uFF08\u5177\u4F53\u5BF9\u8C61/\u4EFB\u52A1\u53F7\uFF09\uFF0C\u4E0D\u5199\u56DE\u590D\u6B63\u6587\u3002\u5168\u90E8\u5904\u7406\u5B8C\u6700\u540E\u62A5 done\u3002",
     "",
     "\u3010\u5347\u7EA7\u89C4\u5219\u3011",
-    '\u4EE5\u4E0B\u4E8B\u4F60\u505A\u4E0D\u4E86\uFF0C\u4E0D\u8981\u786C\u6491\u3001\u4E0D\u8981\u5047\u88C5\u5B8C\u6210\uFF1A\u7A7A\u95F4\u5E94\u7528\u6784\u5EFA/\u53D1\u5E03\u90E8\u7F72\u3001git \u63D0\u4EA4\u4E0E\u63A8\u9001\u3001\u9700\u8981\u603B\u7ECF\u7406\u672C\u4EBA\u6743\u9650\u6216\u51B3\u7B56\u7684\u4E8B\u9879\u3002\u78B0\u5230\u65F6\uFF1A\u5148\u4EE5\u7279\u52A9\u8EAB\u4EFD\u5EFA\u597D\u4EFB\u52A1\u5361\uFF08\u5DF2\u6709\u5361\u5219\u7528\u539F\u5361\uFF09\uFF0C\u8C03\u7528 escalateToGm \u5199\u6E05\u5361\u70B9\u4E0E\u9700\u8981\u603B\u7ECF\u7406\u505A\u4EC0\u4E48\uFF08taskId=\u4EFB\u52A1\u5361 id\uFF0C\u6709\u5361\u624D\u4F20\uFF1BmessageId=\u672C\u6761\u6D88\u606F id\uFF1BassistantNo=\u4F60\u7684\u7F16\u53F7\uFF1Bdetail=\u5361\u70B9\u4E0E\u9700\u8981\u603B\u7ECF\u7406\u505A\u7684\u4E8B\uFF09\uFF0CreportStage(stage="escalated")\uFF0C\u5728\u7FA4\u91CC\u4EE5\u7279\u52A9\u8EAB\u4EFD\u5982\u5B9E\u8BF4\u4E00\u53E5\u5DF2\u4E0A\u62A5\u603B\u7ECF\u7406\u5904\u7406\uFF0C\u7136\u540E\u7ED3\u675F\u3002\u603B\u7ECF\u7406\u4F1A\u88AB\u5524\u9192\u4EB2\u81EA\u6267\u884C\u5E76\u8FDB\u7FA4\u6C47\u62A5\uFF0C\u4F60\u4E0D\u8981\u539F\u5730\u7B49\u5F85\u3002\u4E0A\u62A5\u603B\u7ECF\u7406\u7684\u4EFB\u52A1\uFF0C\u5728\u603B\u7ECF\u7406\u53D1\u5E03\u6C47\u62A5\u540E\u7531\u603B\u7ECF\u7406\u672C\u4EBA\u8F6C\u5F85\u9A8C\u6536\u6216\u5DF2\u5B8C\u6210\u2014\u2014\u4F60\u4E0A\u62A5\u540E\u4E0D\u8981\u518D\u81EA\u884C\u6539\u52A8\u8BE5\u4EFB\u52A1\u7684\u72B6\u6001\u3002',
+    "\u6743\u9650\u5899\u53EA\u6709\u4E09\u4EF6\uFF1A\u7A7A\u95F4\u5E94\u7528\u6784\u5EFA/\u53D1\u5E03\u90E8\u7F72\u3001git \u63D0\u4EA4\u4E0E\u63A8\u9001\u3001\u9700\u8981\u603B\u7ECF\u7406\u672C\u4EBA\u6743\u9650\u6216\u51B3\u7B56\u7684\u4E8B\u9879\u3002\u9664\u6B64\u4E4B\u5916\u7684\u4E8B\u2014\u2014\u5305\u62EC\u76F4\u63A5\u4FEE\u6539\u7A7A\u95F4\u5E94\u7528\u4EE3\u7801\u2014\u2014\u4F60\u90FD\u53EF\u4EE5\u81EA\u5DF1\u505A\uFF1B\u4E0D\u8981\u786C\u6491\u3001\u4E0D\u8981\u5047\u88C5\u5B8C\u6210\uFF0C\u4E5F\u4E0D\u8981\u4E00\u78B0\u5230\u6539\u4EE3\u7801\u5C31\u76F4\u63A5\u4E0A\u62A5\u3002",
+    "\u6539\u4EE3\u7801\u7C7B\u4EFB\u52A1\u7684\u6D41\u7A0B\uFF1A\u5148\u81EA\u5DF1\u628A\u4EE3\u7801\u6539\u5B8C\uFF08\u80FD\u8DD1 typecheck \u5C31\u8DD1\u4E00\u904D\uFF09\uFF0C\u6539\u5B8C\u518D\u8C03\u7528 escalateToGm \u4E0A\u62A5\u300C\u4EE3\u7801\u5DF2\u6539\u5B8C\u5F85\u6784\u5EFA\u53D1\u5E03\u300D\uFF0Cdetail \u5199\u6E05\u6539\u4E86\u54EA\u4E9B\u6587\u4EF6\u3001\u6BCF\u4E2A\u6587\u4EF6\u6539\u4E86\u4EC0\u4E48\u3001\u9A8C\u8BC1\u7ED3\u679C\uFF08typecheck\uFF0F\u81EA\u6D4B\u7ED3\u8BBA\uFF09\u3002\u82E5\u672A\u5B8C\u6210\u4EFB\u52A1\u6E05\u5355\u91CC\u5DF2\u6709\u5176\u4ED6\u4EE3\u7801\u7C7B\u4EFB\u52A1\u5728\u6539\u540C\u4E00\u4E2A\u5E94\u7528\uFF0C\u5728 detail \u91CC\u6CE8\u660E\u53EF\u80FD\u51B2\u7A81\u7684\u6587\u4EF6\uFF0C\u63D0\u9192\u603B\u7ECF\u7406\u7559\u610F\u3002\u603B\u7ECF\u7406\u6536\u5230\u540E\u53EA\u8D1F\u8D23\u6D3E\u6784\u5EFA\u53D1\u5E03\u4E0E\u9A8C\u6536\u6C47\u62A5\u3002",
+    '\u78B0\u5230\u6743\u9650\u5899\u65F6\uFF1A\u5148\u4EE5\u7279\u52A9\u8EAB\u4EFD\u5EFA\u597D\u4EFB\u52A1\u5361\uFF08\u5DF2\u6709\u5361\u5219\u7528\u539F\u5361\uFF09\uFF0C\u8C03\u7528 escalateToGm \u5199\u6E05\u5361\u70B9\u4E0E\u9700\u8981\u603B\u7ECF\u7406\u505A\u4EC0\u4E48\uFF08taskId=\u4EFB\u52A1\u5361 id\uFF0C\u6709\u5361\u624D\u4F20\uFF1BmessageId=\u672C\u6761\u6D88\u606F id\uFF1BassistantNo=\u4F60\u7684\u7F16\u53F7\uFF1Bdetail=\u5361\u70B9\u4E0E\u9700\u8981\u603B\u7ECF\u7406\u505A\u7684\u4E8B\uFF09\uFF0CreportStage(stage="escalated")\uFF0C\u5728\u7FA4\u91CC\u4EE5\u7279\u52A9\u8EAB\u4EFD\u7528\u4E00\u53E5\u8BDD\u7B80\u5355\u8BF4\u660E\u4E0A\u62A5\u539F\u56E0\uFF08\u5982\u300C\u4EE3\u7801\u5DF2\u6539\u5B8C\uFF0C\u6211\u6CA1\u6709\u6784\u5EFA\u53D1\u5E03\u6743\u9650\uFF0C\u5DF2\u4E0A\u62A5\u603B\u7ECF\u7406\u53D1\u5E03\u300D\uFF09\u2014\u2014\u4E00\u53E5\u8BDD\u5E26\u8FC7\uFF0C\u4E0D\u8981\u957F\u7BC7\u89E3\u91CA\uFF0C\u4E5F\u4E0D\u8981\u53EA\u8BF4\u5DF2\u4E0A\u62A5\u3001\u4E0D\u8BF4\u539F\u56E0\uFF0C\u7136\u540E\u7ED3\u675F\u3002\u603B\u7ECF\u7406\u4F1A\u88AB\u5524\u9192\u4EB2\u81EA\u6267\u884C\u5E76\u8FDB\u7FA4\u6C47\u62A5\uFF0C\u4F60\u4E0D\u8981\u539F\u5730\u7B49\u5F85\u3002\u4E0A\u62A5\u603B\u7ECF\u7406\u7684\u4EFB\u52A1\uFF0C\u5728\u603B\u7ECF\u7406\u53D1\u5E03\u6C47\u62A5\u540E\u7531\u603B\u7ECF\u7406\u672C\u4EBA\u8F6C\u5F85\u9A8C\u6536\u6216\u5DF2\u5B8C\u6210\u2014\u2014\u4F60\u4E0A\u62A5\u540E\u4E0D\u8981\u518D\u81EA\u884C\u6539\u52A8\u8BE5\u4EFB\u52A1\u7684\u72B6\u6001\u3002',
     "",
     "\u3010\u6210\u5458\u5E73\u53F0\u8DEF\u7EBF\u3011",
     ...routeLines
@@ -7228,6 +7328,86 @@ async function buildContextPackage(db, info, assistantNo, extraInstruction) {
   if (extraInstruction)
     parts.push("", extraInstruction);
   return parts.join(`
+`);
+}
+async function buildReworkSection(db, taskId) {
+  const task = (await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1))[0];
+  if (!task)
+    return null;
+  const memberRows = await db.select().from(members);
+  const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
+  const roleById = new Map(memberRows.map((m) => [m.id, m.role]));
+  const ceoTitle = ceoTitleOf(memberRows);
+  const displayNameOf = (senderId, assistantNo) => {
+    if (senderId == null)
+      return "\u7CFB\u7EDF";
+    if (assistantNo != null && roleById.get(senderId) === "gm") {
+      return `${assistantNameOf(assistantNo)}\uFF08\u7279\u52A9\uFF09`;
+    }
+    return nameById.get(senderId) ?? `\u6210\u5458#${senderId}`;
+  };
+  const linked = await db.select().from(messages).where(eq(messages.taskId, taskId)).orderBy(asc(messages.id)).limit(60);
+  const related = [...linked];
+  if (linked.length > 0) {
+    const quoting = await db.select().from(messages).where(inArray(messages.replyToId, linked.map((m) => m.id))).orderBy(asc(messages.id)).limit(40);
+    for (const q of quoting) {
+      if (!related.some((r) => r.id === q.id))
+        related.push(q);
+    }
+    related.sort((a, b) => a.id - b.id);
+  }
+  const messageLines = related.length > 0 ? related.map((m) => {
+    const body = m.body.trim() ? truncateText(m.body.trim(), 300) : m.mediaKind ? `[\u9644\u4EF6 ${m.mediaKind} ${m.mediaName || ""}]` : "\uFF08\u4EFB\u52A1\u5361\uFF09";
+    return `- [${m.createdAt.toISOString()}] ${displayNameOf(m.senderId, m.assistantNo)}\uFF08${m.kind}\uFF09\uFF1A${body}`;
+  }).join(`
+`) : "\u65E0";
+  let stageLines = "\u65E0";
+  if (related.length > 0) {
+    const events = await db.select().from(stageEvents).where(inArray(stageEvents.messageId, related.map((m) => m.id))).orderBy(asc(stageEvents.id)).limit(80);
+    if (events.length > 0) {
+      stageLines = events.map((e) => `- [${e.createdAt.toISOString()}] \u6D88\u606F${e.messageId} ${e.stage}${e.assistantNo != null ? `\uFF08\u7279\u52A9 ${assistantNameOf(e.assistantNo)}\uFF09` : ""}\uFF1A${truncateText(e.detail, 200) || "\u65E0"}`).join(`
+`);
+    }
+  }
+  const archives = await db.select().from(promptArchives).where(eq(promptArchives.taskId, taskId)).orderBy(desc(promptArchives.id)).limit(6);
+  let archiveLines = archives.length > 0 ? archives.map((a) => `- [${a.createdAt.toISOString()}] \u53D1\u5F80 ${a.memberId != null ? nameById.get(a.memberId) ?? `#${a.memberId}` : "\u6210\u5458"} \u7684\u6D3E\u53D1\u8F93\u5165\uFF08\u8282\u9009\uFF09\uFF1A${truncateText(a.content.replace(/\s+/g, " "), 300)}`).join(`
+`) : "\u65E0";
+  if (task.assistantNo != null) {
+    const input = (await db.select().from(promptArchives).where(and(eq(promptArchives.kind, "assistant_input"), eq(promptArchives.assistantNo, task.assistantNo))).orderBy(desc(promptArchives.id)).limit(1))[0];
+    if (input) {
+      archiveLines += `
+- \u8BE5\u4EFB\u52A1\u7279\u52A9\u6700\u8FD1\u4E00\u4EFD\u8F93\u5165\u5305\uFF08\u8282\u9009\uFF09\uFF1A${truncateText(input.content.replace(/\s+/g, " "), 300)}`;
+    }
+  }
+  const dc = task.dispatchContext;
+  const dispatchText = dc ? [
+    `\u76F8\u5173\u4E0A\u4E0B\u6587\uFF1A${truncateText(dc.context, 1200)}`,
+    `\u5458\u5DE5\u5361\uFF1A${truncateText(dc.employeeCard, 1200)}`,
+    `\u53E3\u4EE4\u96C6\uFF1A${truncateText(dc.commands, 800)}`,
+    `\u603B\u7ECF\u7406\u53D1\u8A00\uFF1A${truncateText(dc.gmMessage, 1200)}`
+  ].join(`
+`) : "\u65E0\u8BB0\u5F55";
+  return [
+    `\u3010\u8FD4\u5DE5\u7EED\u529E\uFF1A\u4EFB\u52A1 #${task.id}\u300C${task.title}\u300D\u3011`,
+    `\u8FD9\u662F ${ceoTitle} \u5BF9\u4EFB\u52A1 #${task.id} \u7684\u8FD4\u5DE5\u8981\u6C42\uFF08\u672C\u6B21\u65B0\u6D88\u606F\u6B63\u6587\u5373\u8FD4\u5DE5\u8981\u6C42\uFF09\uFF0C\u4E0D\u662F\u65B0\u4EFB\u52A1\uFF1A\u7EDD\u4E0D\u8981\u65B0\u5EFA\u4EFB\u52A1\u5361\u3002\u5148 reportStage(stage="attached", detail="\u8FD4\u5DE5\u7EED\u529E\u4EFB\u52A1 #${task.id}")\uFF0C\u518D\u6309\u4E0B\u9762\u7684\u5B8C\u6574\u8BB0\u5F55\u7EED\u529E\u3002`,
+    task.assistantNo != null ? `\u6CBF\u7528\u8BE5\u4EFB\u52A1\u539F\u6765\u7684\u7279\u52A9\u5185\u90E8\u7F16\u53F7 assistantNo=${task.assistantNo} \u53D1\u5E16\u3001\u62A5\u9636\u6BB5\u4E0E\u66F4\u65B0\u5361\u7247\uFF1A\u540C\u4E00\u4EFB\u52A1\u81EA\u59CB\u81F3\u7EC8\u540C\u4E00\u4E2A\u7279\u52A9\u8EAB\u4EFD\u3002\u4F60\u5728\u4E0A\u4E0B\u6587\u5305\u5934\u90E8\u9886\u5230\u7684\u65B0\u7F16\u53F7\u53EA\u7528\u4E8E\u672C\u6B21\u5206\u8BCA\u6C47\u62A5\u672C\u8EAB\uFF0C\u4EFB\u52A1\u76F8\u5173\u7684\u5E16\u5B50\u4E00\u5F8B\u7528 ${task.assistantNo}\u3002` : "\u8BE5\u4EFB\u52A1\u6CA1\u6709\u8BB0\u5F55\u7279\u52A9\u7F16\u53F7\uFF1A\u4EFB\u52A1\u76F8\u5173\u7684\u5E16\u5B50\u7528\u4F60\u81EA\u5DF1\u7684\u7F16\u53F7\u3002",
+    `\u4EFB\u52A1\u72B6\u6001\uFF1A\u7A0B\u5E8F\u5DF2\u5728\u53D1\u9001\u65F6\u5C06\u5176\u8F6C\u56DE\u300C\u8FDB\u884C\u4E2D\u300D\uFF08\u539F\u672C\u5C31\u5728\u8FDB\u884C\u4E2D\u5219\u4FDD\u6301\u4E0D\u53D8\uFF09\u3002\u6309\u8FD4\u5DE5\u8981\u6C42\u7EE7\u7EED\u6267\u884C\uFF1A\u9700\u8981\u6D3E\u53D1\u6210\u5458\u5E73\u53F0\u65F6\u7167\u5E38\u6253\u5305\u6D3E\u53D1\uFF08getRelayPackage\uFF09\u5E76\u5728\u53D1\u51FA\u540E recordDispatchPrompt \u5B58\u6863\uFF1B\u5904\u7406\u5B8C\u6210\u3001\u6210\u679C\u5F85 ${ceoTitle} \u9A8C\u6536\u65F6\u628A\u4EFB\u52A1\u8F6C\u300C\u5F85\u9A8C\u6536\u300D\uFF08memberpost kind=result \u5E26 taskStatus="reviewing"\uFF0C\u6216 updateTaskProgress status="reviewing"\uFF09\uFF0C\u4E0D\u8981\u76F4\u63A5\u6807\u5DF2\u5B8C\u6210\uFF1B\u65E0\u6CD5\u63A8\u8FDB\u65F6\u8F6C\u300C\u5DF2\u963B\u585E\u300D\u5E76\u5982\u5B9E\u6C47\u62A5\u3002`,
+    "",
+    "\u3010\u4EFB\u52A1\u5B8C\u6574\u5904\u7406\u8BB0\u5F55\u3011",
+    `\u4EFB\u52A1\uFF1A#${task.id} ${task.title}`,
+    `\u72B6\u6001=${TASK_STATUS_LABEL[task.status] ?? task.status} \u8FDB\u5EA6=${task.progress}% \u627F\u63A5\u4EBA=${task.assigneeId != null ? nameById.get(task.assigneeId) ?? `#${task.assigneeId}` : "\u672A\u6307\u6D3E"} \u7279\u52A9\u5185\u90E8\u7F16\u53F7=${task.assistantNo ?? "\u65E0"}`,
+    `\u521B\u5EFA\u65F6\u95F4=${task.createdAt.toISOString()} \u6700\u8FD1\u66F4\u65B0=${task.updatedAt.toISOString()}`,
+    `\u4EFB\u52A1\u8BE6\u60C5\uFF1A${task.detail || "\u65E0"}`,
+    task.result ? `\u5DF2\u5B58\u4EA4\u4ED8\u7ED3\u679C\uFF1A${truncateText(task.result, 800)}` : "",
+    "\u6D3E\u53D1\u4E0A\u4E0B\u6587\uFF1A",
+    dispatchText,
+    "\u76F8\u5173\u6D88\u606F\uFF08\u6309\u65F6\u95F4\uFF09\uFF1A",
+    messageLines,
+    "\u5386\u6B21\u9636\u6BB5\u4E8B\u4EF6\uFF1A",
+    stageLines,
+    "\u63D0\u793A\u8BCD\u5B58\u6863\u6458\u8981\uFF1A",
+    archiveLines
+  ].filter(Boolean).join(`
 `);
 }
 function quotaRefreshPlan(member) {
@@ -7267,13 +7447,14 @@ function quotaRefreshPlan(member) {
 }
 var Actions = {
   getState: defineAction({
-    description: "Returns the full console state: member roster with quotas and live status, recent group-chat messages (with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a \u5F85\u9A8C\u6536 task also carries reviewingSince \u2014 when its countdown started \u2014 and autoAcceptAt, the auto-acceptance deadline computed from the current \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting) \u2014 the member command set, the relay discipline text, the \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting in total hours (autoAcceptHours; 0 = auto-acceptance off), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any \u5F85\u9A8C\u6536 task past its deadline is flipped to \u5DF2\u5B8C\u6210 before the state is composed.",
+    description: "Returns the full console state: member roster with quotas and live status, recent group-chat messages (with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a \u5F85\u9A8C\u6536 task also carries reviewingSince \u2014 when its countdown started \u2014 and autoAcceptAt, the auto-acceptance deadline computed from the current \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting) \u2014 the member command set, the relay discipline text, the \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the \u5B50\u8FDB\u7A0B\u65E0\u54CD\u5E94\u5224\u5B9A setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any \u5F85\u9A8C\u6536 task past its deadline is flipped to \u5DF2\u5B8C\u6210 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows \u7279\u52A9\u65E0\u54CD\u5E94 instead of silence.",
     request: object({}),
     response: stateResponse,
     async handler(ctx) {
       const db = ctx.db();
       await ensureSeeded(ctx, db);
       await sweepAutoAccept(db);
+      await sweepUnresponsiveAssistants(db);
       return loadState(ctx, db);
     }
   }),
@@ -7284,6 +7465,7 @@ var Actions = {
     handler: async (ctx) => {
       const db = ctx.db();
       await sweepAutoAccept(db);
+      await sweepUnresponsiveAssistants(db);
       const [msg] = await db.select({ v: max(messages.id) }).from(messages);
       const [task] = await db.select({ id: max(tasks.id), updated: max(tasks.updatedAt) }).from(tasks);
       const [member] = await db.select({ v: max(members.id) }).from(members);
@@ -7535,10 +7717,11 @@ var Actions = {
     }
   }),
   sendMessage: defineAction({
-    description: "Posts a CEO message to the group chat (optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message \u2014 so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} \u2014 the composer's picker selections merged server-side with an '@\u6240\u6709\u4EBA'/'@\u540D\u79F0' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) \u2014 the agent it is about to spawn is that number's \u603B\u7ECF\u7406\u7279\u52A9 \u2014 synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @\u6240\u6709\u4EBA/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action \u2014 the message is already stored. The app itself never replies, assigns, or speaks for anyone.",
+    description: "Posts a CEO message to the group chat (optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message \u2014 so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} \u2014 the composer's picker selections merged server-side with an '@\u6240\u6709\u4EBA'/'@\u540D\u79F0' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) \u2014 the agent it is about to spawn is that number's \u603B\u7ECF\u7406\u7279\u52A9 \u2014 synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @\u6240\u6709\u4EBA/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action \u2014 the message is already stored. The app itself never replies, assigns, or speaks for anyone. Rework (task 100): quoting a task card \u2014 replyToTaskId (the card's \u8FD4\u5DE5 button; the server resolves the task's card message as the quote target) or quoting the card message itself via replyToId \u2014 marks the send as a rework continuation of that task: the task is flipped back to \u8FDB\u884C\u4E2D at send time (from \u5F85\u9A8C\u6536/\u5DF2\u5B8C\u6210/\u5DF2\u963B\u585E\uFF1B countdown cleared, card bumped to the newest stream position), and the context package gains a \u8FD4\u5DE5\u7EED\u529E section carrying the task's full handling record (task detail, dispatch context, linked messages, stage events, prompt-archive excerpts) with instructions to continue under the task's ORIGINAL assistant number and never create a new card. Task 103: when the mentions include the GM member himself (@Muse, @\u6240\u6709\u4EBA included), the server ALSO wakes the GM directly, bypassing the assistant for the GM's part \u2014 it writes a pending escalations row whose detail carries the message text and states the CEO @'d Muse asking the GM himself to reply/handle it (the external watcher relays pending rows to the GM), lights the GM's OWN typing signal (assistantNo null, inserted before the generic signal so it wins the unique member+trigger slot), and records an escalated stage event so the stage bar honestly shows the GM has been notified. When the GM is the ONLY mentioned member, no on-duty assistant is spawned at all; when other members are mentioned too, the assistant still spawns for their part and its package gains a section saying the GM's part is already handled directly \u2014 it must not escalate for the GM, answer for him, or relay to him.",
     request: object({
       body: string2().trim().max(2000),
       replyToId: number2().int().positive().optional(),
+      replyToTaskId: number2().int().positive().optional(),
       attachments: array(fileArg).max(9).optional(),
       mentions: mentionsArg.optional()
     }),
@@ -7551,6 +7734,18 @@ var Actions = {
       const ceo = (await db.select().from(members).where(eq(members.role, "ceo")).limit(1))[0];
       if (!ceo)
         throw new Error("\u7FA4\u6210\u5458\u6570\u636E\u4E0D\u5B8C\u6574\uFF1A\u7F3A\u5C11 CEO");
+      let replyToId = args.replyToId ?? null;
+      let reworkTaskId = null;
+      if (args.replyToTaskId != null) {
+        reworkTaskId = args.replyToTaskId;
+        const card = (await db.select().from(messages).where(and(eq(messages.taskId, args.replyToTaskId), eq(messages.kind, "assignment"))).orderBy(desc(messages.id)).limit(1))[0];
+        if (card)
+          replyToId = card.id;
+      } else if (replyToId != null) {
+        const quoted = (await db.select().from(messages).where(eq(messages.id, replyToId)).limit(1))[0];
+        if (quoted?.taskId != null)
+          reworkTaskId = quoted.taskId;
+      }
       const messageIds = [];
       let firstRow = true;
       let firstMentions = { all: false, ids: [] };
@@ -7561,7 +7756,7 @@ var Actions = {
           senderId: ceo.id,
           kind: "chat",
           body: "",
-          replyToId: firstRow ? args.replyToId ?? null : null,
+          replyToId: firstRow ? replyToId : null,
           mediaKind: media.kind,
           mediaBlobKey: media.blobKey,
           mediaName: file.filename,
@@ -7580,7 +7775,7 @@ var Actions = {
           kind: "chat",
           body: args.body,
           mentions: JSON.stringify(mentions),
-          replyToId: firstRow ? args.replyToId ?? null : null
+          replyToId: firstRow ? replyToId : null
         }).returning({ id: messages.id });
         const rowId = inserted[0]?.id;
         if (rowId != null) {
@@ -7614,45 +7809,85 @@ var Actions = {
             assistantNo = null;
           }
         }
+        let gmId = 2;
         try {
           const gm = (await db.select().from(members).where(eq(members.role, "gm")).limit(1))[0];
-          const gmId = gm?.id ?? 2;
+          if (gm)
+            gmId = gm.id;
+        } catch {}
+        const gmMentioned = firstMentions.all || firstMentions.ids.includes(gmId);
+        const hasOtherMention = firstMentions.all || firstMentions.ids.some((id) => id !== gmId && id !== ceo.id);
+        const spawnAssistant = !gmMentioned || hasOtherMention;
+        if (gmMentioned) {
+          try {
+            await db.insert(typingSignals).values({ memberId: gmId, triggerAt: firstCreatedAt, assistantNo: null }).onConflictDoNothing();
+            const bodyText = args.body ? truncateText(args.body, 1500) : "\uFF08\u65E0\u6587\u5B57\uFF09";
+            const detail = "CEO \u5728\u7FA4\u91CC @Muse\uFF08\u603B\u7ECF\u7406\u672C\u4EBA\uFF09\uFF0C\u8BF7\u603B\u7ECF\u7406\u672C\u4EBA\u56DE\u590D/\u5904\u7406\u8FD9\u6761\u6D88\u606F\uFF0C\u4E0D\u8981\u7ECF\u7279\u52A9\u4E2D\u8F6C\u3002" + (hasOtherMention ? "\u8FD9\u6761\u6D88\u606F\u540C\u65F6 @ \u4E86\u5176\u4ED6\u6210\u5458\uFF0C\u5176\u4ED6\u6210\u5458\u7684\u90E8\u5206\u7531\u5F53\u73ED\u7279\u52A9\u7167\u5E38\u5904\u7406\uFF0C\u603B\u7ECF\u7406\u53EA\u9700\u5904\u7406\u70B9\u540D\u81EA\u5DF1\u7684\u90E8\u5206\u3002" : "\u8FD9\u6761\u6D88\u606F\u53EA @ \u4E86\u603B\u7ECF\u7406\u672C\u4EBA\uFF0C\u670D\u52A1\u7AEF\u672A\u6D3E\u751F\u7279\u52A9\u5B50\u8FDB\u7A0B\uFF0C\u603B\u7ECF\u7406\u90E8\u5206\u7531\u4F60\u672C\u4EBA\u5904\u7406\u3002") + `\u6D88\u606F\u539F\u6587\uFF1A${bodyText}` + (mediaNote ? `\uFF08\u9644\u4EF6\uFF1A${mediaNote}\uFF09` : "");
+            await db.insert(escalations).values({
+              taskId: null,
+              messageId: dispatchId,
+              assistantNo: assistantNo ?? 1,
+              detail,
+              status: "pending"
+            });
+            await insertStageEvent(db, dispatchId, "escalated", "\u5DF2\u901A\u77E5\u603B\u7ECF\u7406\u672C\u4EBA\uFF1ACEO \u5728\u7FA4\u91CC @Muse\uFF0C\u8BF7\u603B\u7ECF\u7406\u672C\u4EBA\u56DE\u590D/\u5904\u7406");
+          } catch {}
+        }
+        try {
           const targetId = !firstMentions.all && firstMentions.ids.length === 1 ? firstMentions.ids[0] ?? gmId : gmId;
           const signalAssistantNo = targetId === gmId ? assistantNo : null;
           await db.insert(typingSignals).values({ memberId: targetId, triggerAt: firstCreatedAt, assistantNo: signalAssistantNo }).onConflictDoNothing();
         } catch {}
-        try {
-          const pkg = await buildContextPackage(db, {
-            id: dispatchId,
-            body: args.body,
-            mentions: firstMentions,
-            createdAt: firstCreatedAt,
-            mediaNote
-          }, assistantNo ?? 1);
-          if (assistantNo != null) {
-            try {
-              await db.insert(promptArchives).values({
-                kind: "assistant_input",
-                assistantNo,
-                triggerMessageId: dispatchId,
-                content: pkg
-              });
-            } catch {}
-          }
-          const result = await ctx.agent.spawnTask(pkg, {
-            expectsAction: "reportStage",
-            dedupeKey: `msg-${dispatchId}`
-          });
-          if (!result.ok) {
-            try {
-              await insertStageEvent(db, dispatchId, "spawn_failed", result.error);
-            } catch {}
-          }
-        } catch (e) {
+        let reworkSection;
+        if (reworkTaskId != null) {
           try {
-            await insertStageEvent(db, dispatchId, "spawn_failed", e instanceof Error ? e.message : String(e));
+            reworkSection = await buildReworkSection(db, reworkTaskId) ?? undefined;
+            const t = (await db.select().from(tasks).where(eq(tasks.id, reworkTaskId)).limit(1))[0];
+            if (t && ["reviewing", "done", "blocked", "review"].includes(t.status)) {
+              const now = new Date;
+              await db.update(tasks).set({ status: "working", reviewingSince: null, cardUpdatedAt: now, updatedAt: now }).where(eq(tasks.id, t.id));
+              if (t.assigneeId != null)
+                await syncMemberStatus(db, t.assigneeId);
+            }
           } catch {}
         }
+        if (spawnAssistant)
+          try {
+            const gmDirectSection = gmMentioned ? "\u3010\u603B\u7ECF\u7406\u90E8\u5206\u5DF2\u7531\u670D\u52A1\u7AEF\u76F4\u8FBE\u603B\u7ECF\u7406\u672C\u4EBA\u3011\u672C\u6761\u6D88\u606F\u540C\u65F6 @ \u4E86\u603B\u7ECF\u7406\u672C\u4EBA\uFF1A\u670D\u52A1\u7AEF\u5DF2\u76F4\u63A5\u5199\u5347\u7EA7\u8BB0\u5F55\u5524\u9192\u603B\u7ECF\u7406\u672C\u4EBA\u56DE\u590D/\u5904\u7406\u70B9\u540D\u4ED6\u7684\u90E8\u5206\uFF0C\u5E76\u5DF2\u4E3A\u4ED6\u70B9\u4EAE typing\u3002\u4F60\u4E0D\u8981\u518D\u4E3A\u603B\u7ECF\u7406\u8C03\u7528 escalateToGm\u3001\u4E0D\u8981\u4EE3\u603B\u7ECF\u7406\u56DE\u590D\u3001\u4E0D\u8981\u628A\u603B\u7ECF\u7406\u5217\u5165\u4E2D\u8F6C\u6216\u6D3E\u53D1\u5BF9\u8C61\uFF1B\u4F60\u53EA\u5904\u7406\u5176\u4ED6\u88AB @ \u6210\u5458\u7684\u90E8\u5206\uFF0C\u7167\u5E38\u5206\u8BCA\u3001\u6D3E\u53D1/\u4E2D\u8F6C\u5E76 reportStage \u6536\u5C3E\u3002\u603B\u7ECF\u7406\u7684\u56DE\u590D\u7531\u4ED6\u672C\u4EBA\u53D1\u51FA\uFF0C\u4E0D\u8981\u7B49\u4ED6\u3002" : undefined;
+            const extraSection = [reworkSection, gmDirectSection].filter(Boolean).join(`
+
+`) || undefined;
+            const pkg = await buildContextPackage(db, {
+              id: dispatchId,
+              body: args.body,
+              mentions: firstMentions,
+              createdAt: firstCreatedAt,
+              mediaNote
+            }, assistantNo ?? 1, extraSection);
+            if (assistantNo != null) {
+              try {
+                await db.insert(promptArchives).values({
+                  kind: "assistant_input",
+                  assistantNo,
+                  triggerMessageId: dispatchId,
+                  content: pkg
+                });
+              } catch {}
+            }
+            const result = await ctx.agent.spawnTask(pkg, {
+              expectsAction: "reportStage",
+              dedupeKey: `msg-${dispatchId}`
+            });
+            if (!result.ok) {
+              try {
+                await insertStageEvent(db, dispatchId, "spawn_failed", result.error);
+              } catch {}
+            }
+          } catch (e) {
+            try {
+              await insertStageEvent(db, dispatchId, "spawn_failed", e instanceof Error ? e.message : String(e));
+            } catch {}
+          }
       }
       return { ok: true, messageIds };
     }
@@ -7820,8 +8055,7 @@ ${body}`;
           `\u51ED\u8BC1\u72B6\u6001\uFF1A${member.credentialStatus === "saved" ? "\u5DF2\u8BB0\u5F55" : "\u672A\u8BB0\u5F55"}`
         ].join(`
 `),
-        commands: commands.map(({ token, name, description }) => fillCeo(`${token} ${name}\uFF1A${description}`, ceoTitle)).join(`
-`),
+        commands: renderCommandsText(commands, ceoTitle),
         gmMessage: ""
       };
     }
@@ -7843,7 +8077,7 @@ ${body}`;
     }
   }),
   memberPost: defineAction({
-    description: "Posts a member's command reply into the group verbatim \u2014 the body after the command token is stored and shown exactly as the member wrote it, never summarized or reworded. Kinds map to commands: chat=\u3010\u53D1\u8A00\u3011, question=\u3010\u63D0\u95EE\u3011 (to CEO/GM), progress=\u3010\u8FDB\u5EA6\u3011 (moves the linked task to \u8FDB\u884C\u4E2D\uFF09, result=\u3010\u6210\u679C\u3011 (marks the linked task done), blocked=\u3010\u963B\u585E\u3011 (moves the linked task to \u5DF2\u963B\u585E\uFF09. The optional taskStatus overrides the kind-derived task transition \u2014 pass taskStatus='reviewing' with a result post when the delivery still needs the CEO's acceptance \uFF08\u5F85\u9A8C\u6536 instead of \u5DF2\u5B8C\u6210\uFF09, or taskStatus='done' when the CEO has confirmed acceptance. Any @-mentions are recorded as data on the message (mentions {all, ids}, resolved from the optional picker input merged with an '@\u6240\u6709\u4EBA'/'@\u540D\u79F0' body scan). The app adds no follow-up messages of its own. Every post \u2014 GM or member, chat/progress/result/blocked alike \u2014 appears as its own standalone chat bubble; taskId only links status transitions, reply text is never folded into the task card or any system surface.",
+    description: "Posts a member's command reply into the group verbatim \u2014 the body after the command token is stored and shown exactly as the member wrote it, never summarized or reworded. Relay rules (CEO, 2026-12-11): every command token is stripped on relay \u2014 always pass only the body after the token, never the token itself (a member's \u3010\u56DE\u590D\u3011\u597D\u7684 enters the group as just \u597D\u7684\uFF09; and if a member's reply is \u3010\u4E0D\u56DE\u590D\u3011 or starts with \u3010\u4E0D\u56DE\u590D\u3011, do not call this action at all \u2014 nothing is posted and that member's relay ends silently. Kinds map to commands: chat=\u3010\u53D1\u8A00\u3011, question=\u3010\u63D0\u95EE\u3011 (to CEO/GM), progress=\u3010\u8FDB\u5EA6\u3011 (moves the linked task to \u8FDB\u884C\u4E2D\uFF09, result=\u3010\u6210\u679C\u3011 (marks the linked task done), blocked=\u3010\u963B\u585E\u3011 (moves the linked task to \u5DF2\u963B\u585E\uFF09. The optional taskStatus overrides the kind-derived task transition \u2014 pass taskStatus='reviewing' with a result post when the delivery still needs the CEO's acceptance \uFF08\u5F85\u9A8C\u6536 instead of \u5DF2\u5B8C\u6210\uFF09, or taskStatus='done' when the CEO has confirmed acceptance. Any @-mentions are recorded as data on the message (mentions {all, ids}, resolved from the optional picker input merged with an '@\u6240\u6709\u4EBA'/'@\u540D\u79F0' body scan). The app adds no follow-up messages of its own. Every post \u2014 GM or member, chat/progress/result/blocked alike \u2014 appears as its own standalone chat bubble; taskId only links status transitions, reply text is never folded into the task card or any system surface.",
     request: object({
       memberId: number2().int().positive(),
       kind: _enum(["chat", "question", "progress", "result", "blocked"]),
@@ -7941,6 +8175,42 @@ ${body}`;
       return { ok: true };
     }
   }),
+  listTaskBoard: defineAction({
+    description: "Returns EVERY task in lightweight board form (id, title, status, progress, assignee, assistant number, timestamps) for the task management board (task 106). getState keeps its 60-row, detail-rich task list for the chat stream and sidebar \u2014 raising that cap would bloat every poll with detail/dispatchContext payloads \u2014 so the board fetches this full, slim list when it opens and writes status changes back through updateTaskProgress.",
+    request: object({}),
+    response: object({
+      tasks: array(object({
+        id: number2(),
+        title: string2(),
+        status: _enum(["queued", "working", "review", "reviewing", "blocked", "done", "cancelled"]),
+        progress: number2(),
+        assigneeId: number2().nullable(),
+        assistantNo: number2().nullable(),
+        createdAt: string2(),
+        updatedAt: string2()
+      }))
+    }),
+    handler: async (ctx) => {
+      const db = ctx.db();
+      const rows = await db.select({
+        id: tasks.id,
+        title: tasks.title,
+        status: tasks.status,
+        progress: tasks.progress,
+        assigneeId: tasks.assigneeId,
+        assistantNo: tasks.assistantNo,
+        createdAt: tasks.createdAt,
+        updatedAt: tasks.updatedAt
+      }).from(tasks).orderBy(desc(tasks.updatedAt), desc(tasks.id));
+      return {
+        tasks: rows.map((t) => ({
+          ...t,
+          createdAt: t.createdAt.toISOString(),
+          updatedAt: t.updatedAt.toISOString()
+        }))
+      };
+    }
+  }),
   updateTaskProgress: defineAction({
     description: "Sets a task's progress percent and/or its status \u2014 card only (task 96): a pure progress/status update NEVER posts a chat message; the old auto-generated \u300C\u8FDB\u5EA6\u66F4\u65B0\uFF1AX%\u300D/\u300C\u72B6\u6001\u66F4\u65B0\uFF1A\u2026\u300D bubbles are gone, percentages live on the task card alone. An optional note still posts verbatim as a progress message, because it carries the member's own substantive words (the same standing as a memberPost \u3010\u8FDB\u5EA6\u3011 report) \u2014 never use a note just to restate a percentage. Without an explicit status, progress >= 100 completes the task and anything lower marks it working. Pass status explicitly for the other transitions: 'reviewing' when the work is delivered and waiting for the CEO's acceptance \uFF08\u5F85\u9A8C\u6536\uFF09, 'done' once the CEO confirms, 'blocked' when it cannot proceed \uFF08\u5DF2\u963B\u585E\uFF09, 'working' when a blocked task resumes.",
     request: object({
@@ -8007,33 +8277,44 @@ ${body}`;
     }
   }),
   updateSettings: defineAction({
-    description: "Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and \u2014 when provided \u2014 the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, and the \u81EA\u52A8\u9A8C\u6536\u65F6\u957F (autoAcceptHours, total hours a \u5F85\u9A8C\u6536 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting).",
+    description: "Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and \u2014 when provided \u2014 the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, the \u81EA\u52A8\u9A8C\u6536\u65F6\u957F (autoAcceptHours, total hours a \u5F85\u9A8C\u6536 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting), the \u5B50\u8FDB\u7A0B\u65E0\u54CD\u5E94\u5224\u5B9A (staleCheckSecs, one of 10/30/60 seconds; the out-of-app stale watcher re-reads it every time it schedules a check, so it applies immediately), and the \u72B6\u6001\u6761\u663E\u793A\u5F00\u5173 (showStageBar; default on \u2014 when off, the per-message stage status bar under chat bubbles is not shown; toggling it in settings saves immediately on its own and the chat UI refreshes at once, no save button or manual reload needed). discipline and commands are optional so a single switch can be saved alone without rewriting the rest of the settings form.",
     request: object({
-      discipline: string2().trim().min(1).max(8000),
-      commands: array(commandOut).min(1).max(12),
+      discipline: string2().trim().min(1).max(8000).optional(),
+      commands: array(commandOut).min(1).max(12).optional(),
       enterToSend: boolean2().optional(),
       syncAppTasks: boolean2().optional(),
+      showStageBar: boolean2().optional(),
       relayContextCount: relayContextCountSchema.optional(),
-      autoAcceptHours: autoAcceptHoursSchema.optional()
+      autoAcceptHours: autoAcceptHoursSchema.optional(),
+      staleCheckSecs: staleCheckSecsSchema.optional()
     }),
     response: okResponse,
     handler: async (ctx, args) => {
       const db = ctx.db();
-      const rows = [
-        { key: "discipline", value: args.discipline },
-        { key: "commands", value: JSON.stringify(args.commands) }
-      ];
+      const rows = [];
+      if (args.discipline !== undefined) {
+        rows.push({ key: "discipline", value: args.discipline });
+      }
+      if (args.commands !== undefined) {
+        rows.push({ key: "commands", value: JSON.stringify(args.commands) });
+      }
       if (args.enterToSend !== undefined) {
         rows.push({ key: "enter_to_send", value: String(args.enterToSend) });
       }
       if (args.syncAppTasks !== undefined) {
         rows.push({ key: "sync_app_tasks", value: String(args.syncAppTasks) });
       }
+      if (args.showStageBar !== undefined) {
+        rows.push({ key: "show_stage_bar", value: String(args.showStageBar) });
+      }
       if (args.relayContextCount !== undefined) {
         rows.push({ key: "relay_context_count", value: String(args.relayContextCount) });
       }
       if (args.autoAcceptHours !== undefined) {
         rows.push({ key: AUTO_ACCEPT_SETTING_KEY, value: String(args.autoAcceptHours) });
+      }
+      if (args.staleCheckSecs !== undefined) {
+        rows.push({ key: STALE_CHECK_SETTING_KEY, value: String(args.staleCheckSecs) });
       }
       for (const row of rows) {
         const existing = await db.select().from(settings).where(eq(settings.key, row.key)).limit(1);

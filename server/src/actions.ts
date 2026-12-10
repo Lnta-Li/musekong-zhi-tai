@@ -12,7 +12,7 @@
 // `createTask` / `memberPost` / `updateTaskProgress`.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gt, inArray, lte, max, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, lte, max, ne, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { ASSISTANT_AVATAR_BASE64, ASSISTANT_AVATAR_MIME } from "./assistantAvatar";
 
@@ -199,14 +199,18 @@ createdAt: z.string(),
 // The agreed member command set （口令集）. A member answers the GM on its own
 // platform with one of these tokens; whatever follows the token is relayed
 // into the group verbatim, under the member's own name — never summarized,
-// never reworded. The GM's own group messages are its real platform-bound
+// never reworded. The token itself is stripped on relay (only the body is
+// shown), and 【不回复】 lets a member decline to answer a message: the
+// relay then posts nothing and ends that member's relay silently. The GM's own group messages are its real platform-bound
 // words with the packed context (chat history, employee card, this command
 // set) hidden. The CEO can edit the descriptions and the relay discipline
 // in the console settings; these constants are only the built-in defaults.
 const commandOut = z.object({
 token: z.string(),
 name: z.string(),
-kind: z.enum(["chat", "question", "progress", "result", "blocked"]),
+// "noreply" never becomes a message: it is the member's way of declining
+// to answer (see the 【不回复】 entry below), so no message kind maps to it.
+kind: z.enum(["chat", "question", "progress", "result", "blocked", "noreply"]),
 description: z.string(),
 });
 
@@ -247,7 +251,37 @@ name: "阻塞说明",
 kind: "blocked",
 description: "说明卡点与所需协助，关联任务随即转「已阻塞」，总经理负责协调处理",
 },
+{
+token: "【不回复】",
+name: "不回复",
+kind: "noreply",
+description: "不必回复每条消息：决定不回复某条消息时，只回【不回复】即可，不要附带其他内容；中转子进程看到【不回复】（或以【不回复】开头的回复）时，不把任何内容发进群里，静默结束该成员的这次中转",
+},
 ];
+
+// General rules that travel with the command set wherever it is packed
+// (CEO, 2026-12-11): the relay strips every command token before a
+// member's words enter the group — only the body after the token is
+// shown — and a member may decline to answer with 【不回复】. Rendered
+// into both the member-bound relay package (getRelayPackage) and the
+// on-duty assistant's context package (buildContextPackage) through
+// renderCommandsText, so the two can never drift apart.
+const COMMAND_GENERAL_RULES = [
+"【口令通用规则】",
+"口令剔除：所有口令在中转进群时一律剔除，只呈现口令后面的正文，口令本身不显示。例如成员输出「【回复】好的」，群里只显示「好的」。【发言】【回复】【提问】【进度】【成果】【阻塞】【@成员名】等口令一律如此；正文中的 @提及保留为提及数据，正文按规则呈现。",
+"不回复：群成员不一定非要回复每条消息；决定不回复某条消息时，只回【不回复】即可。中转子进程看到成员回复为【不回复】（或以【不回复】开头）时，不把任何内容发进群里，静默结束该成员的中转。",
+].join("\n");
+
+function renderCommandsText(
+commands: z.infer<typeof commandOut>[],
+ceoTitle: string,
+): string {
+return [
+...commands.map((c) => fillCeo(`${c.token} ${c.name}：${c.description}`, ceoTitle)),
+"",
+COMMAND_GENERAL_RULES,
+].join("\n");
+}
 
 const DEFAULT_DISCIPLINE = [
 "本群是回合制工作群，不是即时聊天：成员的工作与发言以状态更新的形式陆续出现；CEO 与总经理之间可以即时对话。",
@@ -356,10 +390,18 @@ commands: z.array(commandOut),
 discipline: z.string(),
 enterToSend: z.boolean(),
 syncAppTasks: z.boolean(),
+// 状态条显示开关 (task 109): whether the per-message stage status bar
+// under a chat bubble is shown at all. Default on; off hides the bar
+// entirely (stage events are still recorded server-side).
+showStageBar: z.boolean(),
 relayContextCount: z.number(),
 // 自动验收时长 in total hours (task 99): how long a 待验收 task may
 // sit before it is auto-accepted; 0 = auto-acceptance off.
 autoAcceptHours: z.number(),
+// 子进程无响应判定 in seconds (task 101): how long a CEO message may
+// sit with no stage event and no reply before the out-of-app stale
+// watcher judges the spawned assistant silently gone. One of 10/30/60.
+staleCheckSecs: z.number(),
 typingSignals: z.array(typingSignalOut),
 stageEvents: z.array(stageEventOut),
 // The shared assistant avatar (one image for every numbered
@@ -383,6 +425,18 @@ const relayContextCountSchema = z.int().positive();
 const AUTO_ACCEPT_SETTING_KEY = "auto_accept_hours";
 const DEFAULT_AUTO_ACCEPT_HOURS = 24;
 const autoAcceptHoursSchema = z.number().int().min(0).max(31 * 24);
+
+// 子进程无响应判定 (task 101, 2026-12-11): the settings key
+// stale_check_secs holds how many seconds a CEO group message may sit
+// with no stage event and no reply before the event-driven stale
+// watcher (ops/console-stale-watcher.py, outside the app) judges the
+// spawned assistant silently gone and escalates to the GM. Only three
+// values are offered — 10 / 30 / 60 seconds, default 30. The watcher
+// re-reads this key every time it schedules a check, so a settings
+// change takes effect immediately, with no restart.
+const STALE_CHECK_SETTING_KEY = "stale_check_secs";
+const DEFAULT_STALE_CHECK_SECS = 30;
+const staleCheckSecsSchema = z.union([z.literal(10), z.literal(30), z.literal(60)]);
 
 type StateResponse = z.infer<typeof stateResponse>;
 
@@ -442,8 +496,10 @@ commands: z.infer<typeof commandOut>[];
 discipline: string;
 enterToSend: boolean;
 syncAppTasks: boolean;
+showStageBar: boolean;
 relayContextCount: number;
 autoAcceptHours: number;
+staleCheckSecs: number;
 assistantAvatarBlobKey: string | null;
 }> {
 const rows = await db.select().from(schema.settings);
@@ -453,8 +509,13 @@ let enterToSend = false;
 // 「同步App私聊任务」defaults to OFF: a stored row always wins; only
 // an install that never saved the setting falls back to false.
 let syncAppTasks = false;
+// 「状态条」显示开关 defaults to ON (task 109): a stored row always
+// wins; only an install that never saved the setting shows the bar,
+// matching the pre-setting behaviour.
+let showStageBar = true;
 let relayContextCount = DEFAULT_RELAY_CONTEXT_COUNT;
 let autoAcceptHours = DEFAULT_AUTO_ACCEPT_HOURS;
+let staleCheckSecs = DEFAULT_STALE_CHECK_SECS;
 let assistantAvatarBlobKey: string | null = null;
 for (const row of rows) {
 if (row.key === "assistant_avatar_blob_key" && row.value.trim()) {
@@ -477,10 +538,15 @@ if (row.key === AUTO_ACCEPT_SETTING_KEY && row.value.trim()) {
 const parsed = autoAcceptHoursSchema.safeParse(Number(row.value));
 if (parsed.success) autoAcceptHours = parsed.data;
 }
+if (row.key === STALE_CHECK_SETTING_KEY && row.value.trim()) {
+const parsed = staleCheckSecsSchema.safeParse(Number(row.value));
+if (parsed.success) staleCheckSecs = parsed.data;
+}
 if (row.key === "enter_to_send") enterToSend = row.value === "true";
 if (row.key === "sync_app_tasks") syncAppTasks = row.value === "true";
+if (row.key === "show_stage_bar") showStageBar = row.value === "true";
 }
-return { commands, discipline, enterToSend, syncAppTasks, relayContextCount, autoAcceptHours, assistantAvatarBlobKey };
+return { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey };
 }
 
 /** Upserts one settings row by key. */
@@ -548,6 +614,7 @@ const defaults: { key: string; value: string }[] = [
 { key: "sync_app_tasks", value: "false" },
 { key: "relay_context_count", value: String(DEFAULT_RELAY_CONTEXT_COUNT) },
 { key: AUTO_ACCEPT_SETTING_KEY, value: String(DEFAULT_AUTO_ACCEPT_HOURS) },
+{ key: STALE_CHECK_SETTING_KEY, value: String(DEFAULT_STALE_CHECK_SECS) },
 ];
 for (const row of defaults) {
 await db.insert(schema.settings).values(row).onConflictDoNothing();
@@ -635,6 +702,146 @@ await syncMemberStatus(db, memberId);
 return flipped;
 }
 
+/**
+ * Unresponsive-assistant guard (task 100): every CEO message spawns an
+ * on-duty assistant that must reportStage at least once (even a
+ * no_action verdict). When a message's dispatch anchor has NO stage
+ * event at all 3 minutes after it was sent, the assistant evidently
+ * died silently — the program writes one terminal `no_response` stage
+ * event itself, so the message's stage bar surfaces 「特助无响应」
+ * instead of the message vanishing without a trace. The same verdict
+ * deletes the dead assistant's typing signals for that trigger, so
+ * its 「正在输入中」 indicator goes out with the notice. Runs lazily at
+ * the head of getState / getChangeStamp like the auto-accept sweep;
+ * the insert bumps the stage-event max id, which moves the change
+ * stamp and makes open clients refetch. Only messages from the last
+ * 2 hours are eligible — the guard exists to catch live drops, not to
+ * retro-flag history. Anchor rule mirrors sendMessage: a text row is
+ * always its send's anchor; a media row is the anchor only when no
+ * CEO text row followed it within seconds (the text anchors instead)
+ * and no sibling media row precedes it within seconds (that one is
+ * the batch's first row).
+ */
+async function sweepUnresponsiveAssistants(db: Db): Promise<void> {
+const now = Date.now();
+const staleBefore = new Date(now - 3 * 60_000);
+const floor = new Date(now - 2 * 3_600_000);
+const ceo = (
+await db.select().from(schema.members).where(eq(schema.members.role, "ceo")).limit(1)
+)[0];
+if (!ceo) return;
+const candidates = await db
+.select()
+.from(schema.messages)
+.where(
+and(
+eq(schema.messages.senderId, ceo.id),
+lte(schema.messages.createdAt, staleBefore),
+gt(schema.messages.createdAt, floor),
+),
+)
+.orderBy(desc(schema.messages.id))
+.limit(50);
+if (candidates.length === 0) return;
+const staged = await db
+.select({ messageId: schema.stageEvents.messageId })
+.from(schema.stageEvents)
+.where(inArray(schema.stageEvents.messageId, candidates.map((m) => m.id)));
+const stagedIds = new Set(staged.map((s) => s.messageId));
+for (const m of candidates) {
+if (stagedIds.has(m.id)) continue;
+let isAnchor = m.body.trim().length > 0;
+if (!isAnchor) {
+// Media row: it anchored its send only when it is the batch's
+// first row and no text row followed (a following text row is
+// the anchor instead).
+const t = m.createdAt.getTime();
+const siblings = await db
+.select({ id: schema.messages.id, body: schema.messages.body, mediaKind: schema.messages.mediaKind, createdAt: schema.messages.createdAt })
+.from(schema.messages)
+.where(
+and(
+eq(schema.messages.senderId, ceo.id),
+gt(schema.messages.createdAt, new Date(t - 10_000)),
+lte(schema.messages.createdAt, new Date(t + 10_000)),
+),
+)
+.orderBy(asc(schema.messages.id));
+const hasTextAfter = siblings.some(
+(s) => s.body.trim().length > 0 && s.createdAt.getTime() > t && s.createdAt.getTime() <= t + 5_000,
+);
+const hasMediaBefore = siblings.some(
+(s) => s.mediaKind != null && s.createdAt.getTime() < t && s.createdAt.getTime() >= t - 5_000,
+);
+isAnchor = !hasTextAfter && !hasMediaBefore;
+}
+if (!isAnchor) continue;
+// Which assistant did this message spawn? The prompt archive's
+// assistant_input row names it (same lookup the out-of-app stale
+// watcher makes); the typing signal lit for this trigger names it
+// too. Either may be absent (archive write raced the drop), in
+// which case the event keeps a null number, as before.
+let deadAssistantNo: number | null = null;
+const arch = (
+await db
+.select({ assistantNo: schema.promptArchives.assistantNo })
+.from(schema.promptArchives)
+.where(
+and(
+eq(schema.promptArchives.kind, "assistant_input"),
+eq(schema.promptArchives.triggerMessageId, m.id),
+),
+)
+.orderBy(desc(schema.promptArchives.id))
+.limit(1)
+)[0];
+if (arch) deadAssistantNo = arch.assistantNo;
+if (deadAssistantNo == null) {
+const sig = (
+await db
+.select({ assistantNo: schema.typingSignals.assistantNo })
+.from(schema.typingSignals)
+.where(
+and(
+eq(schema.typingSignals.triggerAt, m.createdAt),
+isNotNull(schema.typingSignals.assistantNo),
+),
+)
+.limit(1)
+)[0];
+if (sig?.assistantNo != null) deadAssistantNo = sig.assistantNo;
+}
+await db.insert(schema.stageEvents).values({
+messageId: m.id,
+stage: "no_response",
+detail: "派生特助超过 3 分钟未上报任何阶段，疑似无响应",
+assistantNo: deadAssistantNo,
+});
+// The verdict kills the dead assistant's 「正在输入中」 with it
+// (task 101 follow-up, CEO 2026-12-11): delete that assistant's
+// typing signals for this trigger, so the indicator goes out in
+// the same state fetch that first shows 特助无响应 — a corpse
+// must not keep "typing" under its own death notice. Scoped to
+// this message's trigger time and that assistant number only; a
+// newer message's signal is never touched. Best-effort: presence
+// cleanup never fails the guard.
+if (deadAssistantNo != null) {
+try {
+await db
+.delete(schema.typingSignals)
+.where(
+and(
+eq(schema.typingSignals.assistantNo, deadAssistantNo),
+eq(schema.typingSignals.triggerAt, m.createdAt),
+),
+);
+} catch {
+// presence cleanup only
+}
+}
+}
+}
+
 async function loadState(ctx: Ctx, db: Db): Promise<StateResponse> {
 const memberRows = await db
 .select()
@@ -672,7 +879,7 @@ const escalationRows = await db
 .from(schema.escalations)
 .where(eq(schema.escalations.status, "pending"))
 .orderBy(asc(schema.escalations.id));
-const { commands, discipline, enterToSend, syncAppTasks, relayContextCount, autoAcceptHours, assistantAvatarBlobKey } =
+const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey } =
 await loadSettings(db);
 
 const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
@@ -701,6 +908,26 @@ const extra = await db
 .from(schema.messages)
 .where(inArray(schema.messages.id, missingQuoteIds));
 for (const r of extra) byId.set(r.id, r);
+}
+// Task titles for quote targets that are task cards (task 100): a
+// card message's body is empty, so a quote of it (a rework quote, or
+// a plain quote of the card) names the task — 「#编号 标题」 — instead
+// of falling through to the media fallbacks. Titles come from the
+// loaded task page, with any stragglers fetched directly.
+const taskTitleById = new Map(taskRows.map((t) => [t.id, t.title]));
+const missingTaskIds = [
+...new Set(
+[...byId.values()]
+.map((r) => r.taskId)
+.filter((id): id is number => id != null && !taskTitleById.has(id)),
+),
+];
+if (missingTaskIds.length > 0) {
+const extraTasks = await db
+.select()
+.from(schema.tasks)
+.where(inArray(schema.tasks.id, missingTaskIds));
+for (const t of extraTasks) taskTitleById.set(t.id, t.title);
 }
 
 const activeByMember = new Map<number, { id: number; title: string; progress: number}>();
@@ -751,7 +978,12 @@ let replyTo: StateResponse["messages"][number]["replyTo"] = null;
 if (r.replyToId!= null) {
 const target = byId.get(r.replyToId);
 if (target) {
-const snippet = target.body.trim()
+const snippet =
+target.kind === "assignment" && target.taskId != null
+? taskTitleById.has(target.taskId)
+? `#${target.taskId} ${taskTitleById.get(target.taskId)}`
+: "任务卡"
+: target.body.trim()
 ? target.body.trim().slice(0, 60)
 : target.mediaKind === "video"
 ? target.mediaName || "视频"
@@ -805,8 +1037,10 @@ commands,
 discipline,
 relayContextCount,
 autoAcceptHours,
+staleCheckSecs,
 enterToSend,
 syncAppTasks,
+showStageBar,
 stageEvents: stageRows
 .slice()
 .reverse()
@@ -1137,7 +1371,7 @@ async function buildContextPackage(
   assistantNo: number,
   extraInstruction?: string,
 ): Promise<string> {
-  const { discipline, commands } = await loadSettings(db);
+  const { discipline, commands, relayContextCount } = await loadSettings(db);
   const memberRows = await db
     .select()
     .from(schema.members)
@@ -1193,9 +1427,7 @@ async function buildContextPackage(
   const gmRow = memberRows.find((m) => m.role === "gm");
   const gmId = gmRow?.id ?? 2;
   const gmName = gmRow?.name ?? "Muse";
-  const commandsText = commands
-    .map((c) => fillCeo(`${c.token} ${c.name}：${c.description}`, ceoTitle))
-    .join("\n");
+  const commandsText = renderCommandsText(commands, ceoTitle);
   // Member platform routes are generated from the roster: each tool
   // member's platform_kind selects the generic route instructions and
   // its platform_url (when set) is the conversation to open — no
@@ -1226,17 +1458,22 @@ async function buildContextPackage(
     "- 任务型：立刻让承接人本人发任务卡（createtask，assigneeId=承接人，assistantNo=你的编号；归入已有任务时沿用该任务的编号）；真正开始执行后更新为进行中；进度百分比只用 updateTaskProgress 更新任务卡片，绝不为报百分比单独发消息（百分比不上气泡）；成员有实质内容的进度汇报与成果，仍以承接人身份用 memberpost（progress/result）原文单独发聊天消息（带 taskId 只更新状态，消息本身独立成气泡），绝不写进任务卡。派发成员平台时用 getRelayPackage 取上下文＋员工卡＋口令打包发送，并用 setTaskDispatchContext 记录派发包。",
     "- 提示词存档：每次你把一段完整输入发往某个成员平台之后，必须立刻调用 recordDispatchPrompt 把刚发出的那段完整输入原文一字不差地存档（assistantNo=你的编号、memberId=目标成员 id、taskId=关联任务 id（有才传）、prompt=发出的完整输入原文）。任务型派发即使已经用 setTaskDispatchContext 记过 dispatchContext，也要照样再存一份到 recordDispatchPrompt——" + ceoTitle + " 在消息右键菜单「查看输入提示词」里统一从存档读取，漏存就等于他看不到这次派发。",
     "- 任务状态五态，必须如实流转，绝不让任务假挂在进行中：准备中（queued，刚建卡）→ 进行中（working，真正在推进）→ 待验收（reviewing，交付完成、等 " + ceoTitle + " 验收）→ 已完成（done，" + ceoTitle + " 确认通过）；无法推进时转已阻塞（blocked）。你或成员交付完成、成果要等 " + ceoTitle + " 验收时，把任务转待验收：memberpost kind=result 带 taskStatus=\"reviewing\"，或 updatetaskprogress 带 status=\"reviewing\"——不要留在进行中，也不要直接标已完成。" + ceoTitle + " 在群里确认通过（「可以」「验收通过」等）后，把任务转已完成（updatetaskprogress status=\"done\" 或 memberpost 带 taskStatus=\"done\"）。平台拒绝、登录卡住、额度不足等无法推进时转已阻塞并如实汇报：memberpost kind=blocked 会自动把关联任务转已阻塞，也可用 updatetaskprogress status=\"blocked\"；阻塞解除、恢复推进时再转回进行中。",
-    "- 对话型：不发任务卡、不发分派帖，直接把消息送到被 @ 成员的平台，等真实回复后以其身份原文发出（memberpost kind=chat）。@所有人逐个送达有文字能力的成员，谁先回复谁先发。",
-    `- 问总经理本人或未指名成员的一般提问/聊天：以特助身份直接回复（memberpost memberId=${gmId}＋assistantNo=你的编号）。`,
+    "- 对话型（@ 了指定成员）：不发任务卡、不发分派帖，按原中转规则把消息送到被 @ 成员的平台，等真实回复后以其身份原文发出（memberpost kind=chat）。@所有人时按下一条的并行方式送达每一位可文字聊天的成员，谁先回复谁先发。",
+    `- 未指名聊天（没有 @ 任何成员的一般提问/闲聊）：你绝不自己在群里回复聊天内容——特助只处理工作与任务，聊天回复只能由成员本人产生，绝不以特助身份拟一段聊天回复发进群里。具体做法：用 subagent.spawn 为每一位可文字聊天的成员各派一个子进程并行中转，每个子进程只负责一个成员的平台：把 getRelayPackage 取到的中转包（最近 ${relayContextCount} 条群消息上下文＋该成员员工卡＋口令，即内置提示词）连同本条新消息发进该成员平台，启动中转时先为该成员发 typingSignal；等到该成员的真实回复后，以该成员身份原文发回群里（memberpost kind=chat，不带 assistantNo），先回先发。无文字聊天能力的成员不派子进程（其特别约定照旧）。你本人只做派发协调与阶段收尾（reportStage：dispatching=已并行派发给全体可文字聊天成员、waiting=等待成员回复、replied=已收到某成员回复、done=全部收尾），不串行逐个操作平台，不为这件事上报总经理分配。同时必须同步通知总经理本人参与回复：并行派发的同时调用 escalateToGm（messageId=本条消息 id、assistantNo=你的编号、detail 写明这是聊天参与通知、不是任务，并附上本条消息原文，请总经理以总经理身份在群里回复这条聊天）——总经理也是群成员，无 @ 的聊天他同样要参与回复，不能只有成员回、总经理缺席。总经理被唤醒后会自己以总经理身份进群回复；你不要等总经理回复才收尾，成员中转照常先回先发，收尾流程不变。`,
+    `- 明确点名问总经理本人的问题：仍以特助身份代总经理回复（memberpost memberId=${gmId}＋assistantNo=你的编号）；总经理本人参与讨论的规则不变，不受上一条影响。`,
     "- 你以总经理名义做的派发、协调发言（createtask 的 announcement、协调帖）同样带 assistantNo、以特助身份呈现；成员本人回复仍以成员身份原文发出、不带 assistantNo。",
     "- 成员回复原文完整呈现，绝不摘要改写转述；绝不编造成员发言、进度、成果；做不到如实发阻塞说明。",
+    "- 口令剔除：成员回复中转进群时，一律剔除开头的口令、只发口令后的正文——memberpost 的 body 只填正文，绝不带【发言】【回复】【提问】【进度】【成果】【阻塞】等口令本身（例如成员输出「【回复】好的」，群里只发「好的」）；正文里的 @提及照常解析为提及数据。子进程中转同样适用此规则。",
+    "- 成员回【不回复】：成员回复为【不回复】、或以【不回复】开头时，绝不把任何内容发进群里（不发 memberpost、不发解释或占位消息），该成员的中转静默结束；你本人的阶段汇报照常收尾。子进程中转同样适用此规则。",
     "- 日常聊天简短口语、无轮次概念；群内发言绝不提中转/同步/派生/代理等幕后机制。",
-    `- 启动每个成员的平台中转时，先为该成员发 typingSignal（memberId＋triggerAt=当前时间），按实际启动顺序；为你自己发 typingSignal 时 memberId=${gmId} 并带 assistantNo=你的编号，为成员发时不带 assistantNo。`,
+    `- 启动每个成员的平台中转时，先为该成员发 typingSignal（memberId＋triggerAt=当前时间），按实际启动顺序；未指名聊天的并行中转里，由每个子进程在启动自己负责的那个成员的平台时为该成员发。为你自己发 typingSignal 时 memberId=${gmId} 并带 assistantNo=你的编号，为成员发时不带 assistantNo。`,
     "- 回复与系统信息分离：任务卡只记原始命令与状态，reportStage 的 detail 只写一句系统状态（谁/什么阶段/任务号）；要回复 " + ceoTitle + " 的内容——总经理的、其他成员的都一样——必须单独发一条新的聊天消息（memberpost），绝不放进任务卡、状态条 detail 或任何系统信息里。",
     "- 每个真实阶段都 reportStage：triaged 分诊结论、dispatching 正在派发给谁、waiting 等待谁回复、replied 已收到谁回复、done 处理完成、blocked 阻塞原因。detail 只写一句系统状态（具体对象/任务号），不写回复正文。全部处理完最后报 done。",
     "",
     "【升级规则】",
-    "以下事你做不了，不要硬撑、不要假装完成：空间应用构建/发布部署、git 提交与推送、需要总经理本人权限或决策的事项。碰到时：先以特助身份建好任务卡（已有卡则用原卡），调用 escalateToGm 写清卡点与需要总经理做什么（taskId=任务卡 id，有卡才传；messageId=本条消息 id；assistantNo=你的编号；detail=卡点与需要总经理做的事），reportStage(stage=\"escalated\")，在群里以特助身份如实说一句已上报总经理处理，然后结束。总经理会被唤醒亲自执行并进群汇报，你不要原地等待。上报总经理的任务，在总经理发布汇报后由总经理本人转待验收或已完成——你上报后不要再自行改动该任务的状态。",
+    "权限墙只有三件：空间应用构建/发布部署、git 提交与推送、需要总经理本人权限或决策的事项。除此之外的事——包括直接修改空间应用代码——你都可以自己做；不要硬撑、不要假装完成，也不要一碰到改代码就直接上报。",
+    "改代码类任务的流程：先自己把代码改完（能跑 typecheck 就跑一遍），改完再调用 escalateToGm 上报「代码已改完待构建发布」，detail 写清改了哪些文件、每个文件改了什么、验证结果（typecheck／自测结论）。若未完成任务清单里已有其他代码类任务在改同一个应用，在 detail 里注明可能冲突的文件，提醒总经理留意。总经理收到后只负责派构建发布与验收汇报。",
+    "碰到权限墙时：先以特助身份建好任务卡（已有卡则用原卡），调用 escalateToGm 写清卡点与需要总经理做什么（taskId=任务卡 id，有卡才传；messageId=本条消息 id；assistantNo=你的编号；detail=卡点与需要总经理做的事），reportStage(stage=\"escalated\")，在群里以特助身份用一句话简单说明上报原因（如「代码已改完，我没有构建发布权限，已上报总经理发布」）——一句话带过，不要长篇解释，也不要只说已上报、不说原因，然后结束。总经理会被唤醒亲自执行并进群汇报，你不要原地等待。上报总经理的任务，在总经理发布汇报后由总经理本人转待验收或已完成——你上报后不要再自行改动该任务的状态。",
     "",
     "【成员平台路线】",
     ...routeLines,
@@ -1259,6 +1496,156 @@ async function buildContextPackage(
   ];
   if (extraInstruction) parts.push("", extraInstruction);
   return parts.join("\n");
+}
+
+/**
+ * The full handling record of one task, assembled for a rework
+ * dispatch (task 100): when the CEO quotes a task card — the card's
+ * 返工 button (sendMessage's replyToTaskId) or quoting the card
+ * message itself — and sends rework instructions, sendMessage
+ * appends this section to the spawned assistant's context package so
+ * the continuation works from the task's complete history instead of
+ * starting cold: the task row itself (detail, status, progress,
+ * assignee, its original assistant number), its recorded dispatch
+ * context, every message linked to the task (its card, posts carrying
+ * the task id, and messages quoting any of those), the stage events
+ * reported on those messages, and excerpts of the archived prompts
+ * behind it (member dispatches recorded against the task, plus the
+ * latest spawn package of the task's own assistant). Returns null
+ * when the task no longer exists.
+ */
+async function buildReworkSection(db: Db, taskId: number): Promise<string | null> {
+  const task = (
+    await db.select().from(schema.tasks).where(eq(schema.tasks.id, taskId)).limit(1)
+  )[0];
+  if (!task) return null;
+  const memberRows = await db.select().from(schema.members);
+  const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
+  const roleById = new Map(memberRows.map((m) => [m.id, m.role]));
+  const ceoTitle = ceoTitleOf(memberRows);
+  const displayNameOf = (senderId: number | null, assistantNo: number | null): string => {
+    if (senderId == null) return "系统";
+    if (assistantNo != null && roleById.get(senderId) === "gm") {
+      return `${assistantNameOf(assistantNo)}（特助）`;
+    }
+    return nameById.get(senderId) ?? `成员#${senderId}`;
+  };
+  const linked = await db
+    .select()
+    .from(schema.messages)
+    .where(eq(schema.messages.taskId, taskId))
+    .orderBy(asc(schema.messages.id))
+    .limit(60);
+  const related = [...linked];
+  if (linked.length > 0) {
+    const quoting = await db
+      .select()
+      .from(schema.messages)
+      .where(inArray(schema.messages.replyToId, linked.map((m) => m.id)))
+      .orderBy(asc(schema.messages.id))
+      .limit(40);
+    for (const q of quoting) {
+      if (!related.some((r) => r.id === q.id)) related.push(q);
+    }
+    related.sort((a, b) => a.id - b.id);
+  }
+  const messageLines =
+    related.length > 0
+      ? related
+          .map((m) => {
+            const body = m.body.trim()
+              ? truncateText(m.body.trim(), 300)
+              : m.mediaKind
+                ? `[附件 ${m.mediaKind} ${m.mediaName || ""}]`
+                : "（任务卡）";
+            return `- [${m.createdAt.toISOString()}] ${displayNameOf(m.senderId, m.assistantNo)}（${m.kind}）：${body}`;
+          })
+          .join("\n")
+      : "无";
+  let stageLines = "无";
+  if (related.length > 0) {
+    const events = await db
+      .select()
+      .from(schema.stageEvents)
+      .where(inArray(schema.stageEvents.messageId, related.map((m) => m.id)))
+      .orderBy(asc(schema.stageEvents.id))
+      .limit(80);
+    if (events.length > 0) {
+      stageLines = events
+        .map(
+          (e) =>
+            `- [${e.createdAt.toISOString()}] 消息${e.messageId} ${e.stage}${e.assistantNo != null ? `（特助 ${assistantNameOf(e.assistantNo)}）` : ""}：${truncateText(e.detail, 200) || "无"}`,
+        )
+        .join("\n");
+    }
+  }
+  const archives = await db
+    .select()
+    .from(schema.promptArchives)
+    .where(eq(schema.promptArchives.taskId, taskId))
+    .orderBy(desc(schema.promptArchives.id))
+    .limit(6);
+  let archiveLines =
+    archives.length > 0
+      ? archives
+          .map(
+            (a) =>
+              `- [${a.createdAt.toISOString()}] 发往 ${a.memberId != null ? (nameById.get(a.memberId) ?? `#${a.memberId}`) : "成员"} 的派发输入（节选）：${truncateText(a.content.replace(/\s+/g, " "), 300)}`,
+          )
+          .join("\n")
+      : "无";
+  if (task.assistantNo != null) {
+    const input = (
+      await db
+        .select()
+        .from(schema.promptArchives)
+        .where(
+          and(
+            eq(schema.promptArchives.kind, "assistant_input"),
+            eq(schema.promptArchives.assistantNo, task.assistantNo),
+          ),
+        )
+        .orderBy(desc(schema.promptArchives.id))
+        .limit(1)
+    )[0];
+    if (input) {
+      archiveLines += `\n- 该任务特助最近一份输入包（节选）：${truncateText(input.content.replace(/\s+/g, " "), 300)}`;
+    }
+  }
+  const dc = task.dispatchContext;
+  const dispatchText = dc
+    ? [
+        `相关上下文：${truncateText(dc.context, 1200)}`,
+        `员工卡：${truncateText(dc.employeeCard, 1200)}`,
+        `口令集：${truncateText(dc.commands, 800)}`,
+        `总经理发言：${truncateText(dc.gmMessage, 1200)}`,
+      ].join("\n")
+    : "无记录";
+  return [
+    `【返工续办：任务 #${task.id}「${task.title}」】`,
+    `这是 ${ceoTitle} 对任务 #${task.id} 的返工要求（本次新消息正文即返工要求），不是新任务：绝不要新建任务卡。先 reportStage(stage="attached", detail="返工续办任务 #${task.id}")，再按下面的完整记录续办。`,
+    task.assistantNo != null
+      ? `沿用该任务原来的特助内部编号 assistantNo=${task.assistantNo} 发帖、报阶段与更新卡片：同一任务自始至终同一个特助身份。你在上下文包头部领到的新编号只用于本次分诊汇报本身，任务相关的帖子一律用 ${task.assistantNo}。`
+      : "该任务没有记录特助编号：任务相关的帖子用你自己的编号。",
+    `任务状态：程序已在发送时将其转回「进行中」（原本就在进行中则保持不变）。按返工要求继续执行：需要派发成员平台时照常打包派发（getRelayPackage）并在发出后 recordDispatchPrompt 存档；处理完成、成果待 ${ceoTitle} 验收时把任务转「待验收」（memberpost kind=result 带 taskStatus="reviewing"，或 updateTaskProgress status="reviewing"），不要直接标已完成；无法推进时转「已阻塞」并如实汇报。`,
+    "",
+    "【任务完整处理记录】",
+    `任务：#${task.id} ${task.title}`,
+    `状态=${TASK_STATUS_LABEL[task.status] ?? task.status} 进度=${task.progress}% 承接人=${task.assigneeId != null ? (nameById.get(task.assigneeId) ?? `#${task.assigneeId}`) : "未指派"} 特助内部编号=${task.assistantNo ?? "无"}`,
+    `创建时间=${task.createdAt.toISOString()} 最近更新=${task.updatedAt.toISOString()}`,
+    `任务详情：${task.detail || "无"}`,
+    task.result ? `已存交付结果：${truncateText(task.result, 800)}` : "",
+    "派发上下文：",
+    dispatchText,
+    "相关消息（按时间）：",
+    messageLines,
+    "历次阶段事件：",
+    stageLines,
+    "提示词存档摘要：",
+    archiveLines,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 /**
@@ -1334,7 +1721,7 @@ function quotaRefreshPlan(member: {
 export const Actions = {
 getState: defineAction({
 description:
-"Returns the full console state: member roster with quotas and live status, recent group-chat messages (with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a 待验收 task also carries reviewingSince — when its countdown started — and autoAcceptAt, the auto-acceptance deadline computed from the current 自动验收时长 setting) — the member command set, the relay discipline text, the 自动验收时长 setting in total hours (autoAcceptHours; 0 = auto-acceptance off), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any 待验收 task past its deadline is flipped to 已完成 before the state is composed.",
+"Returns the full console state: member roster with quotas and live status, recent group-chat messages (with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a 待验收 task also carries reviewingSince — when its countdown started — and autoAcceptAt, the auto-acceptance deadline computed from the current 自动验收时长 setting) — the member command set, the relay discipline text, the 自动验收时长 setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the 子进程无响应判定 setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any 待验收 task past its deadline is flipped to 已完成 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows 特助无响应 instead of silence.",
 request: z.object({}),
 response: stateResponse,
 async handler(ctx) {
@@ -1347,6 +1734,10 @@ await ensureSeeded(ctx, db);
 // has passed before the state is read, so the response never shows
 // an overdue card as still waiting.
 await sweepAutoAccept(db);
+// Unresponsive-assistant guard (task 100): surface a no_response
+// stage on any recent CEO message whose spawned assistant never
+// reported a single stage.
+await sweepUnresponsiveAssistants(db);
 return loadState(ctx, db);
 },
 }),
@@ -1362,6 +1753,10 @@ const db = ctx.db<typeof schema>();
 // composed — a flip bumps tasks.updatedAt, so the stamp itself
 // reports the change and polling clients refetch the full state.
 await sweepAutoAccept(db);
+// Unresponsive-assistant guard (task 100): a no_response insert
+// bumps the stage-event max id inside this same stamp, so polling
+// clients learn about it within one tick.
+await sweepUnresponsiveAssistants(db);
 const [msg] = await db
 .select({ v: max(schema.messages.id)})
 .from(schema.messages);
@@ -1754,10 +2149,14 @@ return { url: await ctx.blobs.getUrl(row.mediaBlobKey)};
 
 sendMessage: defineAction({
 description:
-"Posts a CEO message to the group chat (optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message — so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} — the composer's picker selections merged server-side with an '@所有人'/'@名称' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) — the agent it is about to spawn is that number's 总经理特助 — synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @所有人/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action — the message is already stored. The app itself never replies, assigns, or speaks for anyone.",
+"Posts a CEO message to the group chat (optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message — so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} — the composer's picker selections merged server-side with an '@所有人'/'@名称' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) — the agent it is about to spawn is that number's 总经理特助 — synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @所有人/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action — the message is already stored. The app itself never replies, assigns, or speaks for anyone. Rework (task 100): quoting a task card — replyToTaskId (the card's 返工 button; the server resolves the task's card message as the quote target) or quoting the card message itself via replyToId — marks the send as a rework continuation of that task: the task is flipped back to 进行中 at send time (from 待验收/已完成/已阻塞； countdown cleared, card bumped to the newest stream position), and the context package gains a 返工续办 section carrying the task's full handling record (task detail, dispatch context, linked messages, stage events, prompt-archive excerpts) with instructions to continue under the task's ORIGINAL assistant number and never create a new card. Task 103: when the mentions include the GM member himself (@Muse, @所有人 included), the server ALSO wakes the GM directly, bypassing the assistant for the GM's part — it writes a pending escalations row whose detail carries the message text and states the CEO @'d Muse asking the GM himself to reply/handle it (the external watcher relays pending rows to the GM), lights the GM's OWN typing signal (assistantNo null, inserted before the generic signal so it wins the unique member+trigger slot), and records an escalated stage event so the stage bar honestly shows the GM has been notified. When the GM is the ONLY mentioned member, no on-duty assistant is spawned at all; when other members are mentioned too, the assistant still spawns for their part and its package gains a section saying the GM's part is already handled directly — it must not escalate for the GM, answer for him, or relay to him.",
 request: z.object({
 body: z.string().trim().max(2000),
 replyToId: z.number().int().positive().optional(),
+// Rework quote (task 100): the id of the task whose card the CEO is
+// quoting via the card's 返工 button. The server resolves the
+// task's card message and uses it as the quote target.
+replyToTaskId: z.number().int().positive().optional(),
 attachments: z.array(fileArg).max(9).optional(),
 mentions: mentionsArg.optional(),
 }),
@@ -1770,6 +2169,35 @@ const ceo = (
 await db.select().from(schema.members).where(eq(schema.members.role, "ceo")).limit(1)
 )[0];
 if (!ceo) throw new Error("群成员数据不完整：缺少 CEO");
+// Rework quote resolution (task 100): a send that quotes a task card
+// — addressed by task id (the card's 返工 button) or by quoting the
+// card message itself — is a rework continuation of that task. The
+// effective quote target is always the card message row, resolved
+// here so both addressing modes land identically.
+let replyToId = args.replyToId ?? null;
+let reworkTaskId: number | null = null;
+if (args.replyToTaskId != null) {
+reworkTaskId = args.replyToTaskId;
+const card = (
+await db
+.select()
+.from(schema.messages)
+.where(
+and(
+eq(schema.messages.taskId, args.replyToTaskId),
+eq(schema.messages.kind, "assignment"),
+),
+)
+.orderBy(desc(schema.messages.id))
+.limit(1)
+)[0];
+if (card) replyToId = card.id;
+} else if (replyToId != null) {
+const quoted = (
+await db.select().from(schema.messages).where(eq(schema.messages.id, replyToId)).limit(1)
+)[0];
+if (quoted?.taskId != null) reworkTaskId = quoted.taskId;
+}
 // Attachments are stored BEFORE the text row (2026-12-10): in
 // one send the attachment group renders above the text bubble, the
 // way memberPostMedia already stores its media first. The created
@@ -1793,7 +2221,7 @@ const inserted = await db
 senderId: ceo.id,
 kind: "chat",
 body: "",
-replyToId: firstRow ? (args.replyToId?? null) : null,
+replyToId: firstRow ? replyToId : null,
 mediaKind: media.kind,
 mediaBlobKey: media.blobKey,
 mediaName: file.filename,
@@ -1814,7 +2242,7 @@ senderId: ceo.id,
 kind: "chat",
 body: args.body,
 mentions: JSON.stringify(mentions),
-replyToId: firstRow ? (args.replyToId?? null) : null,
+replyToId: firstRow ? replyToId : null,
 })
 .returning({ id: schema.messages.id });
 const rowId = inserted[0]?.id;
@@ -1868,11 +2296,69 @@ if (firstId != null && dispatchId != null) {
       assistantNo = null;
     }
   }
+  // The GM member, resolved once for the @Muse direct wake (task
+  // 103) and the typing signal below.
+  let gmId = 2;
   try {
     const gm = (
       await db.select().from(schema.members).where(eq(schema.members.role, "gm")).limit(1)
     )[0];
-    const gmId = gm?.id ?? 2;
+    if (gm) gmId = gm.id;
+  } catch {
+    // keep the fallback id — the wake/typing below stay best-effort
+  }
+  // Task 103 (CEO, 2026-12-11): a mention of the GM himself (@Muse,
+  // @所有人 included) wakes the GM directly, bypassing the on-duty
+  // assistant for the GM's part. The server writes the pending
+  // escalation itself (the same wake channel escalateToGm uses — the
+  // external watcher relays it to the GM), lights the GM's OWN typing
+  // signal, and records an escalated stage event so the stage bar
+  // honestly shows 已通知总经理. When the GM is the only member
+  // mentioned, no assistant is spawned at all; when other members are
+  // mentioned too, the assistant still spawns for their part (below)
+  // and its package says the GM's part is already handled.
+  const gmMentioned = firstMentions.all || firstMentions.ids.includes(gmId);
+  const hasOtherMention =
+    firstMentions.all ||
+    firstMentions.ids.some((id) => id !== gmId && id !== ceo.id);
+  const spawnAssistant = !gmMentioned || hasOtherMention;
+  if (gmMentioned) {
+    try {
+      // The GM's own signal goes in FIRST: the (member, trigger)
+      // unique index admits only one GM-row signal, and the generic
+      // insert below would otherwise win the slot with the assistant's
+      // number — the CEO @'d the GM himself, so the GM himself is
+      // the one "typing".
+      await db
+        .insert(schema.typingSignals)
+        .values({ memberId: gmId, triggerAt: firstCreatedAt, assistantNo: null })
+        .onConflictDoNothing();
+      const bodyText = args.body ? truncateText(args.body, 1500) : "（无文字）";
+      const detail =
+        "CEO 在群里 @Muse（总经理本人），请总经理本人回复/处理这条消息，不要经特助中转。" +
+        (hasOtherMention
+          ? "这条消息同时 @ 了其他成员，其他成员的部分由当班特助照常处理，总经理只需处理点名自己的部分。"
+          : "这条消息只 @ 了总经理本人，服务端未派生特助子进程，总经理部分由你本人处理。") +
+        `消息原文：${bodyText}` +
+        (mediaNote ? `（附件：${mediaNote}）` : "");
+      await db.insert(schema.escalations).values({
+        taskId: null,
+        messageId: dispatchId,
+        assistantNo: assistantNo ?? 1,
+        detail,
+        status: "pending",
+      });
+      await insertStageEvent(
+        db,
+        dispatchId,
+        "escalated",
+        "已通知总经理本人：CEO 在群里 @Muse，请总经理本人回复/处理",
+      );
+    } catch {
+      // the direct wake is best-effort here — never fail the send
+    }
+  }
+  try {
     const targetId =
       !firstMentions.all && firstMentions.ids.length === 1
         ? (firstMentions.ids[0] ?? gmId)
@@ -1890,14 +2376,50 @@ if (firstId != null && dispatchId != null) {
   } catch {
     // typing is presence only; never block the dispatch below
   }
-  try {
+  // Rework preparation (task 100): assemble the task's full handling
+  // record BEFORE the status flip (so the record shows the status the
+  // CEO saw when ordering the rework), then flip the task back to
+  // 进行中 — from 待验收/已完成/已阻塞， countdown cleared, card
+  // bumped to the newest stream position — so the card already reads
+  // 进行中 when the CEO looks at it, and the spawned assistant
+  // continues from there. Best-effort like the spawn itself: a prep
+  // hiccup never fails the send.
+  let reworkSection: string | undefined;
+  if (reworkTaskId != null) {
+    try {
+      reworkSection = (await buildReworkSection(db, reworkTaskId)) ?? undefined;
+      const t = (
+        await db.select().from(schema.tasks).where(eq(schema.tasks.id, reworkTaskId)).limit(1)
+      )[0];
+      if (t && ["reviewing", "done", "blocked", "review"].includes(t.status)) {
+        const now = new Date();
+        await db
+          .update(schema.tasks)
+          .set({ status: "working", reviewingSince: null, cardUpdatedAt: now, updatedAt: now })
+          .where(eq(schema.tasks.id, t.id));
+        if (t.assigneeId != null) await syncMemberStatus(db, t.assigneeId);
+      }
+    } catch { /* rework prep is best-effort here */ }
+  }
+  // Task 103: when the GM was the ONLY member mentioned, the direct
+  // wake above is the whole handling — no assistant spawns, no
+  // package is built or archived.
+  if (spawnAssistant) try {
+    // When the GM was @'d alongside other members, the spawned
+    // assistant's package must say the GM's part is already handled
+    // by the direct wake — it handles only the other members.
+    const gmDirectSection = gmMentioned
+      ? "【总经理部分已由服务端直达总经理本人】本条消息同时 @ 了总经理本人：服务端已直接写升级记录唤醒总经理本人回复/处理点名他的部分，并已为他点亮 typing。你不要再为总经理调用 escalateToGm、不要代总经理回复、不要把总经理列入中转或派发对象；你只处理其他被 @ 成员的部分，照常分诊、派发/中转并 reportStage 收尾。总经理的回复由他本人发出，不要等他。"
+      : undefined;
+    const extraSection =
+      [reworkSection, gmDirectSection].filter(Boolean).join("\n\n") || undefined;
     const pkg = await buildContextPackage(db, {
       id: dispatchId,
       body: args.body,
       mentions: firstMentions,
       createdAt: firstCreatedAt,
       mediaNote,
-    }, assistantNo ?? 1);
+    }, assistantNo ?? 1, extraSection);
     // Prompt archive (task 98): the assembled package is stored
     // verbatim BEFORE the spawn, so the CEO can later open any
     // message this assistant posts →「查看输入提示词」and read the
@@ -2137,9 +2659,7 @@ employeeCard: [
 `接入／人格备注：${member.profileNote}`,
 `凭证状态：${member.credentialStatus === "saved" ? "已记录" : "未记录"}`,
 ].join("\n"),
-commands: commands.map(({ token, name, description }) =>
-fillCeo(`${token} ${name}：${description}`, ceoTitle),
-).join("\n"),
+commands: renderCommandsText(commands, ceoTitle),
 gmMessage: "",
 };
 },
@@ -2167,7 +2687,7 @@ return { ok: true as const };
 
 memberPost: defineAction({
 description:
-"Posts a member's command reply into the group verbatim — the body after the command token is stored and shown exactly as the member wrote it, never summarized or reworded. Kinds map to commands: chat=【发言】, question=【提问】 (to CEO/GM), progress=【进度】 (moves the linked task to 进行中）, result=【成果】 (marks the linked task done), blocked=【阻塞】 (moves the linked task to 已阻塞）. The optional taskStatus overrides the kind-derived task transition — pass taskStatus='reviewing' with a result post when the delivery still needs the CEO's acceptance （待验收 instead of 已完成）, or taskStatus='done' when the CEO has confirmed acceptance. Any @-mentions are recorded as data on the message (mentions {all, ids}, resolved from the optional picker input merged with an '@所有人'/'@名称' body scan). The app adds no follow-up messages of its own. Every post — GM or member, chat/progress/result/blocked alike — appears as its own standalone chat bubble; taskId only links status transitions, reply text is never folded into the task card or any system surface.",
+"Posts a member's command reply into the group verbatim — the body after the command token is stored and shown exactly as the member wrote it, never summarized or reworded. Relay rules (CEO, 2026-12-11): every command token is stripped on relay — always pass only the body after the token, never the token itself (a member's 【回复】好的 enters the group as just 好的）; and if a member's reply is 【不回复】 or starts with 【不回复】, do not call this action at all — nothing is posted and that member's relay ends silently. Kinds map to commands: chat=【发言】, question=【提问】 (to CEO/GM), progress=【进度】 (moves the linked task to 进行中）, result=【成果】 (marks the linked task done), blocked=【阻塞】 (moves the linked task to 已阻塞）. The optional taskStatus overrides the kind-derived task transition — pass taskStatus='reviewing' with a result post when the delivery still needs the CEO's acceptance （待验收 instead of 已完成）, or taskStatus='done' when the CEO has confirmed acceptance. Any @-mentions are recorded as data on the message (mentions {all, ids}, resolved from the optional picker input merged with an '@所有人'/'@名称' body scan). The app adds no follow-up messages of its own. Every post — GM or member, chat/progress/result/blocked alike — appears as its own standalone chat bubble; taskId only links status transitions, reply text is never folded into the task card or any system surface.",
 request: z.object({
 memberId: z.number().int().positive(),
 kind: z.enum(["chat", "question", "progress", "result", "blocked"]),
@@ -2275,6 +2795,49 @@ return { ok: true as const};
 },
 }),
 
+listTaskBoard: defineAction({
+description:
+"Returns EVERY task in lightweight board form (id, title, status, progress, assignee, assistant number, timestamps) for the task management board (task 106). getState keeps its 60-row, detail-rich task list for the chat stream and sidebar — raising that cap would bloat every poll with detail/dispatchContext payloads — so the board fetches this full, slim list when it opens and writes status changes back through updateTaskProgress.",
+request: z.object({}),
+response: z.object({
+tasks: z.array(
+z.object({
+id: z.number(),
+title: z.string(),
+status: z.enum(["queued", "working", "review", "reviewing", "blocked", "done", "cancelled"]),
+progress: z.number(),
+assigneeId: z.number().nullable(),
+assistantNo: z.number().nullable(),
+createdAt: z.string(),
+updatedAt: z.string(),
+}),
+),
+}),
+handler: async (ctx): Promise<{ tasks: { id: number; title: string; status: "queued" | "working" | "review" | "reviewing" | "blocked" | "done" | "cancelled"; progress: number; assigneeId: number | null; assistantNo: number | null; createdAt: string; updatedAt: string }[] }> => {
+const db = ctx.db<typeof schema>();
+const rows = await db
+.select({
+id: schema.tasks.id,
+title: schema.tasks.title,
+status: schema.tasks.status,
+progress: schema.tasks.progress,
+assigneeId: schema.tasks.assigneeId,
+assistantNo: schema.tasks.assistantNo,
+createdAt: schema.tasks.createdAt,
+updatedAt: schema.tasks.updatedAt,
+})
+.from(schema.tasks)
+.orderBy(desc(schema.tasks.updatedAt), desc(schema.tasks.id));
+return {
+tasks: rows.map((t) => ({
+...t,
+createdAt: t.createdAt.toISOString(),
+updatedAt: t.updatedAt.toISOString(),
+})),
+};
+},
+}),
+
 updateTaskProgress: defineAction({
 description:
 "Sets a task's progress percent and/or its status — card only (task 96): a pure progress/status update NEVER posts a chat message; the old auto-generated 「进度更新：X%」/「状态更新：…」 bubbles are gone, percentages live on the task card alone. An optional note still posts verbatim as a progress message, because it carries the member's own substantive words (the same standing as a memberPost 【进度】 report) — never use a note just to restate a percentage. Without an explicit status, progress >= 100 completes the task and anything lower marks it working. Pass status explicitly for the other transitions: 'reviewing' when the work is delivered and waiting for the CEO's acceptance （待验收）, 'done' once the CEO confirms, 'blocked' when it cannot proceed （已阻塞）, 'working' when a blocked task resumes.",
@@ -2361,33 +2924,44 @@ return { ok: true as const};
 
 updateSettings: defineAction({
 description:
-"Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and — when provided — the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, and the 自动验收时长 (autoAcceptHours, total hours a 待验收 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting).",
+"Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and — when provided — the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, the 自动验收时长 (autoAcceptHours, total hours a 待验收 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting), the 子进程无响应判定 (staleCheckSecs, one of 10/30/60 seconds; the out-of-app stale watcher re-reads it every time it schedules a check, so it applies immediately), and the 状态条显示开关 (showStageBar; default on — when off, the per-message stage status bar under chat bubbles is not shown; toggling it in settings saves immediately on its own and the chat UI refreshes at once, no save button or manual reload needed). discipline and commands are optional so a single switch can be saved alone without rewriting the rest of the settings form.",
 request: z.object({
-discipline: z.string().trim().min(1).max(8000),
-commands: z.array(commandOut).min(1).max(12),
+discipline: z.string().trim().min(1).max(8000).optional(),
+commands: z.array(commandOut).min(1).max(12).optional(),
 enterToSend: z.boolean().optional(),
 syncAppTasks: z.boolean().optional(),
+showStageBar: z.boolean().optional(),
 relayContextCount: relayContextCountSchema.optional(),
 autoAcceptHours: autoAcceptHoursSchema.optional(),
+staleCheckSecs: staleCheckSecsSchema.optional(),
 }),
 response: okResponse,
 handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
 const db = ctx.db<typeof schema>();
-const rows = [
-{ key: "discipline", value: args.discipline},
-{ key: "commands", value: JSON.stringify(args.commands)},
-];
+const rows: { key: string; value: string }[] = [];
+if (args.discipline !== undefined) {
+rows.push({ key: "discipline", value: args.discipline});
+}
+if (args.commands !== undefined) {
+rows.push({ key: "commands", value: JSON.stringify(args.commands)});
+}
 if (args.enterToSend !== undefined) {
 rows.push({ key: "enter_to_send", value: String(args.enterToSend) });
 }
 if (args.syncAppTasks !== undefined) {
 rows.push({ key: "sync_app_tasks", value: String(args.syncAppTasks) });
 }
+if (args.showStageBar !== undefined) {
+rows.push({ key: "show_stage_bar", value: String(args.showStageBar) });
+}
 if (args.relayContextCount !== undefined) {
 rows.push({ key: "relay_context_count", value: String(args.relayContextCount) });
 }
 if (args.autoAcceptHours !== undefined) {
 rows.push({ key: AUTO_ACCEPT_SETTING_KEY, value: String(args.autoAcceptHours) });
+}
+if (args.staleCheckSecs !== undefined) {
+rows.push({ key: STALE_CHECK_SETTING_KEY, value: String(args.staleCheckSecs) });
 }
 for (const row of rows) {
 const existing = await db

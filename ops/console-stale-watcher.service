@@ -1,0 +1,12 @@
+[Unit]
+Description=Muse控制台群消息30秒无回复看守（事件触发延时检查，纯脚本）
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /home/hatch/hooks/scripts/console-stale-watcher.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

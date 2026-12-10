@@ -33,6 +33,10 @@
   --green: #34c759;
   --amber: #ff9f0a;
   --red: #ff3b30;
+  /* 返工 button (task 101): light orange fill with a deep-orange label,
+     distinct from the green 通过 and the neutral status pill. */
+  --rework-bg: #ffe4c4;
+  --rework-text: #9a4d05;
   --header-bg: rgba(249, 249, 249, 0.86);
   /* Stage status bar hanging frame (task 94): a very light blue tab
      hung under the triggering message bubble. Light mode gets a pale
@@ -60,6 +64,8 @@
     --accent: #0a84ff;
     --bubble-in: #262628;
     --bubble-in-text: #f2f2f7;
+    --rework-bg: rgba(255, 159, 10, 0.22);
+    --rework-text: #ffb340;
     --stage-bg: rgba(64, 156, 255, 0.13);
     --stage-border: rgba(120, 180, 255, 0.22);
     --header-bg: rgba(22, 22, 23, 0.86);
@@ -618,6 +624,26 @@ html[data-muse-pointer="touch"] :is(.muse-app, .task-details-dialog) {
    against the column width. */
 .task-card-cap {
   max-width: min(430px, 100%);
+}
+
+/* Task action-row chips (task 100): the status pill, the 通过 button
+   and the 返工 button share one fixed height — the height the status
+   pill has always rendered at — so the row under a task card reads as
+   one aligned strip in the chat stream, the sidebar recent-task rows
+   and the task details alike. Task 101: min-height: 0 is load-bearing —
+   the @layer base rule gives every <button> min-height: 2rem, which
+   silently inflated the two buttons to 32px while the pill (a <span>)
+   stayed at 22px; the chip now pins height AND min-height so all
+   three render at exactly the pill's size. Padding, font size and
+   radius are likewise identical across the three (px-2 · 11px ·
+   9999px, set here and in App.tsx). */
+.task-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  min-height: 0;
+  border-radius: 9999px;
+  flex: none;
 }
 
 /* ------------------------- markdown message bodies ------------------------ */

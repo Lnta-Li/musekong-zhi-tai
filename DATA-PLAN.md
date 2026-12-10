@@ -13,14 +13,22 @@ Muse控制台的数据模型（SQLite，迁移在 `drizzle/`）。
 - `tasks`：任务卡。承接成员、标题、详情、进度、五态状态
   （queued/working/reviewing/blocked/done，另 cancelled）、派发上下文
   （context/employeeCard/commands/gmMessage）、`assistant_no`（同任务同特助）、
-  `reviewing_since`（自动验收计时起点）。
+  `reviewing_since`（自动验收计时起点）。`getState` 只带最近 60 个任务
+  （含详情与派发上下文，供聊天流与侧栏）；任务管理看板（任务 106）打开时
+  走 `listTaskBoard` 拉全部任务的轻量字段（id/标题/状态/进度/承接人/时间），
+  拖拽改状态走既有 `updateTaskProgress` 落库。
 - `quotas`：成员额度账本。窗口型（总量/已用/重置说明）与余额型，
   显示规则见 README；数字由总经理按已验明读法维护。
 - `settings`：键值设置。回车发送、同步App私聊任务（默认关）、中转上下文条数、
-  自动验收时长、纪律全文、口令集、特助头像、特助编号计数器等。
+  自动验收时长、状态条显示开关 `show_stage_bar`（默认开，关掉后气泡下不渲染状态条）、子进程无响应判定 `stale_check_secs`（10/30/60 秒，默认 30，
+  应用外无回复看守每次调度现读、改完即时生效）、纪律全文、口令集、特助头像、
+  特助编号计数器等。
 - `stage_events`：阶段状态事件，挂触发消息下方渲染状态条。
 - `typing_signals`：「正在输入中」信号（成员或特助）。
 - `escalations`：特助升级记录（pending/done），应用外监听 hook 据此唤醒总经理。
+  任务 103 起，群里 @ 总经理本人（@Muse，含 @所有人）时由 `sendMessage` 服务端
+  直写一条 pending 记录唤醒总经理（detail 附消息原文），并点亮总经理本人 typing、
+  记 escalated 阶段事件；只 @ 总经理时不派生特助，同时 @ 他人时特助只处理他人部分。
 - `prompt_archives`：提示词存档（特助输入包 / 发往成员平台原文），
   供消息右键「查看输入提示词」读取。
 

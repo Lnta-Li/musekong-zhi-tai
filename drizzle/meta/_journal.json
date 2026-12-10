@@ -190,6 +190,20 @@
       "when": 1796930010658,
       "tag": "0027_member_platform_routes",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1796934408911,
+      "tag": "0028_add_no_reply_command_to_stored_command_set",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1796934617645,
+      "tag": "0029_append_no_reply_command_to_stored_command_set_fix",
+      "breakpoints": true
     }
   ]
 }

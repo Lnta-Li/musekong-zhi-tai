@@ -41,11 +41,13 @@ KeyRound,
 Maximize2,
 MessageCircle,
 MessagesSquare,
+LayoutGrid,
 PanelLeft,
 Paperclip,
 Play,
 RefreshCw,
 Reply,
+RotateCcw,
 ScrollText,
 TextCursor,
 Settings,
@@ -72,6 +74,60 @@ import avatarAssistantDefault from "./assets/avatar-assistant.webp";
 const FIELDS = actionFields<typeof Actions>();
 
 type State = ApiResponse<typeof api, "getState">;
+
+/* --------------------- last-state cache (task 102) -----------------------
+   Why 「正在进入群聊…」 used to sit on screen for seconds: the app
+   rendered NOTHING until the first getState resolved, and that fetch
+   is the heaviest one the console makes (200 messages, 60 tasks,
+   every media/avatar/cover blob URL, two lazy server sweeps, ~300KB
+   of JSON) — on a phone WebView that round-trip plus the first
+   render of the full stream is seconds, all of it behind a bare
+   loading line. The fix is cache-first rendering: every successful
+   state fetch is persisted to localStorage, and the next open seeds
+   the query with it as initialData, so the chat paints immediately
+   from the last known state while the real fetch refreshes it in the
+   background (the query is stale on arrival, so the refresh starts
+   at once and lands like any poll update — new rows stagger in,
+   changed cards move, nothing flashes). The loading screen now only
+   ever appears on the very first open of an install, before any
+   cache exists. The cache is best-effort: quota errors, private
+   mode and corrupt JSON all fall back to the plain first fetch. */
+const STATE_CACHE_KEY = "muse-console-state-v1";
+type StateCacheEntry = { savedAt: number; state: State };
+let stateCacheMemo: StateCacheEntry | null | undefined;
+function readStateCache(): StateCacheEntry | null {
+  if (stateCacheMemo !== undefined) return stateCacheMemo;
+  stateCacheMemo = null;
+  try {
+    const raw = window.localStorage.getItem(STATE_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as StateCacheEntry;
+      if (
+        parsed &&
+        typeof parsed.savedAt === "number" &&
+        parsed.state &&
+        Array.isArray(parsed.state.members) &&
+        Array.isArray(parsed.state.messages) &&
+        Array.isArray(parsed.state.tasks)
+      ) {
+        stateCacheMemo = parsed;
+      }
+    }
+  } catch {
+    // storage unavailable — first-fetch path
+  }
+  return stateCacheMemo;
+}
+function writeStateCache(state: State) {
+  try {
+    const entry: StateCacheEntry = { savedAt: Date.now(), state };
+    window.localStorage.setItem(STATE_CACHE_KEY, JSON.stringify(entry));
+    stateCacheMemo = entry;
+  } catch {
+    // quota / private mode — caching is an optimization only
+  }
+}
+
 type Member = State["members"][number];
 type Quota = Member["quotas"][number];
 type Task = State["tasks"][number];
@@ -1282,7 +1338,7 @@ function ApproveTaskButton({ taskId, compact = false }: { taskId: number; compac
     <span className="inline-flex items-center gap-2">
       <button
         type="button"
-        className={`pressable inline-flex items-center gap-1 rounded-full font-medium text-white ${compact ? "px-2.5 py-0.5 text-xs" : "px-3 py-1 text-xs"}`}
+        className="pressable task-chip gap-1 px-2 text-[11px] font-medium text-white"
         style={{ background: "var(--green)", opacity: approve.isPending ? 0.6 : 1 }}
         disabled={approve.isPending}
         aria-label="通过验收，标记为已完成"
@@ -1303,16 +1359,79 @@ function ApproveTaskButton({ taskId, compact = false }: { taskId: number; compac
   );
 }
 
-// Auto-acceptance countdown (task 99, CEO 2026-12-11): a 待验收
-// card quietly shows how long is left before the program accepts the
-// task automatically — the deadline (autoAcceptAt) is computed by the
-// server from the task's reviewing start plus the CURRENT 自动验收
-// 时长 setting, so a settings change re-times the hint on the next
-// state fetch. The label stays small and gray next to the 通过
-// button: days while there is time, hours/minutes as the deadline
-// nears. A local 30s tick keeps the label honest between the state's
-// own refetches; when auto-acceptance is off (or the task is not
-// reviewing) autoAcceptAt is null and nothing renders.
+// The status pill (task 100): the task's status as a rounded chip —
+// the same .task-chip height the 通过 and 返工 buttons use, so the
+// three read as one aligned strip wherever the action row renders.
+function TaskStatusPill({ status }: { status: Task["status"] }) {
+  const st = TASK_STATUS[status];
+  return (
+    <span
+      className="task-chip px-2 text-[11px] font-medium"
+      style={{ background: "var(--surface-2)", color: st.color }}
+    >
+      <TaskStatusLabel status={status} />
+    </span>
+  );
+}
+
+// 返工 button (task 100, CEO 2026-12-11): tapping it quotes the task
+// card in the composer (the quote strip shows 「返工任务 #编号 标题」,
+// cancellable like any quote); the CEO types the rework requirements
+// and sends — sendMessage recognizes the task-card quote, flips the
+// task back to 进行中， and the spawned assistant continues the SAME
+// task under its original assistant number with the task's full
+// handling record in its context package. The button itself changes
+// nothing on the server. Shown for every status except 已取消.
+function ReworkTaskButton({ task, onRework }: {
+  task: Task;
+  onRework: (task: Task) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="pressable task-chip gap-1 px-2 text-[11px] font-medium"
+      style={{ background: "var(--rework-bg)", color: "var(--rework-text)" }}
+      aria-label={`返工任务 #${task.id}：${task.title}`}
+      onClick={(e) => {
+        e.stopPropagation();
+        onRework(task);
+      }}
+    >
+      <RotateCcw size={12} aria-hidden="true" />
+      返工
+    </button>
+  );
+}
+
+// The task action row (task 100): status pill first, then 通过 (only
+// while 待验收）, then 返工 — one row, one height, identical on the
+// chat card, in the sidebar recent-task rows and in the task details.
+// Task 101: the auto-accept countdown no longer rides on the card —
+// it moved into the task details window (see TaskDetails), so cards
+// stay clean.
+function TaskActionRow({ task, onRework }: {
+  task: Task;
+  onRework: (task: Task) => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+      <TaskStatusPill status={task.status} />
+      {task.status === "reviewing" && <ApproveTaskButton taskId={task.id} />}
+      {task.status !== "cancelled" && <ReworkTaskButton task={task} onRework={onRework} />}
+    </div>
+  );
+}
+
+// Auto-acceptance countdown (task 99, CEO 2026-12-11): how long is
+// left before the program accepts a 待验收 task automatically — the
+// deadline (autoAcceptAt) is computed by the server from the task's
+// reviewing start plus the CURRENT 自动验收时长 setting, so a
+// settings change re-times the hint on the next state fetch. Days
+// while there is time, hours/minutes as the deadline nears. A local
+// 30s tick keeps the label honest between the state's own refetches;
+// when auto-acceptance is off (or the task is not reviewing)
+// autoAcceptAt is null and nothing renders. Task 101: rendered ONLY
+// in the task details window — never on the card itself.
 function useNowTick(active: boolean, intervalMs = 30_000): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -1353,7 +1472,7 @@ function AutoAcceptHint({ task }: { task: Task }) {
 
 // The task card is its own message template with a fixed structure and a
 // small, content-sized footprint: task title, assignee · department, and
-// the status chip at the right. It never carries media (deliverables are
+// below them the action row (status pill · 通过 · 返工, task 100). It never carries media (deliverables are
 // separate messages), and its width hugs its content instead of
 // stretching to the bubble cap; only an over-long title truncates, at
 // the card's max width.
@@ -1362,16 +1481,16 @@ function AutoAcceptHint({ task }: { task: Task }) {
 // and system status (title / assignee / status). Replies to him — the
 // GM's and every member's — are standalone chat messages, never shown
 // inside the card.
-function TaskCard({ task, members, onOpen }: {
+function TaskCard({ task, members, onOpen, onRework }: {
   task: Task;
   members: Member[];
   onOpen: (taskId: number) => void;
+  onRework: (task: Task) => void;
 }) {
   const assignee = members.find((m) => m.id === task.assigneeId);
   // A GM-self-run task an assistant carried shows the assistant as its
   // handler; member-run tasks keep the member's own name regardless.
   const assistantNo = rowAssistantNo(assignee, task.assistantNo);
-  const st = TASK_STATUS[task.status];
   return (
     <div
       data-task-card={task.id}
@@ -1392,15 +1511,7 @@ function TaskCard({ task, members, onOpen }: {
         }}
       />
       <div className="relative">
-      <div className="flex items-center gap-2.5">
-        <p className="min-w-0 truncate text-sm font-semibold">#{task.id} {task.title}</p>
-        <span
-          className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
-          style={{ background: "var(--surface-2)", color: st.color }}
-        >
-          <TaskStatusLabel status={task.status} />
-        </span>
-      </div>
+      <p className="min-w-0 truncate text-sm font-semibold">#{task.id} {task.title}</p>
       <p className="mt-0.5 truncate text-xs" style={{ color: "var(--dim)" }}>
         {assignee
           ? assistantNo != null
@@ -1408,12 +1519,13 @@ function TaskCard({ task, members, onOpen }: {
             : `${assignee.name} · ${assignee.department}`
           : "待分派"}
       </p>
-      {task.status === "reviewing" && (
-        <div className="relative z-20 mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
-          <ApproveTaskButton taskId={task.id} />
-          <AutoAcceptHint task={task} />
-        </div>
-      )}
+      {/* Action row (task 100): the status pill moved off the title
+          line to below the card, sharing one row — and one height —
+          with 通过 (while 待验收） and 返工. Above the card-wide
+          details trigger (z-20), like the 通过 row before it. */}
+      <div className="relative z-20 mt-2">
+        <TaskActionRow task={task} onRework={onRework} />
+      </div>
       </div>
     </div>
   );
@@ -1469,11 +1581,12 @@ function animateTaskPanel(
   return [panelAnimation, backdropAnimation];
 }
 
-function TaskDetails({ task, members, onClose }: {
+function TaskDetails({ task, members, onClose, onRework }: {
   task: Task;
   members: Member[];
   messages: Message[];
   onClose: () => void;
+  onRework: (task: Task) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const panel = useRef<HTMLElement>(null);
@@ -1580,13 +1693,20 @@ function TaskDetails({ task, members, onClose }: {
               <div><dt>承接人</dt><dd>{assistantNo != null ? assistantDisplayName(assistantNo) : assignee?.name ?? (task.assigneeId == null ? "待分派" : "暂无记录")}</dd></div>
               <div><dt>当前状态</dt><dd><TaskStatusLabel status={task.status} /></dd></div>
               <div><dt>当前进度</dt><dd>{task.progress}%</dd></div>
+              {/* Auto-accept countdown (task 101): lives here in the
+                  details window only — the card no longer shows it.
+                  Renders nothing unless the task is 待验收 with
+                  auto-acceptance on. */}
+              {task.status === "reviewing" && task.autoAcceptAt != null && (
+                <div><dt>自动验收</dt><dd><AutoAcceptHint task={task} /></dd></div>
+              )}
             </dl>
-            {task.status === "reviewing" && (
-              <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1">
-                <ApproveTaskButton taskId={task.id} />
-                <AutoAcceptHint task={task} />
-              </div>
-            )}
+            {/* Action row (task 100): same strip as the chat card —
+                status pill · 通过 · 返工 at one height, under the
+                meta grid. */}
+            <div className="mt-3">
+              <TaskActionRow task={task} onRework={onRework} />
+            </div>
             <section className="task-details-section">
               <h3>任务输入</h3>
               <p className="task-details-text">{task.detail.trim() ? task.detail : "暂无任务说明"}</p>
@@ -1968,8 +2088,12 @@ const STAGE_LABELS: Record<string, string> = {
   attached: "已归入已有任务",
   escalated: "已上报总经理",
   spawn_failed: "派生失败",
+  // Written by the program itself (task 100) when a message's spawned
+  // assistant reported no stage at all within 3 minutes — the bar
+  // shows the failure honestly instead of leaving silent nothing.
+  no_response: "特助无响应",
 };
-const STAGE_TERMINAL = new Set(["done", "no_action", "blocked", "spawn_failed", "attached", "escalated"]);
+const STAGE_TERMINAL = new Set(["done", "no_action", "blocked", "spawn_failed", "attached", "escalated", "no_response"]);
 
 // Triage codes stay internal (CEO, task 93): the A/B/C classification
 // is the assistant's private routing judgement and must never show in
@@ -2026,7 +2150,7 @@ function StageJumpDots() {
 // frame halfway up the stream. Measured with a ResizeObserver on the
 // content wrapper; the first measure runs in a layout effect, before
 // paint, so the bar never flashes at a wrong depth.
-function useStageTuck(ref: RefObject<HTMLDivElement | null>): number {
+function useStageTuck(ref: RefObject<HTMLDivElement | null>): { tuckPx: number; compact: boolean } {
   const [height, setHeight] = useState(0);
   useLayoutEffect(() => {
     const el = ref.current;
@@ -2038,15 +2162,38 @@ function useStageTuck(ref: RefObject<HTMLDivElement | null>): number {
     ro.observe(el);
     return () => ro.disconnect();
   }, [ref]);
-  return Math.min(120, Math.max(26, Math.round(height / 2)));
+  // Short-bubble compact tuck (CEO, 2026-12-11): a single-line bubble
+  // (content ≲ 50px tall) is much narrower than the 360px bar, so the
+  // standard half-height tuck leaves a tall, wide, square-cornered
+  // strip of the frame exposed to the bubble's left — abrupt against
+  // the small bubble. Compact mode tucks only by the bubble's own
+  // bottom-corner radius (20px): the frame's top edge lands exactly
+  // where the bubble's bottom arcs end, the bar reads shorter, its
+  // exposed top-left corner rounds off, and its top-right stays square
+  // so it still fills completely under the bubble's bottom-right.
+  // Anything taller keeps the half-height tuck.
+  const compact = height > 0 && height <= 50;
+  return {
+    tuckPx: compact ? 20 : Math.min(120, Math.max(26, Math.round(height / 2))),
+    compact,
+  };
 }
 
-function StageBar({ events, tuckPx = 24 }: { events: StageEvent[]; tuckPx?: number }) {
-  // null = auto: expanded while processing (each new stage lands as a
-  // new row at the TOP of the list — newest first, task 96 acceptance
-  // rework), collapsing to the one-line summary once a terminal stage
-  // arrives. A tap pins the choice either way and auto never overrides
-  // it again.
+function StageBar({
+  events,
+  tuckPx = 24,
+  compact = false,
+}: {
+  events: StageEvent[];
+  tuckPx?: number;
+  compact?: boolean;
+}) {
+  // Default: ALWAYS collapsed to the one-line summary — newest stage
+  // title only — whether the handling is still running or already
+  // terminal (task 105, CEO 2026-12-11). The bar never auto-expands
+  // and never auto-collapses: only the reader's tap on the header
+  // opens the detail list (each stage a row, newest first — task 96
+  // acceptance rework), and that manual choice then stands.
   const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const rootRef = useRef<HTMLDivElement>(null);
@@ -2058,7 +2205,7 @@ function StageBar({ events, tuckPx = 24 }: { events: StageEvent[]; tuckPx?: numb
   const first = sorted[0];
   const last = sorted[sorted.length - 1];
   const terminal = last ? STAGE_TERMINAL.has(last.stage) : false;
-  const expanded = expandedOverride ?? !terminal;
+  const expanded = expandedOverride ?? false;
   // Fold/unfold animation (CEO, 2026-12-10): the detail region's
   // height is animated frame by frame from its measured pixel height
   // (Web Animations API), not by a CSS grid-rows transition — the
@@ -2274,7 +2421,14 @@ function StageBar({ events, tuckPx = 24 }: { events: StageEvent[]; tuckPx?: numb
             the triggering message bubble. The top corners are SQUARE
             (task 96 rework: a rounded top corner still leaked a
             sliver of arc where the frame emerged beside the bubble);
-            only the large bottom radii close the frame.
+            only the large bottom radii close the frame. Compact
+            short-bubble mode (CEO, 2026-12-11) is the one exception:
+            the tuck there is only the bubble's 20px corner radius,
+            so the frame's top edge ends where the bubble's arcs end
+            and its far-left corner is mostly EXPOSED — that corner
+            rounds (18px) so the tab reads deliberate, while the
+            top-right stays square and keeps filling the whole width
+            under the bubble's bottom-right arc.
             --stage-bg/--stage-border carry the light/dark variants
             (dark = low-opacity blue, never glaring). */}
         <div
@@ -2282,7 +2436,7 @@ function StageBar({ events, tuckPx = 24 }: { events: StageEvent[]; tuckPx?: numb
           style={{
             background: "var(--stage-bg)",
             border: "1px solid var(--stage-border)",
-            borderRadius: "0 0 18px 18px",
+            borderRadius: compact ? "18px 0 18px 18px" : "0 0 18px 18px",
             boxShadow: "0 1px 2px rgba(0,0,0,0.03)",
             color: "var(--dim-2)",
             // 8px base + the amount tucked under the bubble.
@@ -2319,7 +2473,7 @@ function StageBar({ events, tuckPx = 24 }: { events: StageEvent[]; tuckPx?: numb
                   height: 7,
                   margin: "0 4px",
                   background:
-                    last.stage === "blocked" || last.stage === "spawn_failed"
+                    last.stage === "blocked" || last.stage === "spawn_failed" || last.stage === "no_response"
                       ? "var(--red)"
                       : "var(--dim)",
                 }}
@@ -2350,30 +2504,6 @@ function StageBar({ events, tuckPx = 24 }: { events: StageEvent[]; tuckPx?: numb
               }}
             />
             </span>
-            {/* Collapsed = latest stage only (task 96 acceptance
-                rework): the header detail paragraph belongs to the
-                expanded content, so it renders only while the detail
-                region is visible — riding detailVisible (not the
-                expanded flag itself) keeps it on screen through the
-                fold animation and drops it the moment the fold
-                lands, so a settled collapsed bar is exactly one
-                line: newest stage title + its total time. */}
-            {detailVisible && headerDetail && (
-              <span
-                className="stage-header-detail mt-0.5 block break-words text-xs"
-                style={{
-                  // Paragraph text (task 94): thinner weight, a more
-                  // translucent grey, slightly tighter line spacing.
-                  // Titles keep their existing weight and color.
-                  color: "color-mix(in srgb, var(--dim) 88%, transparent)",
-                  fontWeight: 300,
-                  lineHeight: 1.45,
-                  paddingLeft: 23,
-                }}
-              >
-                {headerDetail}
-              </span>
-            )}
           </button>
           <div
             ref={regionRef}
@@ -2385,6 +2515,40 @@ function StageBar({ events, tuckPx = 24 }: { events: StageEvent[]; tuckPx?: numb
             }}
           >
             <div ref={regionInnerRef} className="stage-region-inner">
+              {/* Header detail paragraph (task 96 rework, moved in
+                  the task 101 fold fix): the latest terminal stage's
+                  detail line lives INSIDE the animated region, as
+                  its first row — not in the header above it. It used
+                  to sit inside the toggle button and ride
+                  detailVisible instead: on collapse it stayed at full
+                  height through the whole fold and then vanished the
+                  moment the fold landed (a second, unanimated height
+                  snap from 「标题＋详情」 to title-only), and on
+                  expand it popped in at full height while the rows
+                  were still unfolding. Inside the region its height
+                  is part of the one measured fold/unfold animation,
+                  so the bar goes title-only in a single motion both
+                  ways. It renders whenever the detail exists — never
+                  gated on detailVisible, or the toggle effect would
+                  measure the region without it and snap at settle.
+                  Settled-collapsed stays exactly one line: the
+                  region is height 0 and hidden, paragraph included. */}
+              {headerDetail && (
+                <p
+                  className="stage-header-detail mt-0.5 break-words text-xs"
+                  style={{
+                    // Paragraph text (task 94): thinner weight, a
+                    // more translucent grey, slightly tighter line
+                    // spacing. Titles keep their weight and color.
+                    color: "color-mix(in srgb, var(--dim) 88%, transparent)",
+                    fontWeight: 300,
+                    lineHeight: 1.45,
+                    paddingLeft: 23,
+                  }}
+                >
+                  {headerDetail}
+                </p>
+              )}
               <ul className="pt-1.5">
                 {/* Newest first (task 96 acceptance rework): the
                     expanded list reads top-down from the latest stage
@@ -2445,7 +2609,7 @@ function StageBar({ events, tuckPx = 24 }: { events: StageEvent[]; tuckPx?: numb
                                   height: 7,
                                   background:
                                     isNewest &&
-                                    (ev.stage === "blocked" || ev.stage === "spawn_failed")
+                                    (ev.stage === "blocked" || ev.stage === "spawn_failed" || ev.stage === "no_response")
                                       ? "var(--red)"
                                       : "var(--dim)",
                                   opacity: isNewest ? 1 : 0.55,
@@ -2512,6 +2676,7 @@ function MessageRow({
   onMessageMenu,
   onOpenMedia,
   onOpenTask,
+  onReworkTask,
   onJumpTo,
   stageEvents,
   assistantAvatarUrl,
@@ -2536,6 +2701,7 @@ function MessageRow({
   ) => void;
   onOpenMedia: (media: Media) => void;
   onOpenTask: (taskId: number) => void;
+  onReworkTask: (task: Task) => void;
   onJumpTo: (id: number) => void;
 }) {
   // Resolve the optional word from the original press before opening the menu.
@@ -2544,7 +2710,7 @@ function MessageRow({
   // by half of THIS wrapper's measured height (bubble / task card /
   // media), so its top edge hides in the content's mid-section.
   const contentWrapRef = useRef<HTMLDivElement>(null);
-  const stageTuck = useStageTuck(contentWrapRef);
+  const { tuckPx: stageTuck, compact: stageCompact } = useStageTuck(contentWrapRef);
   const touchPressRef = useRef(false);
   const bubbleLongPress = useLongPress((x, y) => {
     const bubble = textBubbleRef.current;
@@ -2670,7 +2836,7 @@ function MessageRow({
           }}
         >
           {isTaskCard ? (
-            <TaskCard task={task} members={members} onOpen={onOpenTask} />
+            <TaskCard task={task} members={members} onOpen={onOpenTask} onRework={onReworkTask} />
           ) : (
             <>
               {message.media && (
@@ -2700,7 +2866,7 @@ function MessageRow({
           )}
         </div>
         {stageEvents && stageEvents.length > 0 && (
-          <StageBar events={stageEvents} tuckPx={stageTuck} />
+          <StageBar events={stageEvents} tuckPx={stageTuck} compact={stageCompact} />
         )}
       </div>
       {isCeo && (
@@ -2850,7 +3016,7 @@ function ImageGridRow({
   // Stage-bar tuck (task 96 rework): half the image grid's measured
   // height, same rule as the text-bubble rows.
   const gridWrapRef = useRef<HTMLDivElement>(null);
-  const stageTuck = useStageTuck(gridWrapRef);
+  const { tuckPx: stageTuck, compact: stageCompact } = useStageTuck(gridWrapRef);
   const first = messages[0];
   if (!first || !sender) return null;
   // Same identity chrome as MessageRow: the run's first message heads
@@ -2923,7 +3089,7 @@ function ImageGridRow({
           ))}
         </div>
         {stageEvents && stageEvents.length > 0 && (
-          <StageBar events={stageEvents} tuckPx={stageTuck} />
+          <StageBar events={stageEvents} tuckPx={stageTuck} compact={stageCompact} />
         )}
       </div>
       {isCeo && (
@@ -3182,6 +3348,9 @@ function Sidebar({
   onAddMember,
   onOpenSettings,
   onCollapse,
+  onReworkTask,
+  onOpenTask,
+  onOpenTaskBoard,
 }: {
   state: State;
   onOpenMember: (m: Member) => void;
@@ -3192,6 +3361,9 @@ function Sidebar({
   onAddMember: () => void;
   onOpenSettings: () => void;
   onCollapse?: () => void;
+  onReworkTask: (task: Task) => void;
+  onOpenTask: (taskId: number) => void;
+  onOpenTaskBoard: () => void;
 }) {
   const recentTasks = state.tasks.slice(0, 6);
   return (
@@ -3243,9 +3415,23 @@ function Sidebar({
         </div>
         {recentTasks.length > 0 && (
           <div className="px-4 pb-8 pt-5">
-            <h3 className="mb-2 text-sm font-semibold" style={{ color: "var(--dim-2)" }}>
-              最近任务
-            </h3>
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="text-sm font-semibold" style={{ color: "var(--dim-2)" }}>
+                最近任务
+              </h3>
+              {/* Task 106: 更多 opens the task management board —
+                  every task in status columns, drag to move. */}
+              <button
+                type="button"
+                onClick={onOpenTaskBoard}
+                aria-label="打开任务管理"
+                className="pressable flex items-center gap-1 rounded-full px-2 py-1 text-xs font-medium"
+                style={{ background: "var(--surface-2)", color: "var(--dim-2)", minHeight: 24 }}
+              >
+                <LayoutGrid size={13} />
+                更多
+              </button>
+            </div>
             <div className="space-y-2">
               {recentTasks.map((t) => {
                 const assignee = state.members.find((m) => m.id === t.assigneeId);
@@ -3253,27 +3439,39 @@ function Sidebar({
                 return (
                   <div
                     key={t.id}
-                    className="rounded-2xl px-3 py-2.5"
+                    className="relative rounded-2xl px-3 py-2.5"
                     style={{ background: "var(--surface-2)" }}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="min-w-0 flex-1 truncate text-sm font-medium">{t.title}</p>
-                      <span className="shrink-0 text-xs font-medium">
-                        <TaskStatusLabel status={t.status} />
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>
-                      {assignee
-                        ? `${tAssistantNo != null ? assistantDisplayName(tAssistantNo) : assignee.name} 负责`
-                        : "待分派"} ·{" "}
-                      {new Date(t.createdAt).toLocaleDateString("zh-CN")}
-                    </p>
-                    {t.status === "reviewing" && (
-                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
-                        <ApproveTaskButton taskId={t.id} compact />
-                        <AutoAcceptHint task={t} />
+                    {/* Task 101: the whole recent-task card opens the
+                        task details window, exactly like the chat
+                        card — a card-wide trigger under the content,
+                        with the action row lifted above it (z-20) so
+                        通过 / 返工 keep their own taps. */}
+                    <button
+                      type="button"
+                      className="task-card-details-trigger overlay-backdrop absolute inset-0 z-10 w-full rounded-2xl"
+                      aria-label={`查看任务详情：${t.title}`}
+                      aria-haspopup="dialog"
+                      onClick={() => {
+                        playTaskCardClickSound();
+                        onOpenTask(t.id);
+                      }}
+                    />
+                    <div className="relative">
+                      <p className="min-w-0 truncate text-sm font-medium">{t.title}</p>
+                      <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>
+                        {assignee
+                          ? `${tAssistantNo != null ? assistantDisplayName(tAssistantNo) : assignee.name} 负责`
+                          : "待分派"} ·{" "}
+                        {new Date(t.createdAt).toLocaleDateString("zh-CN")}
+                      </p>
+                      {/* Action row (task 100): same strip as the chat
+                          card — status pill · 通过 · 返工 below the
+                          title, at the shared chip height. */}
+                      <div className="relative z-20 mt-1.5">
+                        <TaskActionRow task={t} onRework={onReworkTask} />
                       </div>
-                    )}
+                    </div>
                   </div>
                 );
               })}
@@ -3281,6 +3479,505 @@ function Sidebar({
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/* ------------------------------- task board ------------------------------- */
+// Task management board (task 106, CEO 2026-12-11): every task in
+// status columns — 准备中 / 进行中 / 待验收 / 已阻塞 / 已完成 /
+// 已取消 — opened from the 更多 button beside the sidebar's 最近任务
+// header. getState keeps its 60-row detail-rich task cap for the chat
+// stream; the board pulls the full slim list from listTaskBoard and
+// writes drags back through updateTaskProgress (the server's own
+// defaults apply: dropping into 已完成 completes at 100%, entering
+// 待验收 starts its countdown, leaving clears it — and the status
+// change bumps the card's display time, so the sidebar list and the
+// chat card follow on the next state refresh).
+//
+// Dragging (mouse + touch, Pointer Events): a press that moves past
+// 7px becomes a drag — the card lifts into a fixed overlay that
+// follows the pointer, a dashed placeholder opens at the insertion
+// point of the column under the pointer, and the real cards glide out
+// of its way via FLIP (measure → invert → play), the iOS-home-screen
+// let-way feel. A press without movement is a click and opens the
+// task details, like every other task card. Cards carry
+// touch-action: none so a touch drag never turns into a column
+// scroll; columns still scroll from their headers and gaps, and the
+// hovered list auto-scrolls near its edges mid-drag.
+
+type BoardStatus = "queued" | "working" | "reviewing" | "blocked" | "done" | "cancelled";
+type BoardTask = ApiResponse<typeof api, "listTaskBoard">["tasks"][number];
+
+const BOARD_COLUMNS: { status: BoardStatus; label: string; color: string }[] = [
+  { status: "queued", label: "准备中", color: "var(--dim-2)" },
+  { status: "working", label: "进行中", color: "var(--amber)" },
+  { status: "reviewing", label: "待验收", color: "var(--accent)" },
+  { status: "blocked", label: "已阻塞", color: "var(--red)" },
+  { status: "done", label: "已完成", color: "var(--green)" },
+  { status: "cancelled", label: "已取消", color: "var(--dim)" },
+];
+
+function boardColumnOf(status: BoardTask["status"]): BoardStatus {
+  // "review" is the legacy pre-two-state value; it reads as 已完成.
+  return status === "review" ? "done" : status;
+}
+
+type BoardDrag = {
+  task: BoardTask;
+  pointerId: number;
+  grabDX: number;
+  grabDY: number;
+  w: number;
+  h: number;
+  x: number;
+  y: number;
+  over: BoardStatus | null;
+  index: number;
+};
+
+function TaskBoardSheet({
+  members,
+  onClose,
+  closing = false,
+  onOpenTask,
+}: {
+  members: Member[];
+  onClose: () => void;
+  closing?: boolean;
+  onOpenTask: (taskId: number) => void;
+}) {
+  const queryClient = useQueryClient();
+  const board = useQuery({
+    queryKey: ["taskBoard"],
+    queryFn: async () => await api.listTaskBoard({}),
+  });
+  const tasks = useMemo(() => board.data?.tasks ?? [], [board.data]);
+  const byColumn = useMemo(() => {
+    const map = new Map<BoardStatus, BoardTask[]>(BOARD_COLUMNS.map((c) => [c.status, []]));
+    for (const t of tasks) map.get(boardColumnOf(t.status))?.push(t);
+    return map;
+  }, [tasks]);
+  const [moveError, setMoveError] = useState("");
+
+  const move = useMutation({
+    mutationFn: async (vars: { taskId: number; status: BoardStatus }) =>
+      await api.updateTaskProgress({ taskId: vars.taskId, status: vars.status }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["taskBoard"] });
+      queryClient.invalidateQueries({ queryKey: ["state"] });
+    },
+    onError: () => {
+      queryClient.invalidateQueries({ queryKey: ["taskBoard"] });
+      queryClient.invalidateQueries({ queryKey: ["state"] });
+      setMoveError("状态更新失败，已恢复为最新状态，请重试");
+    },
+  });
+
+  /* ------------------------------ drag core ------------------------------ */
+  const [drag, setDrag] = useState<BoardDrag | null>(null);
+  const dragRef = useRef<BoardDrag | null>(null);
+  const pendingRef = useRef<{
+    task: BoardTask;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    rect: DOMRect;
+  } | null>(null);
+  const cardEls = useRef(new Map<number, HTMLDivElement>());
+  const listEls = useRef(new Map<BoardStatus, HTMLDivElement>());
+  const prevRects = useRef(new Map<number, DOMRect>());
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
+
+  const hitTest = useCallback((x: number, y: number): { over: BoardStatus | null; index: number } => {
+    const hit = document.elementFromPoint(x, y);
+    const colEl = hit instanceof Element ? hit.closest<HTMLElement>("[data-board-column]") : null;
+    if (!colEl) return { over: null, index: 0 };
+    const status = colEl.dataset.boardColumn as BoardStatus;
+    const list = listEls.current.get(status);
+    if (!list) return { over: status, index: 0 };
+    const cards = Array.from(list.querySelectorAll<HTMLElement>("[data-board-card]"));
+    // The placeholder already pushes the cards below it down by its
+    // own height + gap; discount that shift so the insertion index is
+    // computed against the cards' un-shifted positions (otherwise the
+    // index oscillates at the placeholder's own boundary).
+    const ph = list.querySelector<HTMLElement>("[data-board-placeholder]");
+    const phTop = ph ? ph.getBoundingClientRect().top : Number.POSITIVE_INFINITY;
+    const phShift = ph ? ph.getBoundingClientRect().height + 8 : 0;
+    let index = cards.length;
+    for (let i = 0; i < cards.length; i++) {
+      const r = cards[i]!.getBoundingClientRect();
+      const shift = r.top > phTop ? phShift : 0;
+      if (y < r.top - shift + r.height / 2) {
+        index = i;
+        break;
+      }
+    }
+    return { over: status, index };
+  }, []);
+
+  const autoScroll = useCallback((x: number, y: number) => {
+    const step = (el: HTMLElement | null) => {
+      if (!el || el.scrollHeight <= el.clientHeight) return;
+      const r = el.getBoundingClientRect();
+      if (x < r.left || x > r.right) return;
+      if (y < r.top + 56 && y >= r.top - 8) el.scrollTop -= 14;
+      else if (y > r.bottom - 56 && y <= r.bottom + 8) el.scrollTop += 14;
+    };
+    const hit = document.elementFromPoint(x, y);
+    const colEl = hit instanceof Element ? hit.closest<HTMLElement>("[data-board-column]") : null;
+    if (colEl) step(listEls.current.get(colEl.dataset.boardColumn as BoardStatus) ?? null);
+    step(bodyRef.current);
+  }, []);
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const pending = pendingRef.current;
+      if (pending && e.pointerId === pending.pointerId) {
+        if (Math.hypot(e.clientX - pending.startX, e.clientY - pending.startY) > 7) {
+          const col = boardColumnOf(pending.task.status);
+          prevRects.current = new Map(
+            [...cardEls.current].map(([id, el]) => [id, el.getBoundingClientRect()]),
+          );
+          const next: BoardDrag = {
+            task: pending.task,
+            pointerId: e.pointerId,
+            grabDX: pending.startX - pending.rect.left,
+            grabDY: pending.startY - pending.rect.top,
+            w: pending.rect.width,
+            h: pending.rect.height,
+            x: e.clientX,
+            y: e.clientY,
+            over: col,
+            // Insertion index among the OTHER cards = the dragged
+            // card's own current position in its column.
+            index: (byColumn.get(col) ?? []).indexOf(pending.task),
+          };
+          dragRef.current = next;
+          setDrag(next);
+          pendingRef.current = null;
+        }
+        return;
+      }
+      const active = dragRef.current;
+      if (active && e.pointerId === active.pointerId) {
+        // The floating clone follows the pointer through a ref write
+        // (no re-render); React state only changes when the drop
+        // target actually moves, which is also what drives the FLIP
+        // let-way below.
+        const overlay = overlayRef.current;
+        if (overlay) {
+          overlay.style.left = `${e.clientX - active.grabDX}px`;
+          overlay.style.top = `${e.clientY - active.grabDY}px`;
+        }
+        const { over, index } = hitTest(e.clientX, e.clientY);
+        if (over !== active.over || index !== active.index) {
+          const next = { ...active, x: e.clientX, y: e.clientY, over, index };
+          dragRef.current = next;
+          setDrag(next);
+        } else {
+          dragRef.current = { ...active, x: e.clientX, y: e.clientY };
+        }
+        autoScroll(e.clientX, e.clientY);
+      }
+    };
+    const onUp = (e: PointerEvent) => {
+      const pending = pendingRef.current;
+      if (pending && e.pointerId === pending.pointerId) {
+        pendingRef.current = null;
+        onOpenTask(pending.task.id);
+        return;
+      }
+      const active = dragRef.current;
+      if (active && e.pointerId === active.pointerId) {
+        dragRef.current = null;
+        setDrag(null);
+        prevRects.current.clear();
+        const target = active.over;
+        if (target && target !== boardColumnOf(active.task.status)) {
+          setMoveError("");
+          queryClient.setQueryData<ApiResponse<typeof api, "listTaskBoard">>(
+            ["taskBoard"],
+            (cur) =>
+              cur && {
+                tasks: cur.tasks.map((t) =>
+                  t.id === active.task.id
+                    ? {
+                        ...t,
+                        status: target,
+                        progress: target === "done" ? 100 : t.progress,
+                        updatedAt: new Date().toISOString(),
+                      }
+                    : t,
+                ),
+              },
+          );
+          move.mutate({ taskId: active.task.id, status: target });
+        }
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && dragRef.current) {
+        dragRef.current = null;
+        setDrag(null);
+        prevRects.current.clear();
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [byColumn, hitTest, autoScroll, move, onOpenTask, queryClient]);
+
+  // FLIP let-way: after any render that moved cards while a drag is
+  // live (placeholder inserted/moved/removed), each card starts from
+  // its previous position and glides to the new one.
+  useLayoutEffect(() => {
+    if (!drag) return;
+    for (const [id, el] of cardEls.current) {
+      const prev = prevRects.current.get(id);
+      const now = el.getBoundingClientRect();
+      if (prev) {
+        const dx = prev.left - now.left;
+        const dy = prev.top - now.top;
+        if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+          el.style.transition = "none";
+          el.style.transform = `translate(${dx}px, ${dy}px)`;
+          requestAnimationFrame(() => {
+            el.style.transition = "transform 200ms cubic-bezier(0.25, 0.9, 0.3, 1)";
+            el.style.transform = "";
+          });
+        }
+      }
+      prevRects.current.set(id, now);
+    }
+  });
+
+  const onCardPointerDown = (e: RPointerEvent<HTMLDivElement>, task: BoardTask) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+    pendingRef.current = {
+      task,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      rect: e.currentTarget.getBoundingClientRect(),
+    };
+  };
+
+  const renderCard = (t: BoardTask) => {
+    const assignee = members.find((m) => m.id === t.assigneeId);
+    const aNo = rowAssistantNo(assignee, t.assistantNo);
+    const who = assignee ? (aNo != null ? assistantDisplayName(aNo) : assignee.name) : "待分派";
+    return (
+      <div
+        key={t.id}
+        ref={(el) => {
+          if (el) cardEls.current.set(t.id, el);
+          else cardEls.current.delete(t.id);
+        }}
+        data-board-card={t.id}
+        role="button"
+        aria-label={`任务 #${t.id}：${t.title}。点击查看详情，拖动可移动到其他状态列`}
+        className="pressable flex-none select-none rounded-xl px-3 py-2.5"
+        style={{
+          background: "var(--surface)",
+          border: "1px solid var(--border)",
+          touchAction: "none",
+          cursor: "grab",
+        }}
+        onPointerDown={(e) => onCardPointerDown(e, t)}
+      >
+        <p className="line-clamp-2 text-sm font-medium leading-snug">{t.title}</p>
+        <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+          #{t.id} · {who} · {new Date(t.createdAt).toLocaleDateString("zh-CN")}
+        </p>
+        {t.progress > 0 && t.status !== "done" && (
+          <div
+            className="mt-2 h-1 overflow-hidden rounded-full"
+            style={{ background: "var(--surface-2)" }}
+            aria-hidden="true"
+          >
+            <div
+              className="h-full rounded-full"
+              style={{ width: `${t.progress}%`, background: "var(--accent)" }}
+            />
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4">
+      <button
+        type="button"
+        aria-label="关闭"
+        className={`overlay-backdrop absolute inset-0 ${closing ? "backdrop-out" : "fade-in"}`}
+        style={{ background: "rgba(0,0,0,0.4)", backgroundImage: "none" }}
+        onClick={onClose}
+      />
+      <div
+        className={`${closing ? "sheet-out" : "sheet-up"} relative flex w-full flex-col overflow-hidden rounded-t-3xl sm:rounded-3xl`}
+        style={{
+          background: "var(--surface)",
+          width: "min(1340px, 100%)",
+          height: "min(94dvh, 100%)",
+        }}
+        role="dialog"
+        aria-label="任务管理"
+      >
+        <div className="flex items-center justify-between px-5 pb-2 pt-4">
+          <div className="flex items-baseline gap-2">
+            <h3 className="text-lg font-bold">任务管理</h3>
+            <span className="text-xs" style={{ color: "var(--dim)" }}>
+              共 {tasks.length} 个任务 · 拖动卡片移动状态
+            </span>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭面板"
+            onClick={onClose}
+            className="pressable flex items-center justify-center rounded-full"
+            style={{ background: "var(--surface-2)", width: 32, height: 32 }}
+          >
+            <X size={16} />
+          </button>
+        </div>
+        {moveError && (
+          <p className="px-5 pb-1 text-xs" style={{ color: "var(--red)" }} role="alert">
+            {moveError}
+          </p>
+        )}
+        <div ref={bodyRef} className="min-h-0 flex-1 overflow-y-auto lg:overflow-hidden">
+          {board.isPending ? (
+            <p className="px-5 py-10 text-center text-sm" style={{ color: "var(--dim)" }}>
+              正在加载任务…
+            </p>
+          ) : board.isError ? (
+            <div className="px-5 py-10 text-center">
+              <p className="text-sm" style={{ color: "var(--dim)" }}>
+                任务加载失败
+              </p>
+              <button
+                type="button"
+                className="pressable mt-3 rounded-full px-4 py-2 text-sm font-semibold text-white"
+                style={{ background: "var(--accent)", minHeight: 36 }}
+                onClick={() => void board.refetch()}
+              >
+                重试
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:h-full lg:grid-cols-3 lg:grid-rows-[repeat(2,minmax(0,1fr))] 2xl:grid-cols-6 2xl:grid-rows-[minmax(0,1fr)]">
+              {BOARD_COLUMNS.map((col) => {
+                const colTasks = byColumn.get(col.status) ?? [];
+                const visible = drag ? colTasks.filter((t) => t.id !== drag.task.id) : colTasks;
+                const showPh = drag != null && drag.over === col.status;
+                const highlighted = drag != null && drag.over === col.status;
+                return (
+                  <section
+                    key={col.status}
+                    data-board-column={col.status}
+                    className="flex min-h-0 flex-col rounded-2xl p-2 transition-colors"
+                    style={{
+                      background: highlighted
+                        ? "color-mix(in srgb, var(--accent) 8%, var(--surface-2))"
+                        : "var(--surface-2)",
+                      outline: highlighted ? "1.5px solid var(--accent)" : "1.5px solid transparent",
+                    }}
+                    aria-label={`${col.label}，${colTasks.length} 个任务`}
+                  >
+                    <header className="flex items-center gap-1.5 px-1.5 pb-2 pt-1">
+                      <span
+                        className="status-dot-plain"
+                        style={{ background: col.color }}
+                        aria-hidden="true"
+                      />
+                      <span className="text-sm font-semibold">{col.label}</span>
+                      <span className="text-xs" style={{ color: "var(--dim)" }}>
+                        {colTasks.length}
+                      </span>
+                    </header>
+                    <div
+                      ref={(el) => {
+                        if (el) listEls.current.set(col.status, el);
+                        else listEls.current.delete(col.status);
+                      }}
+                      className="no-scrollbar flex flex-col gap-2 lg:min-h-0 lg:flex-1 lg:overflow-y-auto"
+                    >
+                      {visible.map((t, i) => (
+                        <div key={t.id} className="contents">
+                          {showPh && drag.index === i && (
+                            <div
+                              data-board-placeholder
+                              className="flex-none rounded-xl"
+                              style={{
+                                height: drag.h,
+                                border: "1.5px dashed var(--accent)",
+                                background: "color-mix(in srgb, var(--accent) 7%, transparent)",
+                              }}
+                            />
+                          )}
+                          {renderCard(t)}
+                        </div>
+                      ))}
+                      {showPh && drag.index >= visible.length && (
+                        <div
+                          data-board-placeholder
+                          className="flex-none rounded-xl"
+                          style={{
+                            height: drag.h,
+                            border: "1.5px dashed var(--accent)",
+                            background: "color-mix(in srgb, var(--accent) 7%, transparent)",
+                          }}
+                        />
+                      )}
+                      {visible.length === 0 && !showPh && (
+                        <p className="px-1.5 py-3 text-xs" style={{ color: "var(--dim)" }}>
+                          暂无任务
+                        </p>
+                      )}
+                    </div>
+                  </section>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+      {drag && (
+        <div
+          ref={overlayRef}
+          className="pointer-events-none fixed z-[70]"
+          style={{
+            left: drag.x - drag.grabDX,
+            top: drag.y - drag.grabDY,
+            width: drag.w,
+            transform: "scale(1.02)",
+            filter: "drop-shadow(0 14px 28px rgba(0,0,0,0.28))",
+            opacity: 0.97,
+          }}
+          aria-hidden="true"
+        >
+          <div
+            className="rounded-xl px-3 py-2.5"
+            style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+          >
+            <p className="line-clamp-2 text-sm font-medium leading-snug">{drag.task.title}</p>
+            <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+              #{drag.task.id} · {TASK_STATUS[drag.task.status].label}
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -3308,14 +4005,20 @@ function Sheet({
   // lock, a sheet scroller dragged past its top or bottom edge used to
   // sit dead — no bounce, and later swipes stopped scrolling it at all.
   // The chat bounce helper gives the pull somewhere to go and rebounds.
-  // The scroller's inner structure mirrors the chat stream exactly (see
-  // the message scroller): the translated content sits inside an
-  // overflow-clip wrapper, so a pull never changes the scroller's
-  // scrollHeight mid-gesture — with the content as the scroller's direct
-  // child, its translated overflow grew/shrank the scrollable area,
-  // WebKit clamped scrollTop mid-touch, and the scroller stopped
-  // answering later swipes (the profile-card regression). The clip
-  // wrapper is INSIDE the scroller, never an ancestor of one.
+  // The scroller's inner structure mirrors the chat stream (see the
+  // message scroller): the translated content sits inside a clipping
+  // wrapper, so a pull never changes the scroller's scrollHeight
+  // mid-gesture — with the content as the scroller's direct child, its
+  // translated overflow grew/shrank the scrollable area, WebKit clamped
+  // scrollTop mid-touch, and the scroller stopped answering later
+  // swipes (the profile-card regression). The wrapper clips with
+  // overflow: hidden, NOT overflow: clip (task 107): the chat stream's
+  // clip wrapper is fine because no scroller lives inside it, but a
+  // sheet can hold nested scrollers (the prompt-archive boxes, the
+  // settings wheel picker), and WebKit drops touch scrolling on a
+  // descendant scroller under an overflow: clip ancestor — the prompt
+  // boxes would not scroll by touch at all. overflow: hidden clips the
+  // translated overflow at the same padding box without that bug.
   const bindSheetScroller = useCallback((scroller: HTMLDivElement | null) => {
     if (!scroller) return;
     const content = scroller.querySelector<HTMLElement>("[data-sheet-scroll-content]");
@@ -3378,13 +4081,16 @@ function Sheet({
           style={{ touchAction: "pan-y", overscrollBehavior: "none" }}
         >
           {/* Clip translated overflow to keep scrollHeight stable, same
-              as the chat stream. The horizontal padding lives on this
-              wrapper (not the scroller) so the clip box's padding edge
-              is the sheet's full width: sheet content keeps its 20px
-              inset, and the member cover's -mx-5 bleed reaches exactly
-              the padding-box edge and is not clipped. The relative
-              layer keeps child offsets stable during rebound. */}
-          <div className="overflow-clip px-5">
+              as the chat stream — but with overflow: hidden, never
+              overflow: clip, which kills touch scrolling on nested
+              scrollers inside the sheet (task 107, see above). The
+              horizontal padding lives on this wrapper (not the
+              scroller) so the clip box's padding edge is the sheet's
+              full width: sheet content keeps its 20px inset, and the
+              member cover's -mx-5 bleed reaches exactly the
+              padding-box edge and is not clipped. The relative layer
+              keeps child offsets stable during rebound. */}
+          <div className="overflow-hidden px-5">
             <div className="relative" data-sheet-scroll-content>
               {children}
             </div>
@@ -3451,7 +4157,14 @@ function PromptArchiveSection({
       </div>
       {content != null ? (
         <pre
-          className="max-h-[38dvh] overflow-auto whitespace-pre-wrap break-words rounded-xl p-3 font-mono text-xs leading-relaxed"
+          // Nested scroller inside the sheet (task 107): touch-pan-y
+          // lets vertical touch drags scroll this box itself, and
+          // overscroll-contain keeps the gesture (touch or desktop
+          // wheel) from chaining into the sheet scroller at the box's
+          // edges. data-nested-scroller tells the sheet's overscroll
+          // bounce helper to leave gestures starting here alone.
+          data-nested-scroller
+          className="max-h-[38dvh] touch-pan-y overflow-auto overscroll-contain whitespace-pre-wrap break-words rounded-xl p-3 font-mono text-xs leading-relaxed"
           style={{ background: "var(--surface-2)", color: "var(--text)" }}
         >
           {content}
@@ -4248,9 +4961,13 @@ function SettingsSheet({
   const [commands, setCommands] = useState<Command[]>(state.commands);
   const [enterToSend, setEnterToSend] = useState(state.enterToSend);
   const [syncAppTasks, setSyncAppTasks] = useState(state.syncAppTasks);
+  // 状态条显示开关 (task 109), default on; a pre-109 cached state has
+  // no field, which must read as on, not off.
+  const [showStageBar, setShowStageBar] = useState(state.showStageBar !== false);
   const [relayContextCount, setRelayContextCount] = useState(String(state.relayContextCount));
   const [relayContextError, setRelayContextError] = useState("");
   const [autoAcceptHours, setAutoAcceptHours] = useState(state.autoAcceptHours);
+  const [staleCheckSecs, setStaleCheckSecs] = useState(state.staleCheckSecs);
   const [error, setError] = useState("");
   const [assistantAvatarError, setAssistantAvatarError] = useState("");
   const assistantAvatarInputRef = useRef<HTMLInputElement>(null);
@@ -4277,15 +4994,40 @@ function SettingsSheet({
       setAssistantAvatarError(e instanceof Error ? e.message : "头像上传失败，请重试"),
   });
 
+  // 状态条开关切换即生效 (task 109 follow-up): flipping the switch
+  // refreshes the chat UI immediately — the cached state updates at
+  // once so the stage bars under the bubbles appear/disappear behind
+  // the sheet — and the choice is persisted right away on its own,
+  // without waiting for the 保存设置 button or a manual page reload.
+  // If persisting fails, both the switch and the chat revert.
+  const toggleShowStageBar = (next: boolean) => {
+    setShowStageBar(next);
+    queryClient.setQueryData<State>(["state"], (current) =>
+      current && { ...current, showStageBar: next },
+    );
+    void api
+      .updateSettings({ showStageBar: next })
+      .then(() => queryClient.invalidateQueries({ queryKey: ["state"] }))
+      .catch((e) => {
+        setShowStageBar(!next);
+        queryClient.setQueryData<State>(["state"], (current) =>
+          current && { ...current, showStageBar: !next },
+        );
+        setError(e instanceof Error ? e.message : "状态条开关保存失败，请重试");
+      });
+  };
+
   const save = useMutation({
-    mutationFn: async (vars: { enterToSend: boolean; syncAppTasks: boolean; autoAcceptHours: number }) =>
+    mutationFn: async (vars: { enterToSend: boolean; syncAppTasks: boolean; showStageBar: boolean; autoAcceptHours: number; staleCheckSecs: 10 | 30 | 60 }) =>
       await api.updateSettings({
         discipline: discipline.trim(),
         commands,
         relayContextCount: Number(relayContextCount),
         autoAcceptHours: vars.autoAcceptHours,
+        staleCheckSecs: vars.staleCheckSecs,
         enterToSend: vars.enterToSend,
         syncAppTasks: vars.syncAppTasks,
+        showStageBar: vars.showStageBar,
       }),
     onSuccess: (_, vars) => {
       queryClient.setQueryData<State>(["state"], (current) =>
@@ -4293,7 +5035,9 @@ function SettingsSheet({
           ...current,
           enterToSend: vars.enterToSend,
           syncAppTasks: vars.syncAppTasks,
+          showStageBar: vars.showStageBar,
           autoAcceptHours: vars.autoAcceptHours,
+          staleCheckSecs: vars.staleCheckSecs,
         },
       );
       queryClient.invalidateQueries({ queryKey: ["state"] });
@@ -4304,24 +5048,29 @@ function SettingsSheet({
 
   return (
     <Sheet title="设置" onClose={onClose} closing={closing}>
-      <label
-        className="mb-6 flex min-h-11 cursor-pointer items-center justify-between gap-3 rounded-2xl px-3.5 text-sm font-semibold"
+      <div
+        className="mb-6 rounded-2xl px-3.5 py-3"
         style={{ background: "var(--surface-2)" }}
       >
-        回车键发送
-        <input
-          type="checkbox"
-          role="switch"
-          className="peer sr-only"
-          checked={enterToSend}
-          disabled={save.isPending}
-          onChange={(e) => setEnterToSend(e.target.checked)}
-        />
-        <span
-          aria-hidden="true"
-          className="relative h-6 w-11 shrink-0 rounded-full bg-[var(--dim)] transition-colors after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform peer-checked:bg-[var(--accent)] peer-checked:after:translate-x-5 peer-focus-visible:outline peer-focus-visible:outline-offset-2"
-        />
-      </label>
+        <label className="flex min-h-6 cursor-pointer items-center justify-between gap-3 text-sm font-semibold">
+          回车键发送
+          <input
+            type="checkbox"
+            role="switch"
+            className="peer sr-only"
+            checked={enterToSend}
+            disabled={save.isPending}
+            onChange={(e) => setEnterToSend(e.target.checked)}
+          />
+          <span
+            aria-hidden="true"
+            className="relative h-6 w-11 shrink-0 rounded-full bg-[var(--dim)] transition-colors after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform peer-checked:bg-[var(--accent)] peer-checked:after:translate-x-5 peer-focus-visible:outline peer-focus-visible:outline-offset-2"
+          />
+        </label>
+        <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+          打开时，回车发送、Ctrl+回车换行；关闭时，回车换行、Ctrl+回车发送。
+        </p>
+      </div>
       <div
         className="mb-6 rounded-2xl px-3.5 py-3"
         style={{ background: "var(--surface-2)" }}
@@ -4349,6 +5098,68 @@ function SettingsSheet({
         className="mb-6 rounded-2xl px-3.5 py-3"
         style={{ background: "var(--surface-2)" }}
       >
+        <label className="flex min-h-6 cursor-pointer items-center justify-between gap-3 text-sm font-semibold">
+          显示状态条
+          <input
+            type="checkbox"
+            role="switch"
+            className="peer sr-only"
+            checked={showStageBar}
+            disabled={save.isPending}
+            onChange={(e) => toggleShowStageBar(e.target.checked)}
+          />
+          <span
+            aria-hidden="true"
+            className="relative h-6 w-11 shrink-0 rounded-full bg-[var(--dim)] transition-colors after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform peer-checked:bg-[var(--accent)] peer-checked:after:translate-x-5 peer-focus-visible:outline peer-focus-visible:outline-offset-2"
+          />
+        </label>
+        <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+          打开时，对话气泡下方显示处理状态条（分诊、派发、等待回复等阶段）；关闭后，气泡下面的状态条不再显示。切换后界面立即刷新生效，无需点保存、不用手动刷新页面。
+        </p>
+      </div>
+      <div
+        className="mb-6 rounded-2xl px-3.5 py-3"
+        style={{ background: "var(--surface-2)" }}
+      >
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <label htmlFor="relay-context-count" className="text-sm font-semibold">
+              中转上下文条数
+            </label>
+            <p
+              id="relay-context-count-description"
+              className="mt-1.5 text-xs leading-relaxed"
+              style={{ color: "var(--dim)" }}
+            >
+              派发给成员时附带的最近群消息条数，默认 20 条。条数越多，成员看到的上下文越完整；修改后点保存，下一次派发时生效。
+            </p>
+          </div>
+          <input
+            {...FIELDS.updateSettings.relayContextCount}
+            id="relay-context-count"
+            type="number"
+            inputMode="numeric"
+            className="w-20 shrink-0 rounded-xl px-3 py-2 text-sm font-normal outline-none"
+            style={inputStyle}
+            aria-describedby="relay-context-count-description"
+            aria-invalid={Boolean(relayContextError)}
+            value={relayContextCount}
+            onChange={(e) => {
+              setRelayContextCount(e.target.value);
+              setRelayContextError("");
+            }}
+          />
+        </div>
+        {relayContextError && (
+          <p className="mt-2 text-sm" style={{ color: "var(--red)" }}>
+            {relayContextError}
+          </p>
+        )}
+      </div>
+      <div
+        className="mb-6 rounded-2xl px-3.5 py-3"
+        style={{ background: "var(--surface-2)" }}
+      >
         <p className="flex items-center gap-1.5 text-sm font-semibold">
           <Timer size={14} /> 自动验收时长
         </p>
@@ -4358,6 +5169,50 @@ function SettingsSheet({
         </p>
         <div className="mt-2">
           <DurationWheelPicker totalHours={autoAcceptHours} onChange={setAutoAcceptHours} />
+        </div>
+      </div>
+      <div
+        className="mb-6 rounded-2xl px-3.5 py-3"
+        style={{ background: "var(--surface-2)" }}
+      >
+        <p className="flex items-center gap-1.5 text-sm font-semibold">
+          <Timer size={14} /> 子进程无响应判定
+        </p>
+        <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+          你在群里发出消息后，超过该时长仍没有任何处理动态、也无人回复时，看守脚本判定派生的总经理特助无声消失，并立即通知总经理本人检查处理。修改后即时生效。
+        </p>
+        <div
+          className="mt-2.5 flex rounded-full p-0.5"
+          style={{ background: "var(--surface)" }}
+          role="radiogroup"
+          aria-label="子进程无响应判定"
+        >
+          {([
+            { secs: 10, label: "10秒" },
+            { secs: 30, label: "30秒" },
+            { secs: 60, label: "1分钟" },
+          ] as const).map((opt) => {
+            const selected = staleCheckSecs === opt.secs;
+            return (
+              <button
+                key={opt.secs}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                aria-label={`子进程无响应判定：${opt.label}`}
+                disabled={save.isPending}
+                onClick={() => setStaleCheckSecs(opt.secs)}
+                className="pressable flex-1 rounded-full py-1.5 text-sm font-medium"
+                style={
+                  selected
+                    ? { background: "var(--accent)", color: "var(--on-accent)" }
+                    : { color: "var(--dim-2)" }
+                }
+              >
+                {opt.label}
+              </button>
+            );
+          })}
         </div>
       </div>
       <div
@@ -4460,31 +5315,6 @@ function SettingsSheet({
           );
         })}
       </div>
-      <label className="mb-1 mt-6 block text-sm font-semibold">
-        中转上下文条数
-        <input
-          {...FIELDS.updateSettings.relayContextCount}
-          type="number"
-          inputMode="numeric"
-          className="mt-2 block w-28 rounded-xl px-3 py-2 text-sm font-normal outline-none"
-          style={inputStyle}
-          aria-describedby="relay-context-count-description"
-          aria-invalid={Boolean(relayContextError)}
-          value={relayContextCount}
-          onChange={(e) => {
-            setRelayContextCount(e.target.value);
-            setRelayContextError("");
-          }}
-        />
-      </label>
-      <p id="relay-context-count-description" className="mt-1.5 text-xs" style={{ color: "var(--dim)" }}>
-        中转时附带的最近群消息条数，默认 10 条。
-      </p>
-      {relayContextError && (
-        <p className="mt-2 text-sm" style={{ color: "var(--red)" }}>
-          {relayContextError}
-        </p>
-      )}
       {error && (
         <p className="mt-3 text-sm" style={{ color: "var(--red)" }}>
           {error}
@@ -4505,7 +5335,13 @@ function SettingsSheet({
             setRelayContextError("中转上下文条数需为正整数");
             return;
           }
-          save.mutate({ enterToSend, syncAppTasks, autoAcceptHours });
+          save.mutate({
+            enterToSend,
+            syncAppTasks,
+            showStageBar,
+            autoAcceptHours,
+            staleCheckSecs: staleCheckSecs === 10 || staleCheckSecs === 60 ? staleCheckSecs : 30,
+          });
         }}
       >
         {save.isPending ? "保存中…" : "保存设置"}
@@ -4521,6 +5357,11 @@ type PendingFile = { file: File; previewUrl: string; kind: Media["kind"] };
 type SendVars = {
   body: string;
   replyToId?: number;
+  // Rework send (task 100): quote the task's card by task id; the
+  // server resolves the card message and treats the send as a rework
+  // continuation of that task.
+  replyToTaskId?: number;
+  reworkTask?: Task | null;
   files?: PendingFile[];
   quoteSnapshot?: Message | null;
   mentions?: { all: boolean; ids: number[] };
@@ -4573,7 +5414,21 @@ export function App() {
     queryKey: ["state"],
     queryFn: () => api.getState({}),
     refetchInterval: 30000,
+    // Cache-first open (task 102): seed from the last persisted state
+    // so the chat renders on the first frame; the seed is stamped
+    // with its real save time, so the query is immediately stale and
+    // the background refresh starts at once.
+    initialData: () => readStateCache()?.state,
+    initialDataUpdatedAt: () => readStateCache()?.savedAt,
   });
+  // Persist every genuinely new state for the next open. React
+  // Query's structural sharing keeps the data reference identical
+  // when a refetch changes nothing, so this effect fires only on
+  // real content changes — never per poll tick.
+  const stateData = state.data;
+  useEffect(() => {
+    if (stateData) writeStateCache(stateData);
+  }, [stateData]);
   const changeStamp = useQuery({
     queryKey: ["changeStamp"],
     queryFn: () => api.getChangeStamp({}),
@@ -4614,6 +5469,11 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [draft, setDraft] = useState("");
   const [quote, setQuote] = useState<Message | null>(null);
+  // Rework quote (task 100): the task whose card the 返工 button
+  // quoted into the composer. Mutually exclusive with `quote` — the
+  // strip shows 「返工任务 #编号 标题」 and the send carries
+  // replyToTaskId, which sendMessage resolves to the card message.
+  const [quoteTask, setQuoteTask] = useState<Task | null>(null);
   const [pendings, setPendings] = useState<PendingFile[]>([]);
   const [sendError, setSendError] = useState("");
   const [menu, setMenu] = useState<MenuState>(null);
@@ -4626,6 +5486,7 @@ export function App() {
   const [memberSheet, setMemberSheet] = useState<Member | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [taskBoardOpen, setTaskBoardOpen] = useState(false);
   // GM-handled operations the CEO taps in the UI (removing a member)
   // surface as this notice sheet instead of executing — the action
   // itself stays available to the GM.
@@ -4841,12 +5702,35 @@ export function App() {
     },
     [],
   );
+  // 「最新消息」 pill (task 104): how many message rows sit entirely
+  // below the visible area. Scrolling up past more than 10 of them
+  // raises the same bottom-right pill the new-message count uses
+  // (same element, style and spot — see the render below), labelled
+  // 最新消息； gliding back to within 10 hides it again. Measured
+  // from the rows' own rects against the scroller's viewport, in the
+  // scroll handler and again whenever the rendered stream changes
+  // (arrivals below an up-scrolled reader grow the count without a
+  // scroll event). Only whole rows below the fold count; the typing
+  // indicators and spacers carry no data-message-id and never do.
+  const [belowFoldCount, setBelowFoldCount] = useState(0);
+  const measureBelowFold = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const viewportBottom =
+      el.getBoundingClientRect().top + el.clientTop + el.clientHeight;
+    let count = 0;
+    for (const row of Array.from(el.querySelectorAll<HTMLElement>("[data-message-id]"))) {
+      if (row.getBoundingClientRect().top >= viewportBottom) count += 1;
+    }
+    setBelowFoldCount((prev) => (prev === count ? prev : count));
+  }, []);
   const onMessageScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     const away = el.scrollHeight - el.scrollTop - el.clientHeight >= 160;
     setAwayFromBottom((prev) => (prev === away ? prev : away));
     if (!away) setUnreadPillCount((prev) => (prev === 0 ? prev : 0));
+    measureBelowFold();
     // Follow state (task 69): moved only by the reader's own scrolls.
     // Scroll events raised by a programmatic follow scroll still
     // inside its window leave the state untouched; a manual scroll
@@ -4867,7 +5751,7 @@ export function App() {
     ) {
       releaseHeldOwn();
     }
-  }, [releaseHeldOwn]);
+  }, [releaseHeldOwn, measureBelowFold]);
   const jumpToLatest = useCallback(() => {
     const el = scrollRef.current;
     if (el) {
@@ -4970,6 +5854,10 @@ export function App() {
   const closeAddSheet = useCallback(() => beginClose("add", () => setAddOpen(false)), [beginClose]);
   const closeSettingsSheet = useCallback(
     () => beginClose("settings", () => setSettingsOpen(false)),
+    [beginClose],
+  );
+  const closeTaskBoard = useCallback(
+    () => beginClose("taskboard", () => setTaskBoardOpen(false)),
     [beginClose],
   );
   const closeGmNotice = useCallback(
@@ -5153,6 +6041,15 @@ export function App() {
         : data.messages)
     : [];
 
+  // 最新消息 pill recount (task 104): the stream changing under an
+  // up-scrolled reader (arrivals, reveals, card moves) changes how
+  // many rows sit below the fold without any scroll event — recount
+  // after each such render. At the bottom this settles back to 0 and
+  // the pill hides itself.
+  useEffect(() => {
+    measureBelowFold();
+  }, [visibleMessages, measureBelowFold]);
+
   /* ---------------------------- @ mention picker ---------------------------- */
 
   const atCandidates: AtCandidate[] = (() => {
@@ -5260,6 +6157,7 @@ export function App() {
       return await api.sendMessage({
         body: vars.body,
         ...(vars.replyToId ? { replyToId: vars.replyToId } : {}),
+        ...(vars.replyToTaskId ? { replyToTaskId: vars.replyToTaskId } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(vars.mentions ? { mentions: vars.mentions } : {}),
       });
@@ -5270,16 +6168,39 @@ export function App() {
       const prev = queryClient.getQueryData<State>(["state"]);
       if (prev && ceo) {
         const files = vars.files ?? [];
-        const replyTo: Message["replyTo"] =
-          vars.quoteSnapshot?.replyTo ??
-          (vars.quoteSnapshot
-            ? {
-                id: vars.quoteSnapshot.id,
-                senderName:
-                  prev.members.find((m) => m.id === vars.quoteSnapshot!.senderId)?.name ?? "成员",
-                snippet: vars.quoteSnapshot.body.slice(0, 60) || vars.quoteSnapshot.media?.name || "",
-              }
-            : null);
+        // Rework sends and quotes of a task card name the task in the
+        // optimistic quote chip (「#编号 标题」), matching what the
+        // server composes for the confirmed row — a card's own body
+        // is empty, so the plain body/media fallback would show
+        // nothing meaningful.
+        const rework = vars.reworkTask ?? null;
+        const reworkCard = rework
+          ? prev.messages.find((m) => m.kind === "assignment" && m.taskId === rework.id)
+          : undefined;
+        const snapshotTask =
+          vars.quoteSnapshot?.taskId != null
+            ? prev.tasks.find((t) => t.id === vars.quoteSnapshot!.taskId) ?? null
+            : null;
+        const replyTo: Message["replyTo"] = rework
+          ? {
+              id: reworkCard?.id ?? -rework.id,
+              senderName:
+                (reworkCard &&
+                  prev.members.find((m) => m.id === reworkCard.senderId)?.name) ||
+                "任务",
+              snippet: `#${rework.id} ${rework.title}`,
+            }
+          : vars.quoteSnapshot?.replyTo ??
+            (vars.quoteSnapshot
+              ? {
+                  id: vars.quoteSnapshot.id,
+                  senderName:
+                    prev.members.find((m) => m.id === vars.quoteSnapshot!.senderId)?.name ?? "成员",
+                  snippet: snapshotTask
+                    ? `#${snapshotTask.id} ${snapshotTask.title}`
+                    : vars.quoteSnapshot.body.slice(0, 60) || vars.quoteSnapshot.media?.name || "",
+                }
+              : null);
         // The optimistic rows mirror the server's storage shape exactly
         // — one media row per attachment first, then the text as its
         // own row (task 90: attachments render above the text) — so
@@ -5410,11 +6331,13 @@ export function App() {
     const vars: SendVars = {
       body,
       ...(quote ? { replyToId: quote.id, quoteSnapshot: quote } : {}),
+      ...(quoteTask ? { replyToTaskId: quoteTask.id, reworkTask: quoteTask } : {}),
       ...(pendings.length > 0 ? { files: pendings } : {}),
       ...(mentions.all || mentions.ids.length > 0 ? { mentions } : {}),
     };
     setDraft("");
     setQuote(null);
+    setQuoteTask(null);
     setPendings([]);
     setAtPicks([]);
     setAtPopup(null);
@@ -5880,6 +6803,28 @@ export function App() {
     [],
   );
 
+  // Double insurance (task 101 follow-up): an assistant confirmed
+  // unresponsive never shows as typing, even if its signal row is
+  // still in this fetch (the server deletes the row in the same sweep
+  // that writes the verdict, but a client holding an older state must
+  // not render a corpse as 正在输入中）. A signal is dead when a
+  // no_response stage event names its assistant number, or when the
+  // event's message is the signal's own triggering message.
+  const noResponseAssistantNos = new Set<number>();
+  const noResponseTriggerTimes = new Set<number>();
+  if (data) {
+    const msgById = new Map(data.messages.map((m) => [m.id, m]));
+    for (const ev of data.stageEvents ?? []) {
+      if (ev.stage !== "no_response") continue;
+      if (ev.assistantNo != null) noResponseAssistantNos.add(ev.assistantNo);
+      const trigger = msgById.get(ev.messageId);
+      if (trigger) noResponseTriggerTimes.add(new Date(trigger.createdAt).getTime());
+    }
+  }
+  const typingDead = (s: TypingSignal): boolean =>
+    (s.assistantNo != null && noResponseAssistantNos.has(s.assistantNo)) ||
+    noResponseTriggerTimes.has(new Date(s.triggerAt).getTime());
+
   // One indicator per identity (task 82): however many signals a
   // member has in flight, the stream shows them typing once — and
   // each numbered assistant is its own identity alongside the GM.
@@ -5888,6 +6833,7 @@ export function App() {
   // signal and hide a live one behind it.
   const activeTypingSignals = data
     ? data.typingSignals
+        .filter((s) => !typingDead(s))
         .filter((s) => typingActive(s, visibleMessages))
         .filter(
           (s, i, rows) =>
@@ -5926,10 +6872,12 @@ export function App() {
       else if (promptMessageId != null) closePromptArchive();
       else if (memberSheet) closeMemberSheet();
       else if (gmNotice) closeGmNotice();
+      else if (taskBoardOpen) closeTaskBoard();
       else if (settingsOpen) closeSettingsSheet();
       else if (addOpen) closeAddSheet();
       else if (drawerOpen) closeDrawer();
       else if (quote) setQuote(null);
+      else if (quoteTask) setQuoteTask(null);
       else if (pendings.length > 0) {
         for (const p of pendings) URL.revokeObjectURL(p.previewUrl);
         setPendings([]);
@@ -5945,9 +6893,12 @@ export function App() {
     closePromptArchive,
     memberSheet,
     gmNotice,
+    taskBoardOpen,
+    closeTaskBoard,
     settingsOpen,
     addOpen,
     quote,
+    quoteTask,
     pendings,
     drawerOpen,
     closeMenu,
@@ -5972,6 +6923,22 @@ export function App() {
       focusComposer();
     },
     [focusComposer],
+  );
+
+  // 返工 (task 100): quote the task's card into the composer from any
+  // of the three surfaces (chat card, sidebar row, task details).
+  // Whatever surface it came from closes behind it — details dialog
+  // and the mobile drawer — so the CEO lands on the composer with the
+  // rework quote strip showing, ready to type the requirements.
+  const startRework = useCallback(
+    (task: Task) => {
+      setQuote(null);
+      setQuoteTask(task);
+      setDetailTaskId(null);
+      if (drawerOpen) closeDrawer();
+      focusComposer();
+    },
+    [focusComposer, drawerOpen, closeDrawer],
   );
 
   const jumpTo = useCallback((id: number) => {
@@ -6022,6 +6989,7 @@ export function App() {
           label: "引用",
           icon: <Reply size={16} />,
           onSelect: () => {
+            setQuoteTask(null);
             setQuote(message);
             focusComposer();
           },
@@ -6116,6 +7084,11 @@ export function App() {
 
   /* --------------------------------- render -------------------------------- */
 
+  // First-open only (task 102): with a persisted last state the query
+  // is seeded synchronously and this screen never shows — the chat
+  // paints from cache while the refresh runs. It remains for the very
+  // first open of an install (no cache yet), where one real fetch is
+  // unavoidable.
   if (state.isPending) {
     return (
       <div className="flex h-dvh items-center justify-center" style={{ background: "var(--bg)" }}>
@@ -6164,6 +7137,9 @@ export function App() {
     ? (data.members.find((m) => m.id === memberSheet.id) ?? null)
     : null;
   const quoteSender = quote ? memberById.get(quote.senderId ?? -1) : undefined;
+  // A quoted task card (task 100) names the task in the quote strip —
+  // the card message's own body is empty.
+  const quotedTask = quote?.taskId != null ? taskById.get(quote.taskId) : undefined;
 
   const grouped = visibleMessages.map((msg, i) => {
     const prev = visibleMessages[i - 1];
@@ -6245,6 +7221,12 @@ export function App() {
         setSettingsOpen(true);
       }}
       onCollapse={() => setSidebarCollapsed(true)}
+      onReworkTask={startRework}
+      onOpenTask={setDetailTaskId}
+      onOpenTaskBoard={() => {
+        bumpOverlay("taskboard");
+        setTaskBoardOpen(true);
+      }}
     />
   );
 
@@ -6369,7 +7351,7 @@ export function App() {
                                 onMessageMenu={openMessageMenu}
                                 onOpenMedia={showViewer}
                                 onJumpTo={jumpTo}
-                                stageEvents={stageEventsByMessage.get(msg.id) ?? []}
+                                stageEvents={data.showStageBar === false ? [] : (stageEventsByMessage.get(msg.id) ?? [])}
                                 assistantAvatarUrl={data.assistantAvatarUrl}
                               />
                             ) : (
@@ -6388,8 +7370,9 @@ export function App() {
                                 onMessageMenu={openMessageMenu}
                                 onOpenMedia={showViewer}
                                 onOpenTask={setDetailTaskId}
+                                onReworkTask={startRework}
                                 onJumpTo={jumpTo}
-                                stageEvents={stageEventsByMessage.get(msg.id) ?? []}
+                                stageEvents={data.showStageBar === false ? [] : (stageEventsByMessage.get(msg.id) ?? [])}
                                 assistantAvatarUrl={data.assistantAvatarUrl}
                               />
                             )}
@@ -6413,20 +7396,33 @@ export function App() {
                 </div>
                 {/* New-message pill (task 66): floats at the message
                     area's lower right, above the composer, below every
-                    popup and the drawer. Shown only while the reader
-                    is away from the bottom and off-screen arrivals
-                    were counted; tapping glides to the newest message
-                    and clears the count. A quiet fade-in only. */}
-                {unreadPillCount > 0 && awayFromBottom && (
+                    popup and the drawer. Shown while the reader is
+                    away from the bottom and off-screen arrivals were
+                    counted; tapping glides to the newest message and
+                    clears the count. A quiet fade-in only.
+                    Task 104: the same pill, same style and spot, also
+                    serves as the way back from history — once the
+                    reader has scrolled up past more than 10 messages
+                    it shows 最新消息 (no count), and hides itself
+                    when they glide back to within 10 of the bottom.
+                    The unread count keeps precedence when both apply:
+                    it is the more specific label. */}
+                {((unreadPillCount > 0 && awayFromBottom) || belowFoldCount > 10) && (
                   <button
                     type="button"
-                    aria-label={`${unreadPillCount} 条新消息，点按查看最新消息`}
+                    aria-label={
+                      unreadPillCount > 0 && awayFromBottom
+                        ? `${unreadPillCount} 条新消息，点按查看最新消息`
+                        : "最新消息，点按回到底部"
+                    }
                     onClick={jumpToLatest}
                     className="fade-in pressable absolute bottom-3 right-3 z-10 flex items-center gap-1.5 rounded-full py-2 pl-3 pr-3.5 text-sm font-medium shadow-lg"
                     style={{ background: "var(--accent)", color: "var(--on-accent)" }}
                   >
                     <ArrowDown size={15} strokeWidth={2.5} />
-                    {unreadPillCount} 条新消息
+                    {unreadPillCount > 0 && awayFromBottom
+                      ? `${unreadPillCount} 条新消息`
+                      : "最新消息"}
                   </button>
                 )}
                 {atOpen && (
@@ -6532,22 +7528,47 @@ export function App() {
                   borderTop: "1px solid var(--border)",
                 }}
               >
-                {quote && (
+                {(quote || quoteTask) && (
                   <div
                     className="fade-in mx-3 mt-2 flex items-center gap-2 rounded-xl px-3 py-2 text-sm"
                     style={{ background: "var(--surface-2)", color: "var(--dim-2)" }}
                   >
-                    <Reply size={14} className="shrink-0" style={{ color: "var(--accent)" }} />
+                    {quoteTask ? (
+                      <RotateCcw size={14} className="shrink-0" style={{ color: "var(--accent)" }} />
+                    ) : (
+                      <Reply size={14} className="shrink-0" style={{ color: "var(--accent)" }} />
+                    )}
                     <p className="min-w-0 flex-1 truncate">
-                      引用 <span className="font-semibold">{quoteSender?.name ?? "成员"}</span>：
-                      {quote.body || quote.media?.name || ""}
+                      {quoteTask ? (
+                        <>
+                          返工任务{" "}
+                          <span className="font-semibold">
+                            #{quoteTask.id} {quoteTask.title}
+                          </span>
+                        </>
+                      ) : quotedTask ? (
+                        <>
+                          引用 任务{" "}
+                          <span className="font-semibold">
+                            #{quotedTask.id} {quotedTask.title}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          引用 <span className="font-semibold">{quoteSender?.name ?? "成员"}</span>：
+                          {quote?.body || quote?.media?.name || ""}
+                        </>
+                      )}
                     </p>
                     <button
                       type="button"
-                      aria-label="取消引用"
+                      aria-label={quoteTask ? "取消返工" : "取消引用"}
                       className="pressable flex shrink-0 items-center justify-center rounded-full"
                       style={{ width: 24, height: 24, background: "var(--surface)", color: "var(--dim)" }}
-                      onClick={() => setQuote(null)}
+                      onClick={() => {
+                        setQuote(null);
+                        setQuoteTask(null);
+                      }}
                     >
                       <X size={13} />
                     </button>
@@ -6696,6 +7717,35 @@ export function App() {
                       }
                     }}
                     onKeyDown={(e) => {
+                      // Ctrl+Enter is the complement of plain Enter:
+                      // enter-to-send on -> Ctrl+Enter inserts a newline;
+                      // off -> Ctrl+Enter sends (plain Enter newlines).
+                      if (
+                        e.key === "Enter" &&
+                        e.ctrlKey &&
+                        !e.nativeEvent.isComposing
+                      ) {
+                        e.preventDefault();
+                        if (data.enterToSend) {
+                          const el = e.currentTarget;
+                          const start = el.selectionStart ?? draft.length;
+                          const end = el.selectionEnd ?? start;
+                          const next =
+                            draft.slice(0, start) + "\n" + draft.slice(end);
+                          setDraft(next);
+                          syncAtPopup(next, start + 1);
+                          requestAnimationFrame(() => {
+                            const ta = textareaRef.current;
+                            if (!ta) return;
+                            ta.focus();
+                            ta.setSelectionRange(start + 1, start + 1);
+                            autosizeComposer();
+                          });
+                        } else {
+                          submit();
+                        }
+                        return;
+                      }
                       if (atOpen && !e.nativeEvent.isComposing) {
                         if (e.key === "ArrowDown") {
                           e.preventDefault();
@@ -6722,6 +7772,8 @@ export function App() {
                         data.enterToSend &&
                         e.key === "Enter" &&
                         !e.shiftKey &&
+                        !e.ctrlKey &&
+                        !e.metaKey &&
                         !e.nativeEvent.isComposing
                       ) {
                         e.preventDefault();
@@ -6810,6 +7862,7 @@ export function App() {
           members={data.members}
           messages={data.messages}
           onClose={() => setDetailTaskId(null)}
+          onRework={startRework}
         />
       )}
       {viewer && (
@@ -6843,6 +7896,14 @@ export function App() {
           state={data}
           onClose={closeSettingsSheet}
           closing={closingOverlays.has("settings")}
+        />
+      )}
+      {taskBoardOpen && (
+        <TaskBoardSheet
+          members={data.members}
+          onClose={closeTaskBoard}
+          closing={closingOverlays.has("taskboard")}
+          onOpenTask={setDetailTaskId}
         />
       )}
       {gmNotice && (

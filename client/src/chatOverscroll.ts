@@ -33,6 +33,18 @@ export function attachChatOverscroll(scroller: HTMLElement, content: HTMLElement
       finish();
       return;
     }
+    // A gesture that starts inside a nested scroller (e.g. the
+    // prompt-archive boxes inside a sheet, task 107) belongs to that
+    // box: painting the outer pull would translate the whole sheet
+    // content while the box itself scrolls, and at the outer edge the
+    // bounce would fight the box's own scrolling.
+    if (
+      event.target instanceof Element &&
+      event.target.closest("[data-nested-scroller]")
+    ) {
+      gesture = null;
+      return;
+    }
     rebound?.cancel();
     gesture = { x: touch.clientX, y: touch.clientY, lastY: touch.clientY, vertical: false };
   };
