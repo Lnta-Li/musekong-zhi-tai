@@ -61,6 +61,7 @@ X,
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
 import { attachChatOverscroll } from "./chatOverscroll";
+import { clipboardFiles } from "./clipboardFiles";
 import type { Actions } from "../../server/src/actions";
 import logoMuse from "./assets/logo-muse.svg";
 import logoGemini from "./assets/logo-gemini.svg";
@@ -145,9 +146,16 @@ const PLATFORM_KIND_LABELS: Record<string, string> = {
   "fal-web": "Fal 网页端",
   "minimax-api": "MiniMax API",
   "codex-cli": "Codex 命令行",
+  "bilibili-web": "哔哩哔哩（本人账号托管）",
   custom: "自定义接入",
   none: "无平台路线",
 };
+
+// Mention identity (task 127 rework, CEO correction): only the real
+// mention counts — picker/avatar token with the exact roster name
+// (@Bilibili). @哔哩哔哩 / @B站 / @bilibili typed in prose are the CEO
+// talking ABOUT the member, not @'ing him, and must neither resolve
+// nor highlight as a mention. Server resolveMentions matches.
 
 // Official platform brand logos, keyed by members.avatar_key. The CEO has
 // no logo — his avatar is his own uploaded photo (member.avatarUrl).
@@ -862,7 +870,7 @@ function ChatAvatar({
   onMenu,
 }: {
   member: Member;
-  onOpen: (member: Member) => void;
+  onOpen: (member: Member, origin?: ExpandOrigin | null) => void;
   onMenu: (e: { clientX: number; clientY: number }, member: Member) => void;
 }) {
   const pressStart = useRef<{ x: number; y: number } | null>(null);
@@ -894,7 +902,7 @@ function ChatAvatar({
       onClick={(e) => {
         e.stopPropagation();
         if (e.detail > 0 && suppressClick.current) return;
-        onOpen(member);
+        onOpen(member, captureExpandOrigin(e.currentTarget));
       }}
       onContextMenu={(e) => {
         suppressClick.current = true;
@@ -1076,7 +1084,10 @@ function MarkdownBody({
   onAccentBg: boolean;
 }): ReactNode {
   const html = useMemo(() => {
-    const names = ["所有人", ...members.map((m) => m.name)]
+    const names = [
+      "所有人",
+      ...members.map((m) => m.name),
+    ]
       .filter(Boolean)
       .sort((a, b) => b.length - a.length);
     return buildMarkdownHtml(body, names);
@@ -1553,6 +1564,184 @@ const TASK_PANEL_SHADOW =
   "0 24px 85px rgba(0, 0, 0, 0.28), 0 4px 16px rgba(0, 0, 0, 0.12)";
 const TASK_PANEL_SHADOW_TRANSPARENT =
   "0 24px 85px rgba(0, 0, 0, 0), 0 4px 16px rgba(0, 0, 0, 0)";
+// Task 119 (CEO, 2026-12-11): the expand runs 1.5x faster than the
+// task-114 original (430ms open / 320ms close), and the same
+// grow-from-the-tapped-element animation now opens the settings,
+// add-member and member-profile sheets and the task-management board
+// — each panel grows non-linearly out of the button / avatar / row /
+// 更多 chip that was tapped, and shrinks back into it on close.
+const EXPAND_OPEN_MS = Math.round(430 / 1.5);
+const EXPAND_CLOSE_MS = Math.round(320 / 1.5);
+const EXPAND_EASING = "cubic-bezier(0.32, 0.72, 0, 1)";
+// Task 129 (CEO, 2026-12-11): on mobile the add-member and settings
+// sheets are bottom drawers (below the sm breakpoint the Sheet sits
+// flush with the screen bottom, rounded top corners only), so they
+// must slide up from the bottom edge — growing out of the sidebar
+// button reads wrong there. Desktop keeps the grow-from-button
+// expand. The slide rides the same non-linear easing; it travels a
+// full panel height, so it runs a touch longer than the expand.
+const SHEET_SLIDE_OPEN_MS = 360;
+const SHEET_SLIDE_CLOSE_MS = 280;
+function isBottomSheetViewport(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    window.matchMedia("(max-width: 639.98px)").matches
+  );
+}
+
+// The tapped element's rect (+ its corner radius), captured at click
+// time and handed to the sheet it opens.
+type ExpandOrigin = {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  radius: number;
+};
+
+function captureExpandOrigin(el: Element | null | undefined): ExpandOrigin | null {
+  if (!el) return null;
+  const rect = el.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const radius = Number.parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0;
+  return {
+    left: rect.left,
+    top: rect.top,
+    width: rect.width,
+    height: rect.height,
+    // rounded-full computes to a huge radius; the visible corner is
+    // capped by half the smaller side.
+    radius: Math.min(radius, rect.width / 2, rect.height / 2),
+  };
+}
+
+function expandFrames(panel: HTMLElement, origin: ExpandOrigin): Keyframe[] | null {
+  const target = panel.getBoundingClientRect();
+  if (!target.width || !target.height) return null;
+  if (origin.top + origin.height <= 0 || origin.top >= window.innerHeight) return null;
+  const x = origin.left + (origin.width - target.width) / 2 - target.left;
+  const y = origin.top + (origin.height - target.height) / 2 - target.top;
+  const sx = origin.width / target.width;
+  const sy = origin.height / target.height;
+  const cs = getComputedStyle(panel);
+  const endRadius =
+    `${cs.borderTopLeftRadius} ${cs.borderTopRightRadius} ` +
+    `${cs.borderBottomRightRadius} ${cs.borderBottomLeftRadius}`;
+  return [
+    {
+      transform: `translate(${x}px, ${y}px) scale(${sx}, ${sy})`,
+      // Counter-scaled so the visible corner matches the tapped
+      // element's radius at the start, then morphs to the panel's.
+      borderRadius: `${origin.radius / sx}px / ${origin.radius / sy}px`,
+      boxShadow: TASK_PANEL_SHADOW_TRANSPARENT,
+      opacity: 1,
+    },
+    { transform: "none", borderRadius: endRadius, boxShadow: TASK_PANEL_SHADOW, opacity: 1 },
+  ];
+}
+
+// Grow `panel` out of `origin` on mount and shrink it back when
+// `closing` flips (the App keeps the sheet mounted ~200ms for the
+// exit; EXPAND_CLOSE_MS is 213ms, so the shrink lands essentially
+// whole). Content fades in once the window is mostly grown, like the
+// task details. No origin (opened from a context menu) or reduced
+// motion: no WAAPI animation — the caller keeps the old sheet-up /
+// sheet-out classes for that path.
+//
+// Task 129: with `slideFromBottom` (mobile add-member / settings
+// bottom drawers) the panel instead slides up from below the screen
+// edge on the same non-linear easing and slides back down on close;
+// the content rides the panel (no separate fade) and the shadow
+// alpha eases with the travel so it never pops at either end. The
+// App keeps those two sheets mounted a little longer on mobile so
+// the slide-down lands whole before unmount.
+function bottomSlideFrames(): Keyframe[] {
+  return [
+    {
+      transform: "translateY(100%)",
+      boxShadow: TASK_PANEL_SHADOW_TRANSPARENT,
+      opacity: 1,
+    },
+    { transform: "none", boxShadow: TASK_PANEL_SHADOW, opacity: 1 },
+  ];
+}
+
+function useExpandAnimation(
+  panelRef: RefObject<HTMLElement | null>,
+  contentRef: RefObject<HTMLElement | null>,
+  origin: ExpandOrigin | null | undefined,
+  closing: boolean,
+  slideFromBottom = false,
+) {
+  const animations = useRef<Animation[]>([]);
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!panel || (!origin && !slideFromBottom)) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const frames = slideFromBottom
+      ? bottomSlideFrames()
+      : expandFrames(panel, origin!);
+    if (!frames) return;
+    animations.current = [
+      panel.animate(frames, {
+        duration: slideFromBottom ? SHEET_SLIDE_OPEN_MS : EXPAND_OPEN_MS,
+        easing: EXPAND_EASING,
+      }),
+      ...(!slideFromBottom && contentRef.current
+        ? [
+            contentRef.current.animate([{ opacity: 0 }, { opacity: 1 }], {
+              delay: Math.round(150 / 1.5),
+              duration: Math.round(200 / 1.5),
+              easing: "ease-out",
+              fill: "backwards" as FillMode,
+            }),
+          ]
+        : []),
+    ];
+    return () => animations.current.forEach((animation) => animation.cancel());
+    // Mount only: the origin is fixed for this opening.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useLayoutEffect(() => {
+    if (!closing) return;
+    const panel = panelRef.current;
+    if (!panel || (!origin && !slideFromBottom)) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const frames = slideFromBottom
+      ? bottomSlideFrames()
+      : expandFrames(panel, origin!);
+    if (!frames) return;
+    const current = getComputedStyle(panel);
+    const start = {
+      transform: current.transform,
+      borderRadius: current.borderRadius,
+      boxShadow: current.boxShadow,
+      opacity: current.opacity,
+    };
+    const contentOpacity = contentRef.current
+      ? getComputedStyle(contentRef.current).opacity
+      : "1";
+    animations.current.forEach((animation) => animation.cancel());
+    const reverseFrames = [...frames].reverse();
+    reverseFrames[0] = start;
+    animations.current = [
+      panel.animate(reverseFrames, {
+        duration: slideFromBottom ? SHEET_SLIDE_CLOSE_MS : EXPAND_CLOSE_MS,
+        easing: EXPAND_EASING,
+        fill: "forwards",
+      }),
+      ...(!slideFromBottom && contentRef.current
+        ? [
+            contentRef.current.animate(
+              [{ opacity: contentOpacity }, { opacity: 0 }],
+              { duration: Math.round(120 / 1.5), fill: "forwards" as FillMode },
+            ),
+          ]
+        : []),
+    ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [closing]);
+}
 
 function taskPanelFrames(panel: HTMLElement, taskId: number): Keyframe[] {
   const card = taskCardElement(taskId);
@@ -1605,12 +1794,18 @@ function animateTaskPanel(
   return [panelAnimation, backdropAnimation];
 }
 
-function TaskDetails({ task, members, onClose, onRework }: {
+function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: {
   task: Task;
   members: Member[];
   messages: Message[];
   onClose: () => void;
   onRework: (task: Task) => void;
+  // Task 129: rect of the sidebar recent-task card that was tapped.
+  // Sidebar cards carry no data-task-card marker (that is the chat
+  // card's), so taskPanelFrames could not find them and the window
+  // only faded in; with the captured origin it grows out of the
+  // sidebar card and shrinks back into it, like every other card.
+  expandOrigin?: ExpandOrigin | null;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const panel = useRef<HTMLElement>(null);
@@ -1626,15 +1821,17 @@ function TaskDetails({ task, members, onClose, onRework }: {
     if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       animations.current = [
         ...animateTaskPanel(
-          panel.current!, modal, taskPanelFrames(panel.current!, task.id),
+          panel.current!, modal,
+          (expandOrigin && expandFrames(panel.current!, expandOrigin)) ||
+            taskPanelFrames(panel.current!, task.id),
           [{ backdropFilter: "blur(0px)" }, { backdropFilter: `blur(${BACKDROP_BLUR_MAX_PX}px)` }],
           // iOS-like non-linear ease: quick lift-off, long soft settle.
-          { duration: 430, easing: "cubic-bezier(0.32, 0.72, 0, 1)" },
+          { duration: EXPAND_OPEN_MS, easing: EXPAND_EASING },
         ),
         // Content fades in once the window is mostly grown, so text
         // doesn't ride the whole scale-up squeezed inside the card.
         content.current!.animate([{ opacity: 0 }, { opacity: 1 }], {
-          delay: 150, duration: 200, easing: "ease-out", fill: "backwards",
+          delay: Math.round(150 / 1.5), duration: Math.round(200 / 1.5), easing: "ease-out", fill: "backwards",
         }),
       ];
     }
@@ -1664,7 +1861,9 @@ function TaskDetails({ task, members, onClose, onRework }: {
       const backdropFilter = getComputedStyle(modal).backdropFilter;
       const bodyOpacity = getComputedStyle(body).opacity;
       animations.current.forEach((animation) => animation.cancel());
-      const frames = taskPanelFrames(surface, task.id);
+      const frames =
+        (expandOrigin && expandFrames(surface, expandOrigin)) ||
+        taskPanelFrames(surface, task.id);
       const reverseFrames: Keyframe[] = frames.map(({ offset, ...frame }) => ({
         ...frame, offset: offset == null ? undefined : 1 - offset,
       })).reverse();
@@ -1676,9 +1875,9 @@ function TaskDetails({ task, members, onClose, onRework }: {
           // Same curve family as opening, a touch quicker; the
           // reversed frames fade the shadow alpha back to 0 as the
           // window shrinks into the card.
-          { duration: 320, easing: "cubic-bezier(0.32, 0.72, 0, 1)", fill: "forwards" },
+          { duration: EXPAND_CLOSE_MS, easing: EXPAND_EASING, fill: "forwards" },
         ),
-        body.animate([{ opacity: bodyOpacity }, { opacity: 0 }], { duration: 120, fill: "forwards" }),
+        body.animate([{ opacity: bodyOpacity }, { opacity: 0 }], { duration: Math.round(120 / 1.5), fill: "forwards" }),
       ];
       try {
         await animations.current[0]!.finished;
@@ -1687,7 +1886,12 @@ function TaskDetails({ task, members, onClose, onRework }: {
       }
     }
     dialog.current?.close();
-    taskCardElement(task.id)?.querySelector<HTMLButtonElement>(".task-card-details-trigger")?.focus({ preventScroll: true });
+    // Sidebar-opened details return focus to the page as-is; the
+    // chat card's trigger is a different element (possibly off-screen
+    // behind the drawer), so only the chat-card path refocuses it.
+    if (!expandOrigin) {
+      taskCardElement(task.id)?.querySelector<HTMLButtonElement>(".task-card-details-trigger")?.focus({ preventScroll: true });
+    }
     onClose();
   }
 
@@ -2189,32 +2393,68 @@ function StageJumpDots() {
 // frame halfway up the stream. Measured with a ResizeObserver on the
 // content wrapper; the first measure runs in a layout effect, before
 // paint, so the bar never flashes at a wrong depth.
-function useStageTuck(ref: RefObject<HTMLDivElement | null>): { tuckPx: number; compact: boolean } {
-  const [height, setHeight] = useState(0);
+// The same measurement also yields the triggering bubble's own width
+// (task 117, CEO 2026-12-11): the stage bar is exactly as wide as the
+// bubble above it, with a 450px floor — the old fixed 360px bar sat
+// visibly narrower than a wide desktop bubble (and wider than a short
+// one) with no relation to either. For a text/media row the wrapper
+// spans the whole message column, so the bubble width is its widest
+// child's width (widthFromChildren); for the image grid the wrapper
+// IS the content, so its own width is the bubble width. Measuring the
+// bubble itself — not the column — keeps the bar's own width out of
+// the feedback loop: a short bubble leaves the bar at its 450px floor
+// extending past the bubble, a wide bubble pulls the bar to match it
+// pixel for pixel.
+function useStageTuck(
+  ref: RefObject<HTMLDivElement | null>,
+  widthFromChildren = false,
+): { tuckPx: number; compact: boolean; bubbleWidth: number } {
+  const [size, setSize] = useState({ height: 0, width: 0 });
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const measure = () => setHeight(el.getBoundingClientRect().height);
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const width = widthFromChildren
+        ? Math.max(0, ...Array.from(el.children, (child) => child.getBoundingClientRect().width))
+        : rect.width;
+      setSize((prev) =>
+        Math.round(prev.height) === Math.round(rect.height) &&
+        Math.round(prev.width) === Math.round(width)
+          ? prev
+          : { height: rect.height, width },
+      );
+    };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
     ro.observe(el);
+    // A media card can resize on its own when its natural size lands;
+    // watch the children too so the bar tracks the bubble, not just
+    // the column around it.
+    if (widthFromChildren) {
+      for (const child of Array.from(el.children)) ro.observe(child);
+    }
     return () => ro.disconnect();
-  }, [ref]);
+  }, [ref, widthFromChildren]);
+  const { height, width: bubbleWidth } = size;
   // Short-bubble compact tuck (CEO, 2026-12-11): a single-line bubble
-  // (content ≲ 50px tall) is much narrower than the 360px bar, so the
-  // standard half-height tuck leaves a tall, wide, square-cornered
-  // strip of the frame exposed to the bubble's left — abrupt against
-  // the small bubble. Compact mode tucks only by the bubble's own
-  // bottom-corner radius (20px): the frame's top edge lands exactly
-  // where the bubble's bottom arcs end, the bar reads shorter, its
-  // exposed top-left corner rounds off, and its top-right stays square
-  // so it still fills completely under the bubble's bottom-right.
+  // (content ≲ 50px tall) can be much narrower than the 450px-minimum
+  // bar, so the standard half-height tuck leaves a tall, wide,
+  // square-cornered strip of the frame exposed to the bubble's left —
+  // abrupt against the small bubble. Compact mode tucks only by the
+  // bubble's own bottom-corner radius (20px): the frame's top edge
+  // lands exactly where the bubble's bottom arcs end, the bar reads
+  // shorter, and its top-right stays square so it still fills
+  // completely under the bubble's bottom-right. The top-left corner
+  // rounds off only while the bar extends past the bubble; at exactly
+  // the bubble's width it stays a full square corner (task 125).
   // Anything taller keeps the half-height tuck.
   const compact = height > 0 && height <= 50;
   return {
     tuckPx: compact ? 20 : Math.min(120, Math.max(26, Math.round(height / 2))),
     compact,
+    bubbleWidth,
   };
 }
 
@@ -2222,10 +2462,12 @@ function StageBar({
   events,
   tuckPx = 24,
   compact = false,
+  bubbleWidth = 0,
 }: {
   events: StageEvent[];
   tuckPx?: number;
   compact?: boolean;
+  bubbleWidth?: number;
 }) {
   // Default: ALWAYS collapsed to the one-line summary — newest stage
   // title only — whether the handling is still running or already
@@ -2236,6 +2478,28 @@ function StageBar({
   const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const rootRef = useRef<HTMLDivElement>(null);
+  // Task 125 (CEO, 2026-12-11): the bar's own rendered width, measured
+  // so the top-left corner can tell "exactly as wide as the bubble"
+  // apart from "wider than the bubble" — the 450px floor and the
+  // max-w-full column cap both feed into the rendered width, so the
+  // style formula alone cannot decide it (a bubble filling a narrow
+  // column is the same width as the capped bar even below 450px).
+  const [barWidth, setBarWidth] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const measure = () => {
+      const width = el.getBoundingClientRect().width;
+      setBarWidth((prev) =>
+        prev != null && Math.round(prev) === Math.round(width) ? prev : width,
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   // Rows present at mount render settled; only a stage that arrives
   // while this bar is on screen plays the entrance (and the box
   // extension that comes with it). A remount therefore never replays.
@@ -2479,12 +2743,37 @@ function StageBar({
     terminal && last.stage !== "done" && last.detail
       ? stageDetailText(last.detail) || null
       : null;
+  // Task 125 (CEO, 2026-12-11): when the bar is exactly as wide as the
+  // bubble above it, its top-left corner is a FULL square corner
+  // (radius 0) — even in compact short-bubble mode, whose 18px rounded
+  // top-left otherwise peeks out below the bubble's bottom-left arc as
+  // a small stray radius, breaking the "extends straight out from
+  // under the bubble" read. Only a bar WIDER than its bubble (the
+  // 450px floor extending past a short bubble) keeps the existing
+  // rounded top-left. Before the first width measure lands, the
+  // 450px-floor formula is the best guess and matches the common
+  // desktop case, so there is no rounded flash.
+  const sameWidthAsBubble =
+    bubbleWidth > 0 &&
+    (barWidth != null
+      ? Math.abs(barWidth - bubbleWidth) <= 1
+      : bubbleWidth >= 450);
+  const topLeftRadius = compact && !sameWidthAsBubble ? 18 : 0;
   return (
     <div
       ref={rootRef}
       className={`max-w-full ${animateMount ? "stage-bar-in" : ""}`}
       style={{
-        width: "min(360px, 100%)",
+        // Width (task 117, CEO 2026-12-11): always exactly the
+        // triggering bubble's measured width, floored at 450px — a
+        // wide desktop bubble gets a bar just as wide, a short one
+        // still gets a readable 450px tab extending past it (the
+        // column's items-end/items-start keeps the shared edge
+        // flush with the bubble's). max-w-full above still caps the
+        // bar at the message column (.bubble-cap), so on a phone or
+        // a narrow window the bar stops at the column edge instead
+        // of overflowing the chat.
+        width: `max(450px, ${Math.round(bubbleWidth)}px)`,
         // Tucked overlap (task 96, deepened twice in its acceptance
         // reworks): the bar slides UP under the triggering bubble —
         // the negative top margin pulls it into the bubble's
@@ -2513,25 +2802,35 @@ function StageBar({
             (task 96 rework: a rounded top corner still leaked a
             sliver of arc where the frame emerged beside the bubble);
             only the large bottom radii close the frame. Compact
-            short-bubble mode (CEO, 2026-12-11) is the one exception:
-            the tuck there is only the bubble's 20px corner radius,
-            so the frame's top edge ends where the bubble's arcs end
-            and its far-left corner is mostly EXPOSED — that corner
-            rounds (18px) so the tab reads deliberate, while the
-            top-right stays square and keeps filling the whole width
-            under the bubble's bottom-right arc.
+            short-bubble mode (CEO, 2026-12-11) is the one exception,
+            and only while the bar is WIDER than its bubble: the tuck
+            there is only the bubble's 20px corner radius, so the
+            frame's top edge ends where the bubble's arcs end and its
+            far-left corner is mostly EXPOSED — that corner rounds
+            (18px) so the tab reads deliberate, while the top-right
+            stays square and keeps filling the whole width under the
+            bubble's bottom-right arc. At exactly the bubble's width
+            the top-left is a full square corner (task 125, see
+            topLeftRadius above).
             --stage-bg/--stage-border carry the light/dark variants
             (dark = low-opacity blue, never glaring). */}
         <div
-          className="px-3 pb-2"
+          className="px-3"
           style={{
             background: "var(--stage-bg)",
             border: "1px solid var(--stage-border)",
-            borderRadius: compact ? "18px 0 18px 18px" : "0 0 18px 18px",
+            borderRadius: `${topLeftRadius}px 0 18px 18px`,
             boxShadow: "0 1px 2px rgba(0,0,0,0.03)",
             color: "var(--dim-2)",
-            // 8px base + the amount tucked under the bubble.
-            paddingTop: 8 + tuckPx,
+            // Task 119, restored in the task 120 rework (CEO,
+            // 2026-12-11): the fixed-48px total tried in task 120
+            // read far too tall, so the bar is back to its previous
+            // height — the header line's breathing room above and
+            // below is 3px each around the 20px-minimum row (3 + 20
+            // + 3, plus the 1px borders). paddingTop still grows by
+            // the tuck so the title keeps its place below the bubble.
+            paddingTop: 3 + tuckPx,
+            paddingBottom: 3,
           }}
         >
           <button
@@ -2539,7 +2838,7 @@ function StageBar({
             aria-expanded={expanded}
             aria-label={expanded ? "收起阶段明细" : "展开阶段明细"}
             className="pressable stage-toggle block w-full min-w-0 text-left"
-            style={{ minHeight: 26 }}
+            style={{ minHeight: 20 }}
             onClick={() => {
               // Task 91: this tap unfolds/folds the bar in place —
               // hold every automatic bottom re-pin (this bar's
@@ -2591,8 +2890,10 @@ function StageBar({
             ) : (
               <span className="stage-dot-live shrink-0" style={{ margin: "0 4px" }} />
             )}
+            {/* Task 124 (CEO, 2026-12-11): the header's current-status
+                line is regular weight, not semibold. */}
             <span
-              className="min-w-0 shrink text-[13px] font-semibold"
+              className="min-w-0 shrink text-[13px] font-normal"
               style={{ color: "var(--text)" }}
             >
               {headerLabel}
@@ -2659,7 +2960,7 @@ function StageBar({
                   {headerDetail}
                 </p>
               )}
-              <ul className="pt-1.5">
+              <ul className="pt-1">
                 {/* Newest first (task 96 acceptance rework): the
                     expanded list reads top-down from the latest stage
                     to the earliest, each row keeping its own title,
@@ -2802,7 +3103,7 @@ function MessageRow({
   members: Member[];
   flash: boolean;
   animateIn: boolean;
-  onOpenMember: (member: Member) => void;
+  onOpenMember: (member: Member, origin?: ExpandOrigin | null) => void;
   onAvatarMenu: (e: { clientX: number; clientY: number }, member: Member) => void;
   onMessageMenu: (
     e: { clientX: number; clientY: number },
@@ -2820,7 +3121,8 @@ function MessageRow({
   // by half of THIS wrapper's measured height (bubble / task card /
   // media), so its top edge hides in the content's mid-section.
   const contentWrapRef = useRef<HTMLDivElement>(null);
-  const { tuckPx: stageTuck, compact: stageCompact } = useStageTuck(contentWrapRef);
+  const { tuckPx: stageTuck, compact: stageCompact, bubbleWidth: stageBubbleWidth } =
+    useStageTuck(contentWrapRef, true);
   const touchPressRef = useRef(false);
   const bubbleLongPress = useLongPress((x, y) => {
     const bubble = textBubbleRef.current;
@@ -2976,7 +3278,12 @@ function MessageRow({
           )}
         </div>
         {stageEvents && stageEvents.length > 0 && (
-          <StageBar events={stageEvents} tuckPx={stageTuck} compact={stageCompact} />
+          <StageBar
+            events={stageEvents}
+            tuckPx={stageTuck}
+            compact={stageCompact}
+            bubbleWidth={stageBubbleWidth}
+          />
         )}
       </div>
       {isCeo && (
@@ -3110,7 +3417,7 @@ function ImageGridRow({
   flashId: number | null;
   animateIn: boolean;
   cellAnimateIn: (message: Message) => boolean;
-  onOpenMember: (member: Member) => void;
+  onOpenMember: (member: Member, origin?: ExpandOrigin | null) => void;
   onAvatarMenu: (e: { clientX: number; clientY: number }, member: Member) => void;
   onMessageMenu: (
     e: { clientX: number; clientY: number },
@@ -3126,7 +3433,8 @@ function ImageGridRow({
   // Stage-bar tuck (task 96 rework): half the image grid's measured
   // height, same rule as the text-bubble rows.
   const gridWrapRef = useRef<HTMLDivElement>(null);
-  const { tuckPx: stageTuck, compact: stageCompact } = useStageTuck(gridWrapRef);
+  const { tuckPx: stageTuck, compact: stageCompact, bubbleWidth: stageBubbleWidth } =
+    useStageTuck(gridWrapRef);
   const first = messages[0];
   if (!first || !sender) return null;
   // Same identity chrome as MessageRow: the run's first message heads
@@ -3199,7 +3507,12 @@ function ImageGridRow({
           ))}
         </div>
         {stageEvents && stageEvents.length > 0 && (
-          <StageBar events={stageEvents} tuckPx={stageTuck} compact={stageCompact} />
+          <StageBar
+            events={stageEvents}
+            tuckPx={stageTuck}
+            compact={stageCompact}
+            bubbleWidth={stageBubbleWidth}
+          />
         )}
       </div>
       {isCeo && (
@@ -3402,7 +3715,7 @@ function MemberRow({
   onMenu,
 }: {
   member: Member;
-  onOpen: (m: Member) => void;
+  onOpen: (m: Member, origin?: ExpandOrigin | null) => void;
   onMenu: (
     e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
     m: Member,
@@ -3418,9 +3731,9 @@ function MemberRow({
   return (
     <button
       type="button"
-      onClick={() => {
+      onClick={(e) => {
         if (rowLongPress.consumeLongPressClick()) return;
-        onOpen(member);
+        onOpen(member, captureExpandOrigin(e.currentTarget));
       }}
       onContextMenu={(e) => onMenu(e, member)}
       {...rowLpHandlers}
@@ -3463,17 +3776,17 @@ function Sidebar({
   onOpenTaskBoard,
 }: {
   state: State;
-  onOpenMember: (m: Member) => void;
+  onOpenMember: (m: Member, origin?: ExpandOrigin | null) => void;
   onMemberMenu: (
     e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
     m: Member,
   ) => void;
-  onAddMember: () => void;
-  onOpenSettings: () => void;
+  onAddMember: (origin?: ExpandOrigin | null) => void;
+  onOpenSettings: (origin?: ExpandOrigin | null) => void;
   onCollapse?: () => void;
   onReworkTask: (task: Task) => void;
-  onOpenTask: (taskId: number) => void;
-  onOpenTaskBoard: () => void;
+  onOpenTask: (taskId: number, origin?: ExpandOrigin | null) => void;
+  onOpenTaskBoard: (origin?: ExpandOrigin | null) => void;
 }) {
   const recentTasks = state.tasks.slice(0, 6);
   return (
@@ -3483,7 +3796,7 @@ function Sidebar({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={onAddMember}
+            onClick={(e) => onAddMember(captureExpandOrigin(e.currentTarget))}
             aria-label="拉入新成员"
             title="拉入新成员"
             className="pressable flex items-center justify-center rounded-full text-white"
@@ -3493,7 +3806,7 @@ function Sidebar({
           </button>
           <button
             type="button"
-            onClick={onOpenSettings}
+            onClick={(e) => onOpenSettings(captureExpandOrigin(e.currentTarget))}
             aria-label="设置"
             title="设置"
             className="pressable flex items-center justify-center rounded-full"
@@ -3533,7 +3846,7 @@ function Sidebar({
                   every task in status columns, drag to move. */}
               <button
                 type="button"
-                onClick={onOpenTaskBoard}
+                onClick={(e) => onOpenTaskBoard(captureExpandOrigin(e.currentTarget))}
                 aria-label="打开任务管理"
                 className="pressable flex items-center gap-1 rounded-full px-2 py-1 text-xs font-medium"
                 style={{ background: "var(--surface-2)", color: "var(--dim-2)", minHeight: 24 }}
@@ -3560,15 +3873,18 @@ function Sidebar({
                     <button
                       type="button"
                       className="task-card-details-trigger overlay-backdrop absolute inset-0 z-10 w-full rounded-2xl"
-                      aria-label={`查看任务详情：${t.title}`}
+                      aria-label={`查看任务详情：#${t.id} ${t.title}`}
                       aria-haspopup="dialog"
-                      onClick={() => {
+                      onClick={(e) => {
                         playTaskCardClickSound();
-                        onOpenTask(t.id);
+                        // Task 129: capture this card's rect so the
+                        // details window grows out of it (the trigger
+                        // covers the whole card, same rect/radius).
+                        onOpenTask(t.id, captureExpandOrigin(e.currentTarget));
                       }}
                     />
                     <div className="relative">
-                      <p className="min-w-0 truncate text-sm font-medium">{t.title}</p>
+                      <p className="min-w-0 truncate text-sm font-medium">#{t.id} {t.title}</p>
                       <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>
                         {assignee
                           ? `${tAssistantNo != null ? assistantDisplayName(tAssistantNo) : assignee.name} 负责`
@@ -3603,7 +3919,12 @@ function Sidebar({
 // defaults apply: dropping into 已完成 completes at 100%, entering
 // 待验收 starts its countdown, leaving clears it — and the status
 // change bumps the card's display time, so the sidebar list and the
-// chat card follow on the next state refresh).
+// chat card follow on the next state refresh). Dropping within the
+// same column reorders instead of changing status (task 121 rework,
+// CEO 2026-12-11): the drop position is persisted as the task's
+// boardOrder (a fractional rank between its new neighbours), so the
+// manual order survives release, refresh and later progress posts —
+// it used to snap back because only cross-column drops were saved.
 //
 // Dragging (mouse + touch, Pointer Events): a press that moves past
 // 7px becomes a drag — the card lifts into a fixed overlay that
@@ -3633,6 +3954,20 @@ function boardColumnOf(status: BoardTask["status"]): BoardStatus {
   return status === "review" ? "done" : status;
 }
 
+// Current FLIP translateY on an element (0 when none). Layout
+// positions must be measured WITHOUT this: getBoundingClientRect
+// includes transforms, so feeding transformed rects back into the
+// FLIP / hit-test math compounds the offset every render and cards
+// fly out of their columns (task 121: 拖拽时各个界面乱跳).
+function boardTransformTy(el: HTMLElement): number {
+  const t = getComputedStyle(el).transform;
+  if (!t || t === "none") return 0;
+  const m = t.match(/matrix\(([^)]+)\)/);
+  if (!m) return 0;
+  const parts = m[1]!.split(",").map((s) => Number.parseFloat(s));
+  return Number.isFinite(parts[5]) ? parts[5]! : 0;
+}
+
 type BoardDrag = {
   task: BoardTask;
   pointerId: number;
@@ -3651,12 +3986,17 @@ function TaskBoardSheet({
   onClose,
   closing = false,
   onOpenTask,
+  expandOrigin = null,
 }: {
   members: Member[];
   onClose: () => void;
   closing?: boolean;
   onOpenTask: (taskId: number) => void;
+  expandOrigin?: ExpandOrigin | null;
 }) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  useExpandAnimation(panelRef, contentRef, expandOrigin, closing);
   const queryClient = useQueryClient();
   const board = useQuery({
     queryKey: ["taskBoard"],
@@ -3666,13 +4006,30 @@ function TaskBoardSheet({
   const byColumn = useMemo(() => {
     const map = new Map<BoardStatus, BoardTask[]>(BOARD_COLUMNS.map((c) => [c.status, []]));
     for (const t of tasks) map.get(boardColumnOf(t.status))?.push(t);
+    // Manual drag order first (boardOrder, task 121 rework); rows
+    // without one (pre-migration) fall back to most-recently-updated
+    // first, which is the order the board always showed.
+    for (const col of map.values()) {
+      col.sort((a, b) => {
+        if (a.boardOrder != null && b.boardOrder != null && a.boardOrder !== b.boardOrder) {
+          return a.boardOrder - b.boardOrder;
+        }
+        if (a.boardOrder != null && b.boardOrder == null) return -1;
+        if (a.boardOrder == null && b.boardOrder != null) return 1;
+        return b.updatedAt.localeCompare(a.updatedAt) || b.id - a.id;
+      });
+    }
     return map;
   }, [tasks]);
   const [moveError, setMoveError] = useState("");
 
   const move = useMutation({
-    mutationFn: async (vars: { taskId: number; status: BoardStatus }) =>
-      await api.updateTaskProgress({ taskId: vars.taskId, status: vars.status }),
+    mutationFn: async (vars: { taskId: number; status: BoardStatus; boardOrder: number }) =>
+      await api.updateTaskProgress({
+        taskId: vars.taskId,
+        status: vars.status,
+        boardOrder: vars.boardOrder,
+      }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["taskBoard"] });
       queryClient.invalidateQueries({ queryKey: ["state"] });
@@ -3680,7 +4037,7 @@ function TaskBoardSheet({
     onError: () => {
       queryClient.invalidateQueries({ queryKey: ["taskBoard"] });
       queryClient.invalidateQueries({ queryKey: ["state"] });
-      setMoveError("状态更新失败，已恢复为最新状态，请重试");
+      setMoveError("拖拽保存失败，已恢复为最新状态，请重试");
     },
   });
 
@@ -3696,7 +4053,20 @@ function TaskBoardSheet({
   } | null>(null);
   const cardEls = useRef(new Map<number, HTMLDivElement>());
   const listEls = useRef(new Map<BoardStatus, HTMLDivElement>());
-  const prevRects = useRef(new Map<number, DOMRect>());
+  // Previous LAYOUT position per card (offsetTop within its column).
+  // offsetTop ignores transforms and column scroll, so only a real
+  // placeholder-driven layout shift registers as movement — scroll
+  // and in-flight FLIP transforms never feed back into the math.
+  const prevLayout = useRef(new Map<number, { status: BoardStatus; top: number }>());
+  const lastAutoScrollAt = useRef(0);
+
+  const clearCardTransforms = useCallback(() => {
+    for (const el of cardEls.current.values()) {
+      el.style.transition = "";
+      el.style.transform = "";
+    }
+    prevLayout.current.clear();
+  }, []);
   const bodyRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
 
@@ -3717,9 +4087,14 @@ function TaskBoardSheet({
     const phShift = ph ? ph.getBoundingClientRect().height + 8 : 0;
     let index = cards.length;
     for (let i = 0; i < cards.length; i++) {
-      const r = cards[i]!.getBoundingClientRect();
-      const shift = r.top > phTop ? phShift : 0;
-      if (y < r.top - shift + r.height / 2) {
+      const el = cards[i]!;
+      const r = el.getBoundingClientRect();
+      // Layout top, without any in-flight FLIP transform: a card
+      // gliding out of the way must not move its own insertion
+      // boundary, or the placeholder oscillates and cards jump.
+      const layoutTop = r.top - boardTransformTy(el);
+      const shift = layoutTop > phTop ? phShift : 0;
+      if (y < layoutTop - shift + r.height / 2) {
         index = i;
         break;
       }
@@ -3728,17 +4103,33 @@ function TaskBoardSheet({
   }, []);
 
   const autoScroll = useCallback((x: number, y: number) => {
+    // Time-based, capped speed. The old fixed 14px per pointermove
+    // fired dozens of times a second, so merely crossing a column's
+    // edge zone on the way elsewhere scrolled that column to its end
+    // and its cards vanished (task 121). Only the hovered column's
+    // list scrolls, and only while the pointer is actually inside
+    // it; the board body scrolls only when it is the scroller
+    // (narrow layout), never alongside the column lists.
+    const now = performance.now();
+    const dt = Math.min(50, now - lastAutoScrollAt.current);
+    lastAutoScrollAt.current = now;
+    if (dt <= 0) return;
     const step = (el: HTMLElement | null) => {
-      if (!el || el.scrollHeight <= el.clientHeight) return;
+      if (!el || el.scrollHeight <= el.clientHeight + 4) return;
       const r = el.getBoundingClientRect();
-      if (x < r.left || x > r.right) return;
-      if (y < r.top + 56 && y >= r.top - 8) el.scrollTop -= 14;
-      else if (y > r.bottom - 56 && y <= r.bottom + 8) el.scrollTop += 14;
+      if (x < r.left || x > r.right || y < r.top || y > r.bottom) return;
+      const edge = 44;
+      const maxStep = (dt / 1000) * 420;
+      if (y < r.top + edge) el.scrollTop -= maxStep * (1 - (y - r.top) / edge);
+      else if (y > r.bottom - edge) el.scrollTop += maxStep * (1 - (r.bottom - y) / edge);
     };
     const hit = document.elementFromPoint(x, y);
     const colEl = hit instanceof Element ? hit.closest<HTMLElement>("[data-board-column]") : null;
-    if (colEl) step(listEls.current.get(colEl.dataset.boardColumn as BoardStatus) ?? null);
-    step(bodyRef.current);
+    const list = colEl
+      ? (listEls.current.get(colEl.dataset.boardColumn as BoardStatus) ?? null)
+      : null;
+    if (list && list.scrollHeight > list.clientHeight + 4) step(list);
+    else step(bodyRef.current);
   }, []);
 
   useEffect(() => {
@@ -3747,8 +4138,17 @@ function TaskBoardSheet({
       if (pending && e.pointerId === pending.pointerId) {
         if (Math.hypot(e.clientX - pending.startX, e.clientY - pending.startY) > 7) {
           const col = boardColumnOf(pending.task.status);
-          prevRects.current = new Map(
-            [...cardEls.current].map(([id, el]) => [id, el.getBoundingClientRect()]),
+          prevLayout.current = new Map(
+            [...cardEls.current].map(([id, el]) => {
+              const colEl = el.closest<HTMLElement>("[data-board-column]");
+              return [
+                id,
+                {
+                  status: (colEl?.dataset.boardColumn as BoardStatus) ?? col,
+                  top: el.offsetTop,
+                },
+              ] as const;
+            }),
           );
           const next: BoardDrag = {
             task: pending.task,
@@ -3803,9 +4203,37 @@ function TaskBoardSheet({
       if (active && e.pointerId === active.pointerId) {
         dragRef.current = null;
         setDrag(null);
-        prevRects.current.clear();
+        clearCardTransforms();
         const target = active.over;
-        if (target && target !== boardColumnOf(active.task.status)) {
+        if (target) {
+          const from = boardColumnOf(active.task.status);
+          // Neighbours in the target column with the dragged card
+          // removed — drag.index is an insertion point among these.
+          const siblings = (byColumn.get(target) ?? []).filter((t) => t.id !== active.task.id);
+          const index = Math.max(0, Math.min(active.index, siblings.length));
+          // Same column, dropped back where it started: no write,
+          // no updatedAt bump, the card simply settles back.
+          const originIndex = (byColumn.get(from) ?? []).findIndex(
+            (t) => t.id === active.task.id,
+          );
+          if (target === from && index === originIndex) return;
+          // Fractional rank between the new neighbours (task 121
+          // rework): only the dragged card's boardOrder changes, so
+          // a same-column reorder persists exactly where it was
+          // dropped. Neighbours without a rank yet (pre-migration
+          // rows) anchor off their list position.
+          const rankOf = (t: BoardTask | undefined, i: number) =>
+            t?.boardOrder ?? (i + 1) * 1024;
+          const before = siblings[index - 1];
+          const after = siblings[index];
+          const boardOrder =
+            before && after
+              ? (rankOf(before, index - 1) + rankOf(after, index)) / 2
+              : before
+                ? rankOf(before, index - 1) + 1024
+                : after
+                  ? rankOf(after, index) - 1024
+                  : 0;
           setMoveError("");
           queryClient.setQueryData<ApiResponse<typeof api, "listTaskBoard">>(
             ["taskBoard"],
@@ -3816,6 +4244,7 @@ function TaskBoardSheet({
                     ? {
                         ...t,
                         status: target,
+                        boardOrder,
                         progress: target === "done" ? 100 : t.progress,
                         updatedAt: new Date().toISOString(),
                       }
@@ -3823,7 +4252,7 @@ function TaskBoardSheet({
                 ),
               },
           );
-          move.mutate({ taskId: active.task.id, status: target });
+          move.mutate({ taskId: active.task.id, status: target, boardOrder });
         }
       }
     };
@@ -3831,7 +4260,7 @@ function TaskBoardSheet({
       if (e.key === "Escape" && dragRef.current) {
         dragRef.current = null;
         setDrag(null);
-        prevRects.current.clear();
+        clearCardTransforms();
       }
     };
     window.addEventListener("pointermove", onMove);
@@ -3844,29 +4273,39 @@ function TaskBoardSheet({
       window.removeEventListener("pointercancel", onUp);
       window.removeEventListener("keydown", onKey);
     };
-  }, [byColumn, hitTest, autoScroll, move, onOpenTask, queryClient]);
+  }, [byColumn, hitTest, autoScroll, move, onOpenTask, queryClient, clearCardTransforms]);
 
   // FLIP let-way: after any render that moved cards while a drag is
   // live (placeholder inserted/moved/removed), each card starts from
-  // its previous position and glides to the new one.
+  // its previous position and glides to the new one. Measured on
+  // LAYOUT offsetTop within the same column only, and capped at one
+  // placeholder shift: the old rect-based version measured cards
+  // with their in-flight transforms and across column scrolls, so
+  // offsets compounded every render and whole columns of cards were
+  // translated out of view (task 121).
   useLayoutEffect(() => {
     if (!drag) return;
+    const maxShift = drag.h + 24;
     for (const [id, el] of cardEls.current) {
-      const prev = prevRects.current.get(id);
-      const now = el.getBoundingClientRect();
-      if (prev) {
-        const dx = prev.left - now.left;
-        const dy = prev.top - now.top;
-        if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+      const colEl = el.closest<HTMLElement>("[data-board-column]");
+      const status = colEl?.dataset.boardColumn as BoardStatus | undefined;
+      const top = el.offsetTop;
+      const prev = prevLayout.current.get(id);
+      if (prev && status && prev.status === status) {
+        const dy = prev.top - top;
+        if (Math.abs(dy) > 1 && Math.abs(dy) <= maxShift) {
           el.style.transition = "none";
-          el.style.transform = `translate(${dx}px, ${dy}px)`;
+          el.style.transform = `translateY(${dy}px)`;
           requestAnimationFrame(() => {
             el.style.transition = "transform 200ms cubic-bezier(0.25, 0.9, 0.3, 1)";
             el.style.transform = "";
           });
+        } else if (Math.abs(dy) > maxShift && el.style.transform) {
+          el.style.transition = "";
+          el.style.transform = "";
         }
       }
-      prevRects.current.set(id, now);
+      if (status) prevLayout.current.set(id, { status, top });
     }
   });
 
@@ -3895,7 +4334,7 @@ function TaskBoardSheet({
         }}
         data-board-card={t.id}
         role="button"
-        aria-label={`任务 #${t.id}：${t.title}。点击查看详情，拖动可移动到其他状态列`}
+        aria-label={`任务 #${t.id}：${t.title}。点击查看详情，拖动可移动到其他状态列或在同列调换顺序`}
         className="pressable flex-none select-none rounded-xl px-3 py-2.5"
         style={{
           background: "var(--surface)",
@@ -3905,9 +4344,9 @@ function TaskBoardSheet({
         }}
         onPointerDown={(e) => onCardPointerDown(e, t)}
       >
-        <p className="line-clamp-2 text-sm font-medium leading-snug">{t.title}</p>
+        <p className="line-clamp-2 text-sm font-medium leading-snug">#{t.id} {t.title}</p>
         <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-          #{t.id} · {who} · {new Date(t.createdAt).toLocaleDateString("zh-CN")}
+          {who} · {new Date(t.createdAt).toLocaleDateString("zh-CN")}
         </p>
         {t.progress > 0 && t.status !== "done" && (
           <div
@@ -3935,20 +4374,23 @@ function TaskBoardSheet({
         onClick={onClose}
       />
       <div
-        className={`${closing ? "sheet-out" : "sheet-up"} relative flex w-full flex-col overflow-hidden rounded-t-3xl sm:rounded-3xl`}
+        ref={panelRef}
+        className={`${expandOrigin ? "" : closing ? "sheet-out" : "sheet-up"} relative flex w-full flex-col overflow-hidden rounded-t-3xl sm:rounded-3xl`}
         style={{
           background: "var(--surface)",
           width: "min(1340px, 100%)",
           height: "min(94dvh, 100%)",
+          boxShadow: TASK_PANEL_SHADOW,
         }}
         role="dialog"
         aria-label="任务管理"
       >
+        <div ref={contentRef} className="flex min-h-0 flex-1 flex-col">
         <div className="flex items-center justify-between px-5 pb-2 pt-4">
           <div className="flex items-baseline gap-2">
             <h3 className="text-lg font-bold">任务管理</h3>
             <span className="text-xs" style={{ color: "var(--dim)" }}>
-              共 {tasks.length} 个任务 · 拖动卡片移动状态
+              共 {tasks.length} 个任务 · 拖动卡片移动状态或同列调序
             </span>
           </div>
           <button
@@ -4022,6 +4464,11 @@ function TaskBoardSheet({
                         else listEls.current.delete(col.status);
                       }}
                       className="no-scrollbar flex flex-col gap-2 lg:min-h-0 lg:flex-1 lg:overflow-y-auto"
+                      // No scroll anchoring: inserting/removing the
+                      // drag placeholder must never make the browser
+                      // adjust this list's scrollTop on its own —
+                      // that read as the whole column jumping.
+                      style={{ overflowAnchor: "none" }}
                     >
                       {visible.map((t, i) => (
                         <div key={t.id} className="contents">
@@ -4062,6 +4509,7 @@ function TaskBoardSheet({
             </div>
           )}
         </div>
+        </div>
       </div>
       {drag && (
         <div
@@ -4081,9 +4529,9 @@ function TaskBoardSheet({
             className="rounded-xl px-3 py-2.5"
             style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
           >
-            <p className="line-clamp-2 text-sm font-medium leading-snug">{drag.task.title}</p>
+            <p className="line-clamp-2 text-sm font-medium leading-snug">#{drag.task.id} {drag.task.title}</p>
             <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-              #{drag.task.id} · {TASK_STATUS[drag.task.status].label}
+              {TASK_STATUS[drag.task.status].label}
             </p>
           </div>
         </div>
@@ -4099,16 +4547,33 @@ function Sheet({
   onClose,
   closing = false,
   floatingClose = false,
+  expandOrigin = null,
+  mobileBottomSlide = false,
+  footer = null,
   children,
 }: {
   title: string;
   onClose: () => void;
   closing?: boolean;
+  // Task 119: grow out of the tapped element (settings / add-member /
+  // profile entry points); null keeps the plain sheet-up entrance.
+  expandOrigin?: ExpandOrigin | null;
+  // Task 129: on mobile this sheet is a bottom drawer, so it slides
+  // up from the bottom edge instead of growing out of the tapped
+  // button (add-member / settings); desktop keeps the expand.
+  mobileBottomSlide?: boolean;
   // floatingClose: no header bar — the sheet's own content provides the
   // title (the member sheet prints it over its cover banner, where it
   // scrolls away with the page), and the close button floats fixed at
   // the sheet's top-right corner above the scrolling content.
   floatingClose?: boolean;
+  // Task 122: an action bar fixed floating over the sheet window's
+  // bottom edge (the settings 保存设置 button), always visible while
+  // the content scrolls beneath it. The scroller reserves exactly the
+  // footer's measured height at the end of its content, so scrolling
+  // to the very bottom leaves the last item fully above the bar
+  // instead of hidden behind it.
+  footer?: ReactNode;
   children: ReactNode;
 }) {
   // Same edge treatment as the chat stream: with the app-wide overscroll
@@ -4129,6 +4594,14 @@ function Sheet({
   // descendant scroller under an overflow: clip ancestor — the prompt
   // boxes would not scroll by touch at all. overflow: hidden clips the
   // translated overflow at the same padding box without that bug.
+  const panelRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  // Decided once at mount, so the exit matches the entrance even if
+  // the viewport crosses the breakpoint while the sheet is open.
+  const [slideFromBottom] = useState(
+    () => mobileBottomSlide && isBottomSheetViewport(),
+  );
+  useExpandAnimation(panelRef, contentRef, expandOrigin, closing, slideFromBottom);
   const bindSheetScroller = useCallback((scroller: HTMLDivElement | null) => {
     if (!scroller) return;
     const content = scroller.querySelector<HTMLElement>("[data-sheet-scroll-content]");
@@ -4137,21 +4610,57 @@ function Sheet({
       detach?.();
     };
   }, []);
+  // Task 122: measure the floating footer's layout height so the
+  // scroller can reserve the same space at its end (see the footer
+  // prop). offsetHeight, not getBoundingClientRect: the expand
+  // animation scales the whole panel, and a rect measured mid-grow
+  // would reserve too little once the window reaches full size. The
+  // observer also catches the footer growing (e.g. an error line
+  // appearing above the settings save button).
+  const footerRef = useRef<HTMLDivElement>(null);
+  const [footerHeight, setFooterHeight] = useState(0);
+  const hasFooter = footer != null;
+  useLayoutEffect(() => {
+    const el = footerRef.current;
+    if (!el) {
+      setFooterHeight(0);
+      return;
+    }
+    const measure = () => setFooterHeight(el.offsetHeight);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [hasFooter]);
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center">
       <button
         type="button"
         aria-label="关闭"
         className={`overlay-backdrop absolute inset-0 ${closing ? "backdrop-out" : "fade-in"}`}
-        style={{ background: "rgba(0,0,0,0.4)", backgroundImage: "none" }}
+        style={{
+          background: "rgba(0,0,0,0.4)",
+          backgroundImage: "none",
+          // Task 129: the dim rides the bottom slide's full travel
+          // instead of finishing ahead of the panel.
+          ...(slideFromBottom
+            ? {
+                animationDuration: `${
+                  closing ? SHEET_SLIDE_CLOSE_MS : SHEET_SLIDE_OPEN_MS
+                }ms`,
+              }
+            : null),
+        }}
         onClick={onClose}
       />
       <div
-        className={`${closing ? "sheet-out" : "sheet-up"} relative flex max-h-[88dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-3xl sm:rounded-3xl`}
-        style={{ background: "var(--surface)" }}
+        ref={panelRef}
+        className={`${expandOrigin || slideFromBottom ? "" : closing ? "sheet-out" : "sheet-up"} relative flex max-h-[88dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-3xl sm:rounded-3xl`}
+        style={{ background: "var(--surface)", boxShadow: TASK_PANEL_SHADOW }}
         role="dialog"
         aria-label={title}
       >
+        <div ref={contentRef} className="flex min-h-0 flex-1 flex-col">
         {floatingClose ? (
           <button
             type="button"
@@ -4203,8 +4712,34 @@ function Sheet({
           <div className="overflow-hidden px-5">
             <div className="relative" data-sheet-scroll-content>
               {children}
+              {/* Task 122: bottom reserve for the floating footer —
+                  exactly its measured height, so at full scroll the
+                  last content sits above the bar, never behind it
+                  (the scroller's own pb-6 adds the breathing gap). */}
+              {hasFooter && (
+                <div aria-hidden="true" style={{ height: footerHeight }} />
+              )}
             </div>
           </div>
+        </div>
+        {hasFooter && (
+          // Fixed floating over the window's bottom edge: content
+          // scrolls beneath and fades into the sheet surface under
+          // the gradient; only the bar itself takes pointer events,
+          // so drags starting on the faded area still scroll.
+          <div
+            ref={footerRef}
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-20 px-5"
+            style={{
+              paddingTop: 24,
+              paddingBottom: "calc(16px + env(safe-area-inset-bottom))",
+              background:
+                "linear-gradient(to bottom, transparent, var(--surface) 38%)",
+            }}
+          >
+            <div className="pointer-events-auto">{footer}</div>
+          </div>
+        )}
         </div>
       </div>
     </div>
@@ -4357,10 +4892,12 @@ function MemberSheet({
   member,
   onClose,
   closing = false,
+  expandOrigin = null,
 }: {
   member: Member;
   onClose: () => void;
   closing?: boolean;
+  expandOrigin?: ExpandOrigin | null;
 }) {
   const queryClient = useQueryClient();
   const [name, setName] = useState(member.name);
@@ -4369,7 +4906,6 @@ function MemberSheet({
   const [capabilities, setCapabilities] = useState(member.capabilities);
   const [platformUrl, setPlatformUrl] = useState(member.platformUrl ?? "");
   const [error, setError] = useState("");
-  const [removeNotice, setRemoveNotice] = useState(false);
   const [quotaNote, setQuotaNote] = useState("");
   const [quotaRefreshing, setQuotaRefreshing] = useState(false);
   const quotaStampRef = useRef("");
@@ -4424,7 +4960,8 @@ function MemberSheet({
   // re-clicks) until the member's quota rows actually change, with a
   // three-minute safety release if the read never lands.
   const quotaStampOf = (m: Member) =>
-    m.quotas.map((q) => `${q.id}:${q.updatedAt ?? ""}`).join("|");
+    m.quotas.map((q) => `${q.id}:${q.updatedAt ?? ""}`).join("|") +
+    `#${m.accountStatsUpdatedAt ?? ""}`;
   const refreshQuota = useMutation({
     mutationFn: async () => await api.refreshMemberQuota({ memberId: member.id }),
     onMutate: () => {
@@ -4434,7 +4971,7 @@ function MemberSheet({
     onSuccess: (res) => {
       if (res.spawned) {
         setQuotaRefreshing(true);
-        setQuotaNote("正在单独刷新该成员的额度，读到真实数字后自动更新。");
+        setQuotaNote("正在单独刷新该成员的数据，读到真实数字后自动更新。");
       } else {
         setQuotaNote(res.note);
       }
@@ -4477,7 +5014,49 @@ function MemberSheet({
   });
 
   return (
-    <Sheet title={member.role === "ceo" ? "我的资料" : "成员资料"} onClose={onClose} closing={closing} floatingClose>
+    <Sheet
+      title={member.role === "ceo" ? "我的资料" : "成员资料"}
+      onClose={onClose}
+      closing={closing}
+      floatingClose
+      expandOrigin={expandOrigin}
+      // Task 123 (CEO, 2026-12-11): the profile card's 保存 button
+      // fixed floating at the window's bottom, same as the settings
+      // sheet (task 122) — always in reach while the card scrolls,
+      // with the Sheet reserving the footer's height at the end of
+      // the scroll content so the last field is never hidden behind
+      // it. The save error rides in the footer too. The old
+      // 移出群聊 button at the card's end is deleted per the same
+      // order (removal stays a GM-handled matter elsewhere).
+      footer={
+        <>
+          {error && (
+            <p className="mb-2 text-sm" style={{ color: "var(--red)" }}>
+              {error}
+            </p>
+          )}
+          <button
+            type="button"
+            className="w-full rounded-full py-2.5 text-base font-semibold text-white disabled:opacity-50"
+            style={{
+              background: "var(--accent)",
+              minHeight: 48,
+              boxShadow: "0 8px 24px rgba(0, 0, 0, 0.18)",
+            }}
+            disabled={save.isPending || !name.trim()}
+            onClick={() => {
+              if (!name.trim()) {
+                setError("名称不能为空");
+                return;
+              }
+              save.mutate();
+            }}
+          >
+            {save.isPending ? "保存中…" : "保存"}
+          </button>
+        </>
+      }
+    >
       {/* Profile cover: a fixed-height banner, identical on every member
           card. The member's own cover image fills it cover-fit; without
           one, a quiet gradient in the member's color stands in. The
@@ -4716,7 +5295,7 @@ function MemberSheet({
         <div className="mt-5 rounded-2xl p-3" style={{ background: "var(--surface-2)" }}>
           <div className="flex items-center justify-between">
             <p className="flex items-center gap-1.5 text-sm font-semibold">
-              <Coins size={14} /> 额度
+              <Coins size={14} /> {member.platformKind === "bilibili-web" ? "账号数据" : "额度"}
             </p>
             <button
               type="button"
@@ -4738,6 +5317,29 @@ function MemberSheet({
               {quotaRefreshing || refreshQuota.isPending ? "刷新中" : "更新"}
             </button>
           </div>
+          {member.platformKind === "bilibili-web" ? (
+            <div className="mt-2.5">
+              {member.accountStats.length === 0 ? (
+                <p className="text-sm" style={{ color: "var(--dim)" }}>
+                  还没有账号数据，点「更新」从平台后台读取。
+                </p>
+              ) : (
+                <div className="grid grid-cols-3 gap-2">
+                  {member.accountStats.map((st) => (
+                    <div key={st.label} className="rounded-xl px-2 py-2 text-center" style={{ background: "var(--surface)" }}>
+                      <p className="text-base font-semibold leading-tight">{st.value}</p>
+                      <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>{st.label}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {member.accountStatsUpdatedAt && (
+                <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>
+                  {updatedStamp(member.accountStatsUpdatedAt)}
+                </p>
+              )}
+            </div>
+          ) : (
           <div className="mt-2.5 space-y-3">
             {member.quotas.length === 0 && (
               <p className="text-sm" style={{ color: "var(--dim)" }}>
@@ -4748,6 +5350,7 @@ function MemberSheet({
               <QuotaBar key={q.id} quota={q} />
             ))}
           </div>
+          )}
           {quotaNote && (
             <p className="fade-in mt-2.5 flex items-center gap-1.5 text-sm" style={{ color: "var(--dim-2)" }}>
               <Info size={13} className="shrink-0" /> {quotaNote}
@@ -4780,7 +5383,7 @@ function MemberSheet({
             placeholder="留空 = 打开平台首页进入其主对话"
           />
           <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-            派发时将直达该对话；修改后随上方「保存」一并生效。
+            派发时将直达该对话；修改后点底部「保存」一并生效。
           </p>
         </div>
       )}
@@ -4833,43 +5436,6 @@ function MemberSheet({
         </>
       )}
 
-      {error && (
-        <p className="mt-3 text-sm" style={{ color: "var(--red)" }}>
-          {error}
-        </p>
-      )}
-      <button
-        type="button"
-        className="mt-5 w-full rounded-full py-2.5 text-base font-semibold text-white disabled:opacity-50"
-        style={{ background: "var(--accent)", minHeight: 48 }}
-        disabled={save.isPending || !name.trim()}
-        onClick={() => {
-          if (!name.trim()) {
-            setError("名称不能为空");
-            return;
-          }
-          save.mutate();
-        }}
-      >
-        {save.isPending ? "保存中…" : "保存"}
-      </button>
-      {member.role === "tool" && (
-        <>
-          <button
-            type="button"
-            className="mt-3 w-full py-2 text-sm font-medium"
-            style={{ color: "var(--red)" }}
-            onClick={() => setRemoveNotice(true)}
-          >
-            移出群聊
-          </button>
-          {removeNotice && (
-            <p className="fade-in mt-1 flex items-center justify-center gap-1.5 text-center text-sm" style={{ color: "var(--dim-2)" }}>
-              <Info size={13} className="shrink-0" /> 移除成员请联系总经理办理
-            </p>
-          )}
-        </>
-      )}
     </Sheet>
   );
 }
@@ -4880,9 +5446,9 @@ function MemberSheet({
 // action. The in-app sheet therefore only explains that — there is no
 // self-service configuration form here anymore.
 
-function AddMemberSheet({ onClose, closing = false }: { onClose: () => void; closing?: boolean }) {
+function AddMemberSheet({ onClose, closing = false, expandOrigin = null }: { onClose: () => void; closing?: boolean; expandOrigin?: ExpandOrigin | null }) {
   return (
-    <Sheet title="拉入新成员" onClose={onClose} closing={closing}>
+    <Sheet title="拉入新成员" onClose={onClose} closing={closing} expandOrigin={expandOrigin} mobileBottomSlide>
       <div className="flex flex-col items-center px-2 pb-2 pt-4 text-center">
         <span
           className="flex items-center justify-center rounded-full"
@@ -4912,26 +5478,102 @@ function AddMemberSheet({ onClose, closing = false }: { onClose: () => void; clo
 /* ------------------------------ settings sheet ----------------------------- */
 
 /* ------------------------- duration wheel picker ------------------------- */
-// 自动验收时长 picker (task 99): two scroll wheels — 天 (0–30) and
-// 小时 (0–23) — in the iOS style. Each column is a plain scrollable
-// list with CSS scroll-snap: touch flicks and desktop wheel/trackpad
-// scrolling both glide and snap to the centered row, and tapping a
-// row smooth-scrolls it to the center. The value commits once the
-// scroll settles (140ms quiet), so a flick through many rows picks
-// once. Scrollbars stay hidden (the app-wide .no-scrollbar
-// treatment); the centered row is emphasized by the highlight band
-// behind it and by the top/bottom fade masks hinting at more rows.
+// Scroll-wheel pickers in the iOS style: 自动验收时长 (task 99, two
+// columns — 天 0–30 and 小时 0–23) and 中转上下文条数 (task 122
+// rework, one column — 条）. Each column is a plain scrollable list
+// with CSS scroll-snap: touch flicks glide and snap to the centered
+// row, tapping a row smooth-scrolls it to the center, and the value
+// commits once a touch scroll settles (140ms quiet), so a flick
+// through many rows picks once. Mouse wheel is different (CEO,
+// 2026-12-11): the value moves by the number of wheel notches
+// actually rolled — the smallest notch is exactly 1, and a fast
+// roll covering many notches moves that many steps, never a flat
+// 1 per gesture. The native scroll (which would jump several rows
+// per notch) is intercepted and converted notch-by-notch, for
+// every wheel column.
+// Scrollbars stay hidden (the app-wide .no-scrollbar treatment);
+// the centered row is emphasized by the highlight band behind it
+// and by the top/bottom fade masks hinting at more rows. Hover
+// (CEO, 2026-12-11): no gray rectangle wash over the hovered row —
+// only the inner center band's border thickens into the blue
+// accent, animated, with no outer frame around the column
+// (theme.css .wheel-column-band). Tick sound (CEO, 2026-12-11):
+// every step the number moves plays one short gear-like "咔"
+// click, iPhone-picker style — synthesized with WebAudio, no
+// asset. Wheel rolls and row taps that jump several steps play
+// that many clicks in quick succession; touch flicks click as
+// each row crosses the center. Mounting and outside value
+// changes stay silent.
 const WHEEL_ITEM_H = 36;
+
+// One shared noise buffer for the tick's click body, built lazily
+// on first use (inside a user gesture, so the context may start).
+let wheelTickNoise: AudioBuffer | null = null;
+
+function playWheelTicks(steps: number) {
+  const count = Math.abs(Math.trunc(steps));
+  if (count === 0) return;
+  const ctx = ensureAudio();
+  if (!ctx) return;
+  try {
+    if (!wheelTickNoise || wheelTickNoise.sampleRate !== ctx.sampleRate) {
+      const len = Math.ceil(ctx.sampleRate * 0.04);
+      wheelTickNoise = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = wheelTickNoise.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        // White noise with a fast decay baked in: the raw material
+        // of a mechanical click once band-passed below.
+        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.2);
+      }
+    }
+    // Multi-step jumps rattle through their clicks a touch faster
+    // so a long jump does not drag; a single step clicks at once.
+    const interval = count > 8 ? 0.02 : 0.038;
+    const start = ctx.currentTime;
+    for (let i = 0; i < count; i++) {
+      const t = start + i * interval;
+      const src = ctx.createBufferSource();
+      src.buffer = wheelTickNoise;
+      const band = ctx.createBiquadFilter();
+      band.type = "bandpass";
+      band.frequency.value = 2600;
+      band.Q.value = 1.1;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.32, t);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.035);
+      src.connect(band).connect(gain).connect(ctx.destination);
+      src.start(t);
+      src.stop(t + 0.045);
+      // A faint pitched body under the click, like the gear tooth
+      // seating — keeps it from sounding like plain static.
+      tone(ctx, 1900, 1150, t, 0.03, 0.045);
+    }
+  } catch {
+    // Sound is decoration; never let it break picking a value.
+  }
+}
+// Wheel delta (in CSS pixels) that counts as one notch. A classic
+// mouse notch reports ~100px (Chrome/Edge on Windows; Firefox
+// reports it as 3 lines, normalized below), so dividing the
+// accumulated delta by this gives the notch count: one notch = 1
+// step, a fast roll of e.g. 500px = 5 steps. Trackpads and
+// smooth/high-resolution wheels split the same distance into many
+// small deltas, which accumulate to the same notch count instead
+// of each event stepping on its own. The sub-notch remainder is
+// kept (not discarded) so split events sum correctly.
+const WHEEL_NOTCH_PX = 100;
 
 function WheelColumn({
   ariaLabel,
   count,
+  min = 0,
   unit,
   value,
   onPick,
 }: {
   ariaLabel: string;
   count: number;
+  min?: number;
   unit: string;
   value: number;
   onPick: (v: number) => void;
@@ -4939,39 +5581,137 @@ function WheelColumn({
   const scrollerRef = useRef<HTMLDivElement>(null);
   const settleRef = useRef(0);
   // The last value this column itself committed. The positioning
-  // effect moves the scroller only when the value arrived from
-  // OUTSIDE (initial mount), never while the user is scrolling.
+  // effect moves the scroller only on mount or when the value
+  // arrived from OUTSIDE, never while the user is scrolling or a
+  // wheel step is animating toward its row.
   const pickedRef = useRef(value);
+  const mountedRef = useRef(false);
   const [centered, setCentered] = useState(value);
+  // Tick bookkeeping: the last centered row seen (so a scroll
+  // event that jumps several rows clicks once per row crossed),
+  // and a deadline until which scroll events are the echo of a
+  // wheel/tap jump that already clicked for all its steps — those
+  // must not click again row by row as the smooth scroll passes.
+  const centeredRef = useRef(value);
+  const suppressScrollTickUntilRef = useRef(0);
+  // Latest props for the wheel listener, which is attached once.
+  const onPickRef = useRef(onPick);
+  onPickRef.current = onPick;
+  const rangeRef = useRef({ min, count });
+  rangeRef.current = { min, count };
 
   useEffect(() => {
-    if (pickedRef.current === value) {
-      const el = scrollerRef.current;
-      if (el) el.scrollTop = value * WHEEL_ITEM_H;
+    const el = scrollerRef.current;
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      if (el) el.scrollTop = (value - min) * WHEEL_ITEM_H;
+    } else if (pickedRef.current !== value && el) {
+      // Value arrived from outside: reposition silently — the
+      // resulting scroll echo must not tick.
+      suppressScrollTickUntilRef.current = performance.now() + 400;
+      el.scrollTop = (value - min) * WHEEL_ITEM_H;
     }
     pickedRef.current = value;
+    centeredRef.current = value;
     setCentered(value);
+    // min is fixed per column; only value changes matter here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
 
   useEffect(() => () => window.clearTimeout(settleRef.current), []);
+
+  // Mouse wheel: steps = notches actually rolled (task 122
+  // rework, CEO 2026-12-11). Attached non-passively so the native
+  // scroll — several rows per notch, plus scrolling the settings
+  // sheet behind — is fully replaced. Deltas accumulate and every
+  // full WHEEL_NOTCH_PX of accumulated delta is one step, applied
+  // all at once: a single minimum notch (~100px, or a stream of
+  // small deltas summing to it) steps exactly 1, while a fast roll
+  // (one big delta, or many notch events in quick succession)
+  // steps by however many notches it covered — there is no lock
+  // swallowing the tail of a fast gesture and no remainder
+  // discarded, only the sub-notch fraction carries over. A pause
+  // or a direction change resets that fraction, and hitting either
+  // end of the range drops it too, so reversing never has to
+  // unwind phantom distance first.
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    let accumulated = 0;
+    let lastAt = 0;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const now = performance.now();
+      if (now - lastAt > 250) accumulated = 0;
+      lastAt = now;
+      // Normalize to pixels: deltaMode 1 = lines (Firefox mouse
+      // notch = 3 lines, so one line = a third of a notch),
+      // 2 = pages (one page = the 3 visible rows = 3 notches).
+      const delta =
+        e.deltaMode === 1
+          ? (e.deltaY * WHEEL_NOTCH_PX) / 3
+          : e.deltaMode === 2
+            ? e.deltaY * WHEEL_NOTCH_PX * 3
+            : e.deltaY;
+      if (delta === 0) return;
+      if (Math.sign(delta) !== Math.sign(accumulated)) accumulated = 0;
+      accumulated += delta;
+      const steps = Math.trunc(accumulated / WHEEL_NOTCH_PX);
+      if (steps === 0) return;
+      accumulated -= steps * WHEEL_NOTCH_PX;
+      const { min: lo, count: n } = rangeRef.current;
+      const next = Math.max(lo, Math.min(lo + n - 1, pickedRef.current + steps));
+      if (next !== pickedRef.current + steps) accumulated = 0;
+      if (next === pickedRef.current) return;
+      // One click per step actually moved (clamped at the ends:
+      // rolling against the end stays silent, since the number
+      // does not move). The smooth scroll that follows is muted
+      // so its passing rows do not click a second time.
+      playWheelTicks(next - centeredRef.current);
+      suppressScrollTickUntilRef.current = performance.now() + 900;
+      pickedRef.current = next;
+      centeredRef.current = next;
+      setCentered(next);
+      el.scrollTo({ top: (next - lo) * WHEEL_ITEM_H, behavior: "smooth" });
+      onPickRef.current(next);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   const handleScroll = () => {
     const el = scrollerRef.current;
     if (!el) return;
     const idx = Math.max(0, Math.min(count - 1, Math.round(el.scrollTop / WHEEL_ITEM_H)));
-    setCentered(idx);
+    const nowCentered = min + idx;
+    // Touch flicks and drags click once per row crossing the
+    // center; a fast flick whose scroll events skip rows clicks
+    // for every row skipped. Echoes of wheel/tap jumps (already
+    // clicked in full) only update the bookkeeping.
+    if (nowCentered !== centeredRef.current) {
+      if (performance.now() >= suppressScrollTickUntilRef.current) {
+        playWheelTicks(nowCentered - centeredRef.current);
+      }
+      centeredRef.current = nowCentered;
+    }
+    setCentered(nowCentered);
     window.clearTimeout(settleRef.current);
     settleRef.current = window.setTimeout(() => {
-      if (idx !== pickedRef.current) onPick(idx);
+      const picked = min + idx;
+      if (picked !== pickedRef.current) {
+        pickedRef.current = picked;
+        onPick(picked);
+      }
     }, 140);
   };
 
   return (
-    <div className="relative w-[104px] shrink-0">
+    <div className="wheel-column relative w-[104px] shrink-0">
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 top-1/2 h-9 -translate-y-1/2 rounded-lg"
-        style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+        className="wheel-column-band pointer-events-none absolute inset-x-0 top-1/2 h-9 -translate-y-1/2 rounded-lg"
+        style={{ background: "var(--surface)" }}
       />
       <div
         ref={scrollerRef}
@@ -4980,33 +5720,52 @@ function WheelColumn({
         className="no-scrollbar relative overflow-y-auto"
         style={{ height: WHEEL_ITEM_H * 3, scrollSnapType: "y mandatory" }}
         onScroll={handleScroll}
+        onPointerDown={() => {
+          // A finger/mouse grab takes over from any wheel/tap
+          // jump still animating: its scrolls tick again, and the
+          // gesture unlocks audio before the first row crosses.
+          suppressScrollTickUntilRef.current = 0;
+          ensureAudio();
+        }}
       >
         <div aria-hidden="true" style={{ height: WHEEL_ITEM_H }} />
-        {Array.from({ length: count }, (_, i) => (
-          <button
-            key={i}
-            type="button"
-            role="option"
-            aria-selected={i === value}
-            aria-label={`${i}${unit}`}
-            className="flex w-full items-center justify-center text-sm"
-            style={{
-              height: WHEEL_ITEM_H,
-              minHeight: WHEEL_ITEM_H,
-              scrollSnapAlign: "center",
-              color: i === centered ? "var(--text)" : "var(--dim)",
-              fontWeight: i === centered ? 600 : 400,
-            }}
-            onClick={() => {
-              const el = scrollerRef.current;
-              if (el) el.scrollTo({ top: i * WHEEL_ITEM_H, behavior: "smooth" });
-              if (i !== pickedRef.current) onPick(i);
-            }}
-          >
-            {i}
-            {unit}
-          </button>
-        ))}
+        {Array.from({ length: count }, (_, i) => {
+          const rowValue = min + i;
+          return (
+            <button
+              key={rowValue}
+              type="button"
+              role="option"
+              aria-selected={rowValue === value}
+              aria-label={`${rowValue}${unit}`}
+              className="wheel-row flex w-full items-center justify-center text-sm"
+              style={{
+                height: WHEEL_ITEM_H,
+                minHeight: WHEEL_ITEM_H,
+                scrollSnapAlign: "center",
+                color: rowValue === centered ? "var(--text)" : "var(--dim)",
+                fontWeight: rowValue === centered ? 600 : 400,
+              }}
+              onClick={() => {
+                const el = scrollerRef.current;
+                if (rowValue !== pickedRef.current) {
+                  // Tapping a row clicks once per step it jumps,
+                  // same as rolling there; the smooth scroll's
+                  // passing rows stay muted.
+                  playWheelTicks(rowValue - centeredRef.current);
+                  suppressScrollTickUntilRef.current = performance.now() + 900;
+                  pickedRef.current = rowValue;
+                  centeredRef.current = rowValue;
+                  onPick(rowValue);
+                }
+                if (el) el.scrollTo({ top: i * WHEEL_ITEM_H, behavior: "smooth" });
+              }}
+            >
+              {rowValue}
+              {unit}
+            </button>
+          );
+        })}
         <div aria-hidden="true" style={{ height: WHEEL_ITEM_H }} />
       </div>
       <div
@@ -5057,14 +5816,50 @@ function DurationWheelPicker({
   );
 }
 
+// 中转上下文条数 picker (task 122 rework, CEO 2026-12-11): the same
+// scroll wheel as 自动验收时长 instead of a number input — one
+// column of 条， mouse wheel stepping by the notches actually
+// rolled (minimum notch = 1) like every wheel column. Range
+// 1–100 条 (default 20); a stored value above
+// 100 (set back when this was a free number input) widens the wheel
+// so the current value is always on it.
+function RelayContextWheelPicker({
+  value,
+  onChange,
+}: {
+  value: number;
+  onChange: (count: number) => void;
+}) {
+  const [max] = useState(() => Math.max(100, value));
+  return (
+    <div>
+      <div className="flex items-start justify-center">
+        <WheelColumn
+          ariaLabel="中转上下文条数"
+          count={max}
+          min={1}
+          unit=" 条"
+          value={value}
+          onPick={onChange}
+        />
+      </div>
+      <p className="mt-2 text-center text-xs" style={{ color: "var(--dim)" }} aria-live="polite">
+        当前：{value} 条
+      </p>
+    </div>
+  );
+}
+
 function SettingsSheet({
   state,
   onClose,
   closing = false,
+  expandOrigin = null,
 }: {
   state: State;
   onClose: () => void;
   closing?: boolean;
+  expandOrigin?: ExpandOrigin | null;
 }) {
   const queryClient = useQueryClient();
   const [discipline, setDiscipline] = useState(state.discipline);
@@ -5074,8 +5869,7 @@ function SettingsSheet({
   // 状态条显示开关 (task 109), default on; a pre-109 cached state has
   // no field, which must read as on, not off.
   const [showStageBar, setShowStageBar] = useState(state.showStageBar !== false);
-  const [relayContextCount, setRelayContextCount] = useState(String(state.relayContextCount));
-  const [relayContextError, setRelayContextError] = useState("");
+  const [relayContextCount, setRelayContextCount] = useState(state.relayContextCount);
   const [autoAcceptHours, setAutoAcceptHours] = useState(state.autoAcceptHours);
   const [staleCheckSecs, setStaleCheckSecs] = useState(state.staleCheckSecs);
   const [error, setError] = useState("");
@@ -5128,11 +5922,11 @@ function SettingsSheet({
   };
 
   const save = useMutation({
-    mutationFn: async (vars: { enterToSend: boolean; syncAppTasks: boolean; showStageBar: boolean; autoAcceptHours: number; staleCheckSecs: 10 | 30 | 60 }) =>
+    mutationFn: async (vars: { enterToSend: boolean; syncAppTasks: boolean; showStageBar: boolean; relayContextCount: number; autoAcceptHours: number; staleCheckSecs: 10 | 30 | 60 }) =>
       await api.updateSettings({
         discipline: discipline.trim(),
         commands,
-        relayContextCount: Number(relayContextCount),
+        relayContextCount: vars.relayContextCount,
         autoAcceptHours: vars.autoAcceptHours,
         staleCheckSecs: vars.staleCheckSecs,
         enterToSend: vars.enterToSend,
@@ -5146,6 +5940,7 @@ function SettingsSheet({
           enterToSend: vars.enterToSend,
           syncAppTasks: vars.syncAppTasks,
           showStageBar: vars.showStageBar,
+          relayContextCount: vars.relayContextCount,
           autoAcceptHours: vars.autoAcceptHours,
           staleCheckSecs: vars.staleCheckSecs,
         },
@@ -5157,7 +5952,56 @@ function SettingsSheet({
   });
 
   return (
-    <Sheet title="设置" onClose={onClose} closing={closing}>
+    <Sheet
+      title="设置"
+      onClose={onClose}
+      closing={closing}
+      expandOrigin={expandOrigin}
+      mobileBottomSlide
+      // Task 122 (CEO, 2026-12-11): 保存设置 fixed floating at the
+      // settings window's bottom, always in reach while scrolling —
+      // it used to sit at the very end of the list, easy to miss and
+      // forget. The Sheet reserves the footer's height at the end of
+      // the scroll content, so the last item is never hidden behind
+      // the button at full scroll. The save error rides in the
+      // footer too, so a failed save is visible wherever the list is
+      // scrolled to.
+      footer={
+        <>
+          {error && (
+            <p className="mb-2 text-sm" style={{ color: "var(--red)" }}>
+              {error}
+            </p>
+          )}
+          <button
+            type="button"
+            className="w-full rounded-full py-2.5 text-base font-semibold text-white disabled:opacity-50"
+            style={{
+              background: "var(--accent)",
+              minHeight: 48,
+              boxShadow: "0 8px 24px rgba(0, 0, 0, 0.18)",
+            }}
+            disabled={save.isPending || !discipline.trim()}
+            onClick={() => {
+              if (!discipline.trim()) {
+                setError("中转纪律不能为空");
+                return;
+              }
+              save.mutate({
+                enterToSend,
+                syncAppTasks,
+                showStageBar,
+                relayContextCount,
+                autoAcceptHours,
+                staleCheckSecs: staleCheckSecs === 10 || staleCheckSecs === 60 ? staleCheckSecs : 30,
+              });
+            }}
+          >
+            {save.isPending ? "保存中…" : "保存设置"}
+          </button>
+        </>
+      }
+    >
       <div
         className="mb-6 rounded-2xl px-3.5 py-3"
         style={{ background: "var(--surface-2)" }}
@@ -5231,40 +6075,14 @@ function SettingsSheet({
         className="mb-6 rounded-2xl px-3.5 py-3"
         style={{ background: "var(--surface-2)" }}
       >
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0 flex-1">
-            <label htmlFor="relay-context-count" className="text-sm font-semibold">
-              中转上下文条数
-            </label>
-            <p
-              id="relay-context-count-description"
-              className="mt-1.5 text-xs leading-relaxed"
-              style={{ color: "var(--dim)" }}
-            >
-              派发给成员时附带的最近群消息条数，默认 20 条。条数越多，成员看到的上下文越完整；修改后点保存，下一次派发时生效。
-            </p>
-          </div>
-          <input
-            {...FIELDS.updateSettings.relayContextCount}
-            id="relay-context-count"
-            type="number"
-            inputMode="numeric"
-            className="w-20 shrink-0 rounded-xl px-3 py-2 text-sm font-normal outline-none"
-            style={inputStyle}
-            aria-describedby="relay-context-count-description"
-            aria-invalid={Boolean(relayContextError)}
-            value={relayContextCount}
-            onChange={(e) => {
-              setRelayContextCount(e.target.value);
-              setRelayContextError("");
-            }}
-          />
+        <p className="text-sm font-semibold">中转上下文条数</p>
+        <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+          派发给成员时附带的最近群消息条数，默认 20 条。条数越多，成员看到的上下文越完整；修改后点保存，下一次派发时生效。鼠标滚轮滚一格，数值只加减
+          1。
+        </p>
+        <div className="mt-2">
+          <RelayContextWheelPicker value={relayContextCount} onChange={setRelayContextCount} />
         </div>
-        {relayContextError && (
-          <p className="mt-2 text-sm" style={{ color: "var(--red)" }}>
-            {relayContextError}
-          </p>
-        )}
       </div>
       <div
         className="mb-6 rounded-2xl px-3.5 py-3"
@@ -5275,7 +6093,7 @@ function SettingsSheet({
         </p>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
           任务进入「待验收」后开始计时，超过该时长仍未验收时，程序自动将其转为「已完成」。修改后对正在计时的任务立即生效（截止时间按进入待验收的时刻加当前时长计算）。设为
-          0天0小时 表示关闭自动验收。
+          0天0小时 表示关闭自动验收。鼠标滚轮滚一格，数值只加减 1。
         </p>
         <div className="mt-2">
           <DurationWheelPicker totalHours={autoAcceptHours} onChange={setAutoAcceptHours} />
@@ -5425,37 +6243,6 @@ function SettingsSheet({
           );
         })}
       </div>
-      {error && (
-        <p className="mt-3 text-sm" style={{ color: "var(--red)" }}>
-          {error}
-        </p>
-      )}
-      <button
-        type="button"
-        className="mt-5 w-full rounded-full py-2.5 text-base font-semibold text-white disabled:opacity-50"
-        style={{ background: "var(--accent)", minHeight: 48 }}
-        disabled={save.isPending || !discipline.trim()}
-        onClick={() => {
-          if (!discipline.trim()) {
-            setError("中转纪律不能为空");
-            return;
-          }
-          const count = Number(relayContextCount);
-          if (!Number.isSafeInteger(count) || count < 1) {
-            setRelayContextError("中转上下文条数需为正整数");
-            return;
-          }
-          save.mutate({
-            enterToSend,
-            syncAppTasks,
-            showStageBar,
-            autoAcceptHours,
-            staleCheckSecs: staleCheckSecs === 10 || staleCheckSecs === 60 ? staleCheckSecs : 30,
-          });
-        }}
-      >
-        {save.isPending ? "保存中…" : "保存设置"}
-      </button>
     </Sheet>
   );
 }
@@ -5911,7 +6698,10 @@ export function App() {
   // ESC) fades out just like it faded in. Opening an overlay bumps its
   // generation and cancels any in-flight close, so a reopened overlay is
   // never unmounted by a stale timer.
-  const CLOSE_FADE_MS = 200;
+  // 220ms: covers the 213ms shrink-back of expand-animated sheets
+  // (task 119) so they land in their origin before unmounting; the
+  // 200ms CSS fades simply hold their final frame for the extra 20ms.
+  const CLOSE_FADE_MS = 220;
   const [closingOverlays, setClosingOverlays] = useState<ReadonlySet<string>>(new Set());
   const overlayGenRef = useRef(new Map<string, number>());
   const overlayTimerRef = useRef(new Map<string, number>());
@@ -5931,7 +6721,7 @@ export function App() {
     });
   }, []);
 
-  const beginClose = useCallback((key: string, close: () => void) => {
+  const beginClose = useCallback((key: string, close: () => void, durationMs = CLOSE_FADE_MS) => {
     const gen = overlayGenRef.current.get(key) ?? 0;
     setClosingOverlays((prev) => {
       const next = new Set(prev);
@@ -5951,7 +6741,7 @@ export function App() {
           next.delete(key);
           return next;
         });
-      }, CLOSE_FADE_MS),
+      }, durationMs),
     );
   }, []);
 
@@ -5961,9 +6751,25 @@ export function App() {
     () => beginClose("member", () => setMemberSheet(null)),
     [beginClose],
   );
-  const closeAddSheet = useCallback(() => beginClose("add", () => setAddOpen(false)), [beginClose]);
+  // Task 129: on mobile these two slide back down over
+  // SHEET_SLIDE_CLOSE_MS, so keep them mounted until it lands;
+  // desktop's shrink-back fits the usual CLOSE_FADE_MS.
+  const closeAddSheet = useCallback(
+    () =>
+      beginClose(
+        "add",
+        () => setAddOpen(false),
+        isBottomSheetViewport() ? SHEET_SLIDE_CLOSE_MS + 20 : CLOSE_FADE_MS,
+      ),
+    [beginClose],
+  );
   const closeSettingsSheet = useCallback(
-    () => beginClose("settings", () => setSettingsOpen(false)),
+    () =>
+      beginClose(
+        "settings",
+        () => setSettingsOpen(false),
+        isBottomSheetViewport() ? SHEET_SLIDE_CLOSE_MS + 20 : CLOSE_FADE_MS,
+      ),
     [beginClose],
   );
   const closeTaskBoard = useCallback(
@@ -5993,12 +6799,33 @@ export function App() {
     },
     [bumpOverlay],
   );
+  // Task 119: rect of the element each expand-animated sheet grows
+  // out of, captured at its opening click (null = plain entrance).
+  const [expandOrigins, setExpandOrigins] = useState<
+    Record<string, ExpandOrigin | null>
+  >({});
+  const rememberExpandOrigin = useCallback(
+    (key: string, origin?: ExpandOrigin | null) =>
+      setExpandOrigins((prev) => ({ ...prev, [key]: origin ?? null })),
+    [],
+  );
   const showMemberSheet = useCallback(
-    (m: Member) => {
+    (m: Member, origin?: ExpandOrigin | null) => {
       bumpOverlay("member");
+      rememberExpandOrigin("member", origin);
       setMemberSheet(m);
     },
-    [bumpOverlay],
+    [bumpOverlay, rememberExpandOrigin],
+  );
+  // Task 129: opening task details records where the tapped card sat
+  // (sidebar recent-task cards pass their rect; chat/board cards pass
+  // none and keep their existing paths — clearing any stale origin).
+  const openTaskDetails = useCallback(
+    (taskId: number, origin?: ExpandOrigin | null) => {
+      rememberExpandOrigin("task", origin);
+      setDetailTaskId(taskId);
+    },
+    [rememberExpandOrigin],
   );
   const showGmNotice = useCallback(
     (text: string) => {
@@ -6434,6 +7261,8 @@ export function App() {
     }
     if (data) {
       for (const m of data.members) {
+        // Exact roster name only (task 127 rework) — prose lookalikes
+        // like @哔哩哔哩 are discussion, not a mention of him.
         if (body.includes(`@${m.name}`)) mentionIds.add(m.id);
       }
     }
@@ -7322,19 +8151,22 @@ export function App() {
       state={data}
       onOpenMember={showMemberSheet}
       onMemberMenu={openMemberMenu}
-      onAddMember={() => {
+      onAddMember={(origin) => {
         bumpOverlay("add");
+        rememberExpandOrigin("add", origin);
         setAddOpen(true);
       }}
-      onOpenSettings={() => {
+      onOpenSettings={(origin) => {
         bumpOverlay("settings");
+        rememberExpandOrigin("settings", origin);
         setSettingsOpen(true);
       }}
       onCollapse={() => setSidebarCollapsed(true)}
       onReworkTask={startRework}
-      onOpenTask={setDetailTaskId}
-      onOpenTaskBoard={() => {
+      onOpenTask={openTaskDetails}
+      onOpenTaskBoard={(origin) => {
         bumpOverlay("taskboard");
+        rememberExpandOrigin("taskboard", origin);
         setTaskBoardOpen(true);
       }}
     />
@@ -7479,7 +8311,7 @@ export function App() {
                                 onAvatarMenu={openAvatarMenu}
                                 onMessageMenu={openMessageMenu}
                                 onOpenMedia={showViewer}
-                                onOpenTask={setDetailTaskId}
+                                onOpenTask={openTaskDetails}
                                 onReworkTask={startRework}
                                 onJumpTo={jumpTo}
                                 stageEvents={data.showStageBar === false ? [] : (stageEventsByMessage.get(msg.id) ?? [])}
@@ -7689,12 +8521,28 @@ export function App() {
                     {pendings.map((p, i) => (
                       <div key={p.previewUrl} className="relative shrink-0">
                         {p.kind === "image" ? (
-                          <img
-                            src={p.previewUrl}
-                            alt={p.file.name}
-                            className="h-14 w-14 rounded-xl object-cover"
-                            style={{ border: "1px solid var(--border)" }}
-                          />
+                          // Task 119: tap the staged attachment to see
+                          // it large in the same viewer sent images use.
+                          <button
+                            type="button"
+                            aria-label={`查看大图 ${p.file.name}`}
+                            className="pressable block rounded-xl"
+                            onClick={() =>
+                              showViewer({
+                                kind: "image",
+                                name: p.file.name,
+                                mime: p.file.type,
+                                url: p.previewUrl,
+                              })
+                            }
+                          >
+                            <img
+                              src={p.previewUrl}
+                              alt={p.file.name}
+                              className="h-14 w-14 rounded-xl object-cover"
+                              style={{ border: "1px solid var(--border)" }}
+                            />
+                          </button>
                         ) : p.kind === "video" ? (
                           <video
                             src={p.previewUrl}
@@ -7800,27 +8648,12 @@ export function App() {
                       }, 150);
                     }}
                     onPaste={(e) => {
-                      // Pasted files can arrive either as clipboardData
-                      // .files or only as items (screenshots and images
-                      // copied from other apps often come through items
-                      // alone) — read both so a pasted image always
-                      // becomes an attachment.
-                      const files: File[] = [];
-                      const seen = new Set<File>();
-                      for (const f of Array.from(e.clipboardData?.files ?? [])) {
-                        if (!seen.has(f)) {
-                          seen.add(f);
-                          files.push(f);
-                        }
-                      }
-                      for (const item of Array.from(e.clipboardData?.items ?? [])) {
-                        if (item.kind !== "file") continue;
-                        const f = item.getAsFile();
-                        if (f && !seen.has(f)) {
-                          seen.add(f);
-                          files.push(f);
-                        }
-                      }
+                      // clipboardFiles takes ONE view of the payload:
+                      // files and items expose the same image as two
+                      // distinct File objects, so merging both lists
+                      // attached every paste twice (task 119). This
+                      // single handler serves desktop and phone alike.
+                      const files = clipboardFiles(e.clipboardData);
                       if (files.length > 0) {
                         e.preventDefault();
                         pickFiles(files);
@@ -7973,6 +8806,7 @@ export function App() {
           messages={data.messages}
           onClose={() => setDetailTaskId(null)}
           onRework={startRework}
+          expandOrigin={expandOrigins.task ?? null}
         />
       )}
       {viewer && (
@@ -7998,14 +8832,22 @@ export function App() {
           member={liveMember}
           onClose={closeMemberSheet}
           closing={closingOverlays.has("member")}
+          expandOrigin={expandOrigins.member ?? null}
         />
       )}
-      {addOpen && <AddMemberSheet onClose={closeAddSheet} closing={closingOverlays.has("add")} />}
+      {addOpen && (
+        <AddMemberSheet
+          onClose={closeAddSheet}
+          closing={closingOverlays.has("add")}
+          expandOrigin={expandOrigins.add ?? null}
+        />
+      )}
       {settingsOpen && (
         <SettingsSheet
           state={data}
           onClose={closeSettingsSheet}
           closing={closingOverlays.has("settings")}
+          expandOrigin={expandOrigins.settings ?? null}
         />
       )}
       {taskBoardOpen && (
@@ -8013,7 +8855,8 @@ export function App() {
           members={data.members}
           onClose={closeTaskBoard}
           closing={closingOverlays.has("taskboard")}
-          onOpenTask={setDetailTaskId}
+          expandOrigin={expandOrigins.taskboard ?? null}
+          onOpenTask={openTaskDetails}
         />
       )}
       {gmNotice && (

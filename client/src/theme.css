@@ -516,6 +516,40 @@ body {
   background-color: transparent;
 }
 
+/* Settings wheel dials (task 122 rework, CEO 2026-12-11): hovering a
+   dial must not paint the host shell's gray :hover wash over the
+   hovered row — each row is a full-width square-cornered <button>,
+   so the wash read as a right-angled gray rectangle. Rows opt out
+   of that wash in every state (same treatment as .stage-toggle),
+   and hover feedback moves to the inner frame only: the center
+   band's border thickens into the blue accent, animated, never a
+   jump — no outer frame around the whole column (CEO, 2026-12-11:
+   inner box blue emphasis is enough, drop the outer one).
+   Thickening is done with an inset box-shadow ring rather than
+   border-width so the layout never shifts while the stroke grows.
+   :focus-within gets the same treatment so keyboard focus reads
+   identically. */
+.wheel-column-band {
+  border: 1px solid var(--border);
+  box-shadow: inset 0 0 0 0 transparent;
+  transition:
+    border-color 0.25s ease,
+    box-shadow 0.25s ease;
+}
+.wheel-column:hover .wheel-column-band,
+.wheel-column:focus-within .wheel-column-band {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.wheel-row,
+.wheel-row:hover,
+.wheel-row:active,
+.wheel-row:focus {
+  -webkit-tap-highlight-color: transparent;
+  background-image: none !important;
+  background-color: transparent;
+}
+
 /* Sidebar collapse/expand and panel cross-fades */
 .panel-slide {
   transition:
@@ -563,7 +597,8 @@ body {
     animation: none;
   }
   .panel-slide,
-  .pressable {
+  .pressable,
+  .wheel-column-band {
     transition: none;
   }
 }

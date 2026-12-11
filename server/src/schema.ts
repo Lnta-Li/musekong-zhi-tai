@@ -51,6 +51,12 @@ export const members = sqliteTable("members", {
   // route, account name, or conversation URL is hardcoded in code.
   platformKind: text("platform_kind"),
   platformUrl: text("platform_url"),
+  // Account stats for 本人账号平台托管成员 (e.g. Bilibili): such a member
+  // has no quota — the profile card shows account data instead
+  // (粉丝/关注/播放/获赞/投稿…). JSON array of {label, value} strings,
+  // GM-maintained via setAccountStats; null for AI-tool members.
+  accountStats: text("account_stats"),
+  accountStatsUpdatedAt: integer("account_stats_updated_at", { mode: "timestamp_ms" }),
   // idle = available, working = on a task, offline = not connected.
   status: text("status", { enum: ["idle", "working", "offline"] })
     .notNull()
@@ -126,6 +132,18 @@ export const tasks = sqliteTable("tasks", {
   // Null on tasks that are not in reviewing (and on pre-migration rows
   // until the 0026 backfill / the sweep's defensive stamp).
   reviewingSince: integer("reviewing_since", { mode: "timestamp_ms" }),
+  // Manual position inside the task's status column on the task
+  // management board (task 121 rework, CEO 2026-12-11): dragging a
+  // card up/down within its own column persists the new order here
+  // as a fractional rank between its neighbours (1024-spaced, so a
+  // drop between two cards takes their midpoint and only the dragged
+  // row is written). Null on pre-migration rows until the 0031
+  // backfill; readers then fall back to updatedAt-desc, the board's
+  // historical order. A status change that does not come from a
+  // board drop re-ranks the task to the top of its new column (the
+  // most-recent-first behaviour the board always had); a same-status
+  // progress post never touches it, so a manual order is stable.
+  boardOrder: real("board_order"),
   // The deliverable text the member posted when finishing.
   result: text("result").notNull().default(""),
   dispatchContext: text("dispatch_context", { mode: "json" }).$type<{

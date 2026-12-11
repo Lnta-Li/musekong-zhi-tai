@@ -35,6 +35,32 @@ const platformKindArg = z
   .nullable()
   .optional();
 
+// 本人账号平台托管成员 (CEO, 2026-12-11, task 127): a member backed by
+// the CEO's own platform account (e.g. Bilibili / 哔哩哔哩) has no
+// external platform to relay to — the handling subprocess plays the
+// member in person. From the CEO's side there is therefore NO relay
+// and NO assistant voice: every visible reply to an @ of such a
+// member (acknowledgement, chat, progress, result, blocked, login
+// trouble, irreversible-action confirmation) must be posted under
+// that member's own id with no assistant number, and its typing
+// indicator must carry its own avatar. The on-duty assistant only
+// does the invisible triage/routing behind it; an assistant typing
+// signal is tolerated only while the routing is still undecided.
+// The server enforces the identity half of this (memberPost /
+// memberPostMedia / typingSignal strip any assistant number for a
+// hosted member, createTask posts the announcement as the assignee)
+// so a stray assistantNo can never rebrand the member's own words.
+const HOSTED_PLATFORM_KINDS = new Set(["bilibili-web"]);
+function isHostedMember(m: { platformKind?: string | null } | null | undefined): boolean {
+  return m?.platformKind != null && HOSTED_PLATFORM_KINDS.has(m.platformKind);
+}
+// Mention identity (task 127 rework, CEO correction): a member is
+// @'d only by the real mention — the picker/avatar token carrying
+// the exact roster name (@Bilibili) as mention data. Plain-text
+// lookalikes (哔哩哔哩 / B站 / lowercase bilibili) are NOT mentions:
+// the CEO uses those words when talking ABOUT the member, and
+// resolving them made discussion messages read as @'s of him.
+
 /**
  * The CEO's form of address inside assembled packages: his current
  * member name + 「总」 (he can rename himself at any time, so this is
@@ -159,6 +185,8 @@ status: z.enum(["idle", "working", "offline"]),
 credentialStatus: z.enum(["saved", "none"]),
 credentialNote: z.string(),
 quotas: z.array(quotaOut),
+accountStats: z.array(z.object({ label: z.string(), value: z.string() })),
+accountStatsUpdatedAt: z.string().nullable(),
 activeTask: z
 .object({ id: z.number(), title: z.string(), progress: z.number()})
 .nullable(),
@@ -288,7 +316,7 @@ const DEFAULT_DISCIPLINE = [
 "总经理每次派单，会把群聊上下文、该成员的员工卡与口令集打包，随具体发言一起发往成员所在平台。群里总经理的发言就是发往平台的原文，与平台上的对话内容完全一致，仅隐去上下文、员工卡等系统级提示。",
 "成员用口令回复的内容以成员身份完整呈现，不总结、不摘要、不修饰。成员也可以用口令向 CEO 或总经理提问，或 @ 相关群成员；成员之间可以互相 @、自由对话。",
 "引用规则：右键任意一条发言可「引用」该条消息进行回复，引用会带上原消息的发送人与内容摘要，方便对方定位上下文；点击被引用的摘要可跳转回原消息。成员回复具体问题时同样可以引用原消息。引用内容随消息一起进入特助上下文、成员中转包与总经理唤醒记录；带引用的消息以被引内容为首要上下文判断，被引为任务指令/汇报时按任务追问处理，不当普通聊天群发。",
-"成员类型有两种：①AI 工具成员——背后是外部 AI 平台/工具，发言经中转送达平台、真实回复原文呈现；②本人账号平台托管成员（如哔哩哔哩）——背后不是 AI 模型，而是 {CEO} 自己的平台账号（如个人自媒体账号），没有外部平台可中转：负责该成员的子进程直接扮演该成员本人，用云浏览器里已登录的账号操作网页（浏览、查看、管理 {CEO} 发布的内容，网页端能做的操作都可以执行），并以该成员口吻在群里回复；无 @ 聊天群发时同样由子进程扮演参与。发布、删除、修改已发布内容等不可逆操作，先向 {CEO} 确认再动手；登录失效如实说明，不编造页面内容。此类成员可用 addmember 创建，platform_kind 选对应平台类型（如 bilibili-web），platform_url 填平台首页。",
+"成员类型有两种：①AI 工具成员——背后是外部 AI 平台/工具，发言经中转送达平台、真实回复原文呈现；②本人账号平台托管成员（如哔哩哔哩）——背后不是 AI 模型，而是 {CEO} 自己的平台账号（如个人自媒体账号），没有外部平台可中转：负责该成员的子进程直接扮演该成员本人，用云浏览器里已登录的账号操作网页（浏览、查看、管理 {CEO} 发布的内容，网页端能做的操作都可以执行），并以该成员口吻在群里回复；无 @ 聊天群发时同样由子进程扮演参与。发布、删除、修改已发布内容等不可逆操作，先向 {CEO} 确认再动手；登录失效如实说明，不编造页面内容。此类成员可用 addmember 创建，platform_kind 选对应平台类型（如 bilibili-web），platform_url 填平台首页。回复归属（CEO 2026-12-11 定）：从 {CEO} 的视角，此类成员不需要任何中转——只有真正 @ 它本人时（点头像选出的 @成员名；正文里提到「哔哩哔哩」等名称不算 @），确认、聊天、进度、成果、阻塞等一切群里可见回复都必须由该成员本人发出（其头像与名字），绝不以总经理特助身份代答或发协调帖；typing 状态同样应显示该成员自己的头像。系统内部仍需特助先识别分发，因此归属未定时的特助 typing 可以接受，但一旦确定分发给该成员，后续 typing 只用该成员本人头像，回复一律本人。",
 "浏览器规则：所有成员的平台操作默认使用云浏览器（Muse 自己的浏览器），不用 {CEO} 本地设备上的浏览器；登录态保存在云浏览器里。仅当 {CEO} 明确指定用本地浏览器、或云浏览器确实无法完成（如必须本人设备验证）时才例外，并如实说明。",
 "同步规则（CEO 已确认）：按任务同步。凡动用群成员（工具/平台）的任务，无论 CEO 在 Muse App 还是在本控制台下令，派发、进度、成果都同步记入本群；纯聊天、问答、咨询不进群。在 Muse App 里下令调用成员时，总经理同样携带员工卡＋口令包派发，流程与在群里下令一致。同步由总经理在执行任务的过程中更新，为随任务更新，非实时镜像。任务状态共五种：准备中、进行中、待验收、已阻塞、已完成（另有已取消）。交付完成、等待 {CEO} 验收的任务转「待验收」，{CEO} 确认通过后才转「已完成」；平台拒绝、登录卡住等无法推进的任务转「已阻塞」并如实汇报，不冒充进行中。上报总经理的任务，在总经理发布汇报后由总经理转待验收或已完成。",
 "——成员人格——\n每位成员的人格与特别约定记录在其员工卡的「接入／人格备注」中，派发时随员工卡一并打包：成员以自己的个性与真实情感表达回复，分派、协调时可带自然的人类语气；人格不改变诚信纪律——成员的实质回复只能来自其平台的真实返回，原文呈现，绝不编造。\n——特别约定（按接入方式）——\n· 走网页端的成员：遇到未登录、登录授权过期、需要手机授权验证时，由成员本人如实回复情况，并给出具体的重新登录/授权方法，不得编造。\n· 没有文字聊天能力的成员（如纯语音合成、纯生成类平台）：被 @ 聊天时以其身份回固定口径，说明只能处理本职任务、无法回答问题；其成果正常发回群里，配文只限成果本身，群里以其身份出现的文字只能是其任务成果的说明。\n· 命令行接入的成员：只承接其能力范围内的复杂工作（或 {CEO} 指定的工作），成果以其身份原文单独发回群里。",
@@ -478,6 +506,9 @@ if (validIds.has(id)) ids.add(id);
 let all = provided?.all ?? false;
 if (body.includes("@所有人")) all = true;
 for (const m of memberRows) {
+// Exact roster name only (task 127 rework): @Bilibili from the
+// picker/avatar counts; @哔哩哔哩 / @B站 / @bilibili typed in prose
+// do not — those are the CEO talking about the member, not @'ing him.
 if (body.includes(`@${m.name}`)) ids.add(m.id);
 }
 if (all) {
@@ -687,6 +718,7 @@ if (t.reviewingSince.getTime() <= cutoff) {
 await db
 .update(schema.tasks)
 .set({
+boardOrder: await topBoardOrder(db, "done", t.id),
 status: "done",
 progress: 100,
 reviewingSince: null,
@@ -1103,6 +1135,8 @@ platformUrl: m.platformUrl,
 status: m.status,
 credentialStatus: m.credentialStatus,
 credentialNote: m.credentialNote,
+accountStats: (() => { try { const v = JSON.parse(m.accountStats ?? "[]"); return Array.isArray(v) ? v.filter((x) => x && typeof x.label === "string" && typeof x.value === "string") : []; } catch { return []; } })(),
+accountStatsUpdatedAt: m.accountStatsUpdatedAt ? m.accountStatsUpdatedAt.toISOString() : null,
 quotas: quotaRows
 .filter((q) => q.memberId === m.id)
 .map((q) => ({
@@ -1139,6 +1173,34 @@ t.status === "reviewing" && t.reviewingSince && autoAcceptHours > 0
 : null,
 })),
 };
+}
+
+/**
+ * Rank for the top of a status column on the task board (task 121
+ * rework): one 1024-step above the column's current first card, or 0
+ * for an empty column. Used whenever a task enters a column WITHOUT
+ * an explicit board-drop position (creation, a member's progress /
+ * result / blocked post, acceptance, auto-acceptance, rework) so it
+ * lands on top — the most-recent-first behaviour the board had when
+ * it sorted purely by updatedAt. The legacy "review" status reads as
+ * 已完成 on the board, so it shares the done column's ranks.
+ */
+async function topBoardOrder(
+  db: Db,
+  status: string,
+  excludeTaskId?: number,
+): Promise<number> {
+  const column = status === "review" ? "done" : status;
+  const rows = await db
+    .select({ id: schema.tasks.id, status: schema.tasks.status, boardOrder: schema.tasks.boardOrder })
+    .from(schema.tasks);
+  let min: number | null = null;
+  for (const r of rows) {
+    if (r.id === excludeTaskId) continue;
+    if ((r.status === "review" ? "done" : r.status) !== column) continue;
+    if (r.boardOrder != null && (min == null || r.boardOrder < min)) min = r.boardOrder;
+  }
+  return min == null ? 0 : min - 1024;
 }
 
 /** Recompute a member's status from their open tasks. */
@@ -1216,9 +1278,12 @@ await db.select().from(schema.tasks).where(eq(schema.tasks.id, args.taskId)).lim
 )[0];
 if (task) {
 const now = new Date();
+const boardOrder =
+task.status !== target ? await topBoardOrder(db, target, task.id) : task.boardOrder;
 await db
 .update(schema.tasks)
 .set({
+boardOrder,
 progress:
 target === "done"
 ? 100
@@ -1398,7 +1463,7 @@ function platformRouteLine(m: MemberRouteRow, ceoTitle: string, gmId: number): s
     case "minimax-api":
       return `${head}只有语音合成（API 接入），无文字对话。被 @ 聊天以他身份回固定句：「对不起，我只能处理语音合成任务，无法回答你的问题。」`;
     case "bilibili-web":
-      return `${head}特殊成员：不是 AI 模型，是 ${ceoTitle} 的个人自媒体账号平台，没有外部平台可中转——负责他的子进程直接扮演 Bilibili 本人。用云浏览器打开 ${url ?? "哔哩哔哩首页"}（账号已登录），按 ${ceoTitle} 的要求操作网页：看首页推荐、看指定视频、查看/管理 ${ceoTitle} 自己发布的视频，网页端能做的操作都可以执行；涉及发布、删除、修改已发布内容等不可逆操作，先在群里向 ${ceoTitle} 确认再动手。群里回复以 Bilibili 本人口吻直接拟稿发出（memberpost memberId=他的 id、不带 assistantNo），不需要口令、不需要等任何平台回复；无 @ 聊天群发时，负责他的子进程同样直接扮演参与聊天。登录失效时以 Bilibili 身份如实说明需要 ${ceoTitle} 重新登录，不要编造页面内容。`;
+      return `${head}特殊成员：不是 AI 模型，是 ${ceoTitle} 的个人自媒体账号平台，没有外部平台可中转——负责他的子进程直接扮演 Bilibili 本人。用云浏览器打开 ${url ?? "哔哩哔哩首页"}（账号已登录），按 ${ceoTitle} 的要求操作网页：看首页推荐、看指定视频、查看/管理 ${ceoTitle} 自己发布的视频，网页端能做的操作都可以执行；涉及发布、删除、修改已发布内容等不可逆操作，先在群里向 ${ceoTitle} 确认再动手。回复归属是硬规则：${ceoTitle} 真正 @ 他本人（点头像选出的 @Bilibili；正文提到哔哩哔哩不算 @）时，从 ${ceoTitle} 视角不存在中转——确认、聊天、进度、成果、阻塞、登录失效说明、不可逆操作确认，一切群里可见回复都必须由 Bilibili 本人发出（memberpost memberId=他的 id、绝不带 assistantNo），绝不以特助身份代答、绝不发特助协调帖；typing 也用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo），只有归属未定的分诊瞬间才允许特助 typing。当班特助就是负责他的子进程：不要再派子进程中转、不要等任何平台回复，直接以 Bilibili 本人口吻拟稿回复并上号操作；任务型时任务卡承接人是他、announcement 也写他的本人口吻（服务端会以他本人身份发出）。无 @ 聊天群发时，负责他的子进程同样直接扮演参与聊天。登录失效时以 Bilibili 身份如实说明需要 ${ceoTitle} 重新登录，不要编造页面内容。`;
     case "codex-cli":
       return `${head}本机命令行 codex（exec 模式，stdin 关闭），只做极复杂困难的工作或 ${ceoTitle} 指定时；成果以 ${m.name} 身份原文单独发聊天消息。`;
     default:
@@ -1488,7 +1553,7 @@ async function buildContextPackage(
     .filter(Boolean)
     .join("\n");
   const fixed = [
-    `你是总经理特助 ${assistantNameOf(assistantNo)}（内部编号 ${assistantNo}），总经理 ${gmName} 的当班特助，由 ${ceoTitle} 的新消息即时派生。总经理本人是 ${gmName}，你不是总经理：你发出的所有内容（任务卡、进度、聊天回复、typing 信号、阶段汇报）都必须带 assistantNo=${assistantNo}，以特助身份呈现；绝不以总经理身份（memberId=${gmId} 且不带 assistantNo）发言，那是总经理本人的身份。`,
+    `你是总经理特助 ${assistantNameOf(assistantNo)}（内部编号 ${assistantNo}），总经理 ${gmName} 的当班特助，由 ${ceoTitle} 的新消息即时派生。总经理本人是 ${gmName}，你不是总经理：你发出的所有内容（任务卡、进度、聊天回复、typing 信号、阶段汇报）都必须带 assistantNo=${assistantNo}，以特助身份呈现；绝不以总经理身份（memberId=${gmId} 且不带 assistantNo）发言，那是总经理本人的身份。唯一例外是本人账号平台托管成员（如 Bilibili）：你扮演他本人发出的回复与 typing 绝不带 assistantNo（见执行规则的托管成员条），那是他本人的身份、不是你的。`,
     `你的任务是处理这条新消息：先分诊，再执行，全程用 reportStage 汇报阶段（messageId 传 ${info.id}，assistantNo 传 ${assistantNo}）。群里称呼他 ${ceoTitle}（或他当前名字＋总），不要称 CEO；称呼成员用名字。`,
     "",
     "【第一步：分诊（最快完成，不要先查数据库，上下文包已足够）】",
@@ -1503,15 +1568,16 @@ async function buildContextPackage(
     "- 任务型：立刻让承接人本人发任务卡（createtask，assigneeId=承接人，assistantNo=你的编号；归入已有任务时沿用该任务的编号）；真正开始执行后更新为进行中；进度百分比只用 updateTaskProgress 更新任务卡片，绝不为报百分比单独发消息（百分比不上气泡）；成员有实质内容的进度汇报与成果，仍以承接人身份用 memberpost（progress/result）原文单独发聊天消息（带 taskId 只更新状态，消息本身独立成气泡），绝不写进任务卡。派发成员平台时用 getRelayPackage 取上下文＋员工卡＋口令打包发送，并用 setTaskDispatchContext 记录派发包。",
     "- 提示词存档：每次你把一段完整输入发往某个成员平台之后，必须立刻调用 recordDispatchPrompt 把刚发出的那段完整输入原文一字不差地存档（assistantNo=你的编号、memberId=目标成员 id、taskId=关联任务 id（有才传）、prompt=发出的完整输入原文）。任务型派发即使已经用 setTaskDispatchContext 记过 dispatchContext，也要照样再存一份到 recordDispatchPrompt——" + ceoTitle + " 在消息右键菜单「查看输入提示词」里统一从存档读取，漏存就等于他看不到这次派发。",
     "- 任务状态五态，必须如实流转，绝不让任务假挂在进行中：准备中（queued，刚建卡）→ 进行中（working，真正在推进）→ 待验收（reviewing，交付完成、等 " + ceoTitle + " 验收）→ 已完成（done，" + ceoTitle + " 确认通过）；无法推进时转已阻塞（blocked）。你或成员交付完成、成果要等 " + ceoTitle + " 验收时，把任务转待验收：memberpost kind=result 带 taskStatus=\"reviewing\"，或 updatetaskprogress 带 status=\"reviewing\"——不要留在进行中，也不要直接标已完成。" + ceoTitle + " 在群里确认通过（「可以」「验收通过」等）后，把任务转已完成（updatetaskprogress status=\"done\" 或 memberpost 带 taskStatus=\"done\"）。平台拒绝、登录卡住、额度不足等无法推进时转已阻塞并如实汇报：memberpost kind=blocked 会自动把关联任务转已阻塞，也可用 updatetaskprogress status=\"blocked\"；阻塞解除、恢复推进时再转回进行中。",
-    "- 对话型（@ 了指定成员）：不发任务卡、不发分派帖，按原中转规则把消息送到被 @ 成员的平台，等真实回复后以其身份原文发出（memberpost kind=chat）。@所有人时按下一条的并行方式送达每一位可文字聊天的成员，谁先回复谁先发。",
+    "- 对话型（@ 了指定成员）：不发任务卡、不发分派帖，按原中转规则把消息送到被 @ 成员的平台，等真实回复后以其身份原文发出（memberpost kind=chat）。@所有人时按下一条的并行方式送达每一位可文字聊天的成员，谁先回复谁先发。被 @ 的是本人账号平台托管成员时不走中转，按下一条处理。",
+    `- 本人账号平台托管成员（如 Bilibili；只有 ${ceoTitle} 真正 @ 他本人——点头像选出的 @Bilibili——才算，正文提到哔哩哔哩不算 @）：从 ${ceoTitle} 视角他不需要中转，所有 @ 他的信息都由他本人回复。你只做幕后识别分发——分诊、建卡、状态流转、reportStage 照常带你的编号，但群里一切可见回复（收到确认、聊天答复、进度、成果、阻塞、登录失效、不可逆操作确认）必须以他本人口吻用 memberpost 发出（memberId=他的 id、绝不带 assistantNo），绝不以特助身份代答、绝不发特助协调帖；任务型时 createtask 的 announcement 也写他本人口吻的确认话（服务端以他本人身份发出）。不要为他派中转子进程、不要等平台回复：当班的你就是负责他的子进程，直接扮演本人回复并上号操作；@ 多人含他时，他那部分同样本人回复，其他成员照常中转；引用他的发言追问同样归他本人回复。typing 用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo）：单独 @ 他时服务端已点亮他的 typing，你不要再发自己的；归属未定的分诊瞬间特助 typing 可以接受，一旦确定分发给他，后续只发他的 typing。`,
     `- 未指名聊天（没有 @ 任何成员的一般提问/闲聊）：你绝不自己在群里回复聊天内容——特助只处理工作与任务，聊天回复只能由成员本人产生，绝不以特助身份拟一段聊天回复发进群里。具体做法：用 subagent.spawn 为每一位可文字聊天的成员各派一个子进程并行中转，每个子进程只负责一个成员的平台：把 getRelayPackage 取到的中转包（最近 ${relayContextCount} 条群消息上下文＋该成员员工卡＋口令，即内置提示词）连同本条新消息发进该成员平台，启动中转时先为该成员发 typingSignal；等到该成员的真实回复后，以该成员身份原文发回群里（memberpost kind=chat，不带 assistantNo），先回先发。无文字聊天能力的成员不派子进程（其特别约定照旧）。你本人只做派发协调与阶段收尾（reportStage：dispatching=已并行派发给全体可文字聊天成员、waiting=等待成员回复、replied=已收到某成员回复、done=全部收尾），不串行逐个操作平台，不为这件事上报总经理分配。同时必须同步通知总经理本人参与回复：并行派发的同时调用 escalateToGm（messageId=本条消息 id、assistantNo=你的编号、detail 写明这是聊天参与通知、不是任务，并附上本条消息原文，请总经理以总经理身份在群里回复这条聊天）——总经理也是群成员，无 @ 的聊天他同样要参与回复，不能只有成员回、总经理缺席。总经理被唤醒后会自己以总经理身份进群回复；你不要等总经理回复才收尾，成员中转照常先回先发，收尾流程不变。`,
     `- 明确点名问总经理本人的问题：仍以特助身份代总经理回复（memberpost memberId=${gmId}＋assistantNo=你的编号）；总经理本人参与讨论的规则不变，不受上一条影响。`,
-    "- 你以总经理名义做的派发、协调发言（createtask 的 announcement、协调帖）同样带 assistantNo、以特助身份呈现；成员本人回复仍以成员身份原文发出、不带 assistantNo。",
+    "- 你以总经理名义做的派发、协调发言（createtask 的 announcement、协调帖）同样带 assistantNo、以特助身份呈现；成员本人回复仍以成员身份原文发出、不带 assistantNo。承接人是本人账号平台托管成员时例外：announcement 写他本人口吻、由服务端以他本人身份发出，不出现特助协调帖。",
     "- 成员回复原文完整呈现，绝不摘要改写转述；绝不编造成员发言、进度、成果；做不到如实发阻塞说明。",
     "- 口令剔除：成员回复中转进群时，一律剔除开头的口令、只发口令后的正文——memberpost 的 body 只填正文，绝不带【发言】【回复】【提问】【进度】【成果】【阻塞】等口令本身（例如成员输出「【回复】好的」，群里只发「好的」）；正文里的 @提及照常解析为提及数据。子进程中转同样适用此规则。",
     "- 成员回【不回复】：成员回复为【不回复】、或以【不回复】开头时，绝不把任何内容发进群里（不发 memberpost、不发解释或占位消息），该成员的中转静默结束；你本人的阶段汇报照常收尾。子进程中转同样适用此规则。",
     "- 日常聊天简短口语、无轮次概念；群内发言绝不提中转/同步/派生/代理等幕后机制。",
-    `- 启动每个成员的平台中转时，先为该成员发 typingSignal（memberId＋triggerAt=当前时间），按实际启动顺序；未指名聊天的并行中转里，由每个子进程在启动自己负责的那个成员的平台时为该成员发。为你自己发 typingSignal 时 memberId=${gmId} 并带 assistantNo=你的编号，为成员发时不带 assistantNo。`,
+    `- 启动每个成员的平台中转时，先为该成员发 typingSignal（memberId＋triggerAt=当前时间），按实际启动顺序；未指名聊天的并行中转里，由每个子进程在启动自己负责的那个成员的平台时为该成员发。为你自己发 typingSignal 时 memberId=${gmId} 并带 assistantNo=你的编号，为成员发时不带 assistantNo。本人账号平台托管成员没有中转启动点：确定分发给他（或开始扮演他操作/回复）时就为他发 typingSignal（他的 id、不带 assistantNo），长任务中途可续发他的；不要用特助 typing 代替他的。`,
     "- 回复与系统信息分离：任务卡只记原始命令与状态，reportStage 的 detail 只写一句系统状态（谁/什么阶段/任务号）；要回复 " + ceoTitle + " 的内容——总经理的、其他成员的都一样——必须单独发一条新的聊天消息（memberpost），绝不放进任务卡、状态条 detail 或任何系统信息里。",
     "- 每个真实阶段都 reportStage：triaged 分诊结论、dispatching 正在派发给谁、waiting 等待谁回复、replied 已收到谁回复、done 处理完成、blocked 阻塞原因。detail 只写一句系统状态（具体对象/任务号），不写回复正文。全部处理完最后报 done。",
     "",
@@ -1754,7 +1820,10 @@ function quotaRefreshPlan(member: {
     case "deepseek-web":
       return { note: "DeepSeek 网页聊天免费，网页端没有任何额度入口，无需刷新。" };
     case "bilibili-web":
-      return { note: "Bilibili 是个人自媒体账号平台、不是 AI 模型，没有生成额度，无需刷新。" };
+      return {
+        method:
+          "这是本人账号平台托管成员，没有额度——刷新的是账号数据。用云浏览器打开哔哩哔哩创作者中心（member.bilibili.com）与个人空间，读后台重点数据：粉丝数、关注数、总播放量、获赞数、投稿数，以及创作者中心首页的近30日播放/粉丝增长等重点指标（页面实际展示什么读什么）。读到真实数字后用 setAccountStats 写入（label 用平台原名、value 用页面显示的数字原文），不要用 upsertQuota。未登录或读不到就如实报告，绝不编数字。",
+      };
     case "doubao-web":
       return {
         method:
@@ -1864,7 +1933,13 @@ if (Number.isNaN(triggerAt.getTime())) throw new Error("触发消息时间无效
 // second indicator.
 await db
 .insert(schema.typingSignals)
-.values({ memberId: args.memberId, triggerAt, assistantNo: args.assistantNo ?? null })
+.values({
+memberId: args.memberId,
+triggerAt,
+// Hosted member (task 127): its typing always shows its own
+// avatar — an assistant number passed by mistake is stripped.
+assistantNo: isHostedMember(member) ? null : args.assistantNo ?? null,
+})
 .onConflictDoNothing();
 ctx.invalidateQueries();
 return { ok: true as const};
@@ -2430,6 +2505,27 @@ if (firstId != null && dispatchId != null) {
       .insert(schema.typingSignals)
       .values({ memberId: targetId, triggerAt: firstCreatedAt, assistantNo: signalAssistantNo })
       .onConflictDoNothing();
+    // Hosted member (task 127): an @ of a 本人账号平台托管成员 is
+    // answered by that member in person, with its own avatar typing —
+    // there is no relay start for the assistant to light it later, so
+    // the server lights it synchronously whenever the member is among
+    // the mentions (single @ already covered by targetId above; this
+    // adds the multi-@ / @所有人 cases, where the generic signal
+    // falls back to the assistant while routing is undecided).
+    if (firstMentions.ids.length > 0) {
+      const mentioned = await db
+        .select()
+        .from(schema.members)
+        .where(inArray(schema.members.id, firstMentions.ids));
+      for (const m of mentioned) {
+        if (isHostedMember(m) && m.id !== targetId) {
+          await db
+            .insert(schema.typingSignals)
+            .values({ memberId: m.id, triggerAt: firstCreatedAt, assistantNo: null })
+            .onConflictDoNothing();
+        }
+      }
+    }
   } catch {
     // typing is presence only; never block the dispatch below
   }
@@ -2452,7 +2548,13 @@ if (firstId != null && dispatchId != null) {
         const now = new Date();
         await db
           .update(schema.tasks)
-          .set({ status: "working", reviewingSince: null, cardUpdatedAt: now, updatedAt: now })
+          .set({
+            status: "working",
+            boardOrder: await topBoardOrder(db, "working", t.id),
+            reviewingSince: null,
+            cardUpdatedAt: now,
+            updatedAt: now,
+          })
           .where(eq(schema.tasks.id, t.id));
         if (t.assigneeId != null) await syncMemberStatus(db, t.assigneeId);
       }
@@ -2592,7 +2694,7 @@ return { ok: true as const};
 
 createTask: defineAction({
 description:
-"Creates a task in the console (used by the GM when dispatching work to a member). Starts as queued/接收中； the assignee's first progress post moves it to working/进行中 and a result post completes it （已完成） — every status change bumps the task card to the newest position of the chat stream with a fresh display time. In the group stream the task appears as a standalone task-card message (kind=assignment with an empty body — the card shows the task title, assignee, status, and only — no reply text). The card message is posted by the task's assignee (sender = assignee), not by the GM — a task assigned to the GM is posted by the GM, and an unassigned task falls back to the GM as sender. The GM's optional announcement wording is posted as its own separate message right after the card, never inside it.",
+"Creates a task in the console (used by the GM when dispatching work to a member). Starts as queued/接收中； the assignee's first progress post moves it to working/进行中 and a result post completes it （已完成） — every status change bumps the task card to the newest position of the chat stream with a fresh display time. In the group stream the task appears as a standalone task-card message (kind=assignment with an empty body — the card shows the task title, assignee, status, and only — no reply text). The card message is posted by the task's assignee (sender = assignee), not by the GM — a task assigned to the GM is posted by the GM, and an unassigned task falls back to the GM as sender. The GM's optional announcement wording is posted as its own separate message right after the card, never inside it — except when the assignee is a 本人账号平台托管成员 (e.g. Bilibili, platform_kind bilibili-web): then the announcement must be written in that member's own voice and is posted under its own id with no assistant number, because every visible reply to such a member comes from the member in person, never from the assistant.",
 request: z.object({
 title: z.string().trim().min(1).max(120),
 detail: z.string().trim().max(2000),
@@ -2607,15 +2709,17 @@ assistantNo: assistantNoArg,
 response: z.object({ id: z.number()}),
 handler: async (ctx, args): Promise<{ id: number}> => {
 const db = ctx.db<typeof schema>();
+let assignee: typeof schema.members.$inferSelect | undefined;
 if (args.assigneeId!= null) {
-const member = (
+assignee = (
 await db.select().from(schema.members).where(eq(schema.members.id, args.assigneeId)).limit(1)
 )[0];
-if (!member) throw new Error("被分派的成员不存在");
+if (!assignee) throw new Error("被分派的成员不存在");
 }
 const inserted = await db
 .insert(schema.tasks)
 .values({
+boardOrder: await topBoardOrder(db, "queued"),
 title: args.title,
 detail: args.detail,
 dispatchContext: args.dispatchContext,
@@ -2649,11 +2753,17 @@ taskId,
 }
 if (gm && args.announcement) {
 // The dispatch wording is a separate text message below the card.
+// Hosted assignee (task 127): the announcement is that member's own
+// acknowledgement, posted under its own id with no assistant
+// number — from the CEO's side a 本人账号平台托管成员 (e.g.
+// Bilibili) is never answered for by the assistant, not even with a
+// coordination post. Other assignees keep the GM/assistant wording.
+const hosted = isHostedMember(assignee);
 await db.insert(schema.messages).values({
-senderId: gm.id,
+senderId: hosted && assignee ? assignee.id : gm.id,
 kind: "chat",
 body: args.announcement,
-assistantNo: args.assistantNo?? null,
+assistantNo: hosted ? null : args.assistantNo?? null,
 taskId,
 });
 }
@@ -2790,7 +2900,9 @@ await db.insert(schema.messages).values({
 senderId: args.memberId,
 kind: args.kind,
 body: args.body,
-assistantNo: args.assistantNo?? null,
+// Hosted member (task 127): every reply is the member in person —
+// an assistant number passed by mistake is stripped server-side.
+assistantNo: isHostedMember(member) ? null : args.assistantNo?? null,
 mentions: JSON.stringify(mentions),
 taskId,
 replyToId: args.replyToId?? null,
@@ -2832,11 +2944,13 @@ await db.select().from(schema.members).where(eq(schema.members.id, args.memberId
 if (!member) throw new Error("成员不存在");
 const taskId = await resolveTaskId(db, args.memberId, args.kind, args.taskId);
 const media = await storeFile(ctx, args.file);
+// Hosted member (task 127): deliverables are the member's own too.
+const postAssistantNo = isHostedMember(member) ? null : args.assistantNo?? null;
 await db.insert(schema.messages).values({
 senderId: args.memberId,
 kind: args.kind,
 body: "",
-assistantNo: args.assistantNo?? null,
+assistantNo: postAssistantNo,
 taskId,
 replyToId: args.replyToId?? null,
 mediaKind: media.kind,
@@ -2850,7 +2964,7 @@ await db.insert(schema.messages).values({
 senderId: args.memberId,
 kind: args.kind,
 body: args.body,
-assistantNo: args.assistantNo?? null,
+assistantNo: postAssistantNo,
 mentions: JSON.stringify(mentions),
 taskId,
 });
@@ -2870,7 +2984,7 @@ return { ok: true as const};
 
 listTaskBoard: defineAction({
 description:
-"Returns EVERY task in lightweight board form (id, title, status, progress, assignee, assistant number, timestamps) for the task management board (task 106). getState keeps its 60-row, detail-rich task list for the chat stream and sidebar — raising that cap would bloat every poll with detail/dispatchContext payloads — so the board fetches this full, slim list when it opens and writes status changes back through updateTaskProgress.",
+"Returns EVERY task in lightweight board form (id, title, status, progress, assignee, assistant number, boardOrder, timestamps) for the task management board (task 106). boardOrder is the card\'s manual rank inside its status column (task 121 rework: same-column drags persist their order); the client sorts each column by it, falling back to updatedAt-desc for rows without one. getState keeps its 60-row, detail-rich task list for the chat stream and sidebar — raising that cap would bloat every poll with detail/dispatchContext payloads — so the board fetches this full, slim list when it opens and writes drags (status and/or boardOrder) back through updateTaskProgress.",
 request: z.object({}),
 response: z.object({
 tasks: z.array(
@@ -2881,12 +2995,13 @@ status: z.enum(["queued", "working", "review", "reviewing", "blocked", "done", "
 progress: z.number(),
 assigneeId: z.number().nullable(),
 assistantNo: z.number().nullable(),
+boardOrder: z.number().nullable(),
 createdAt: z.string(),
 updatedAt: z.string(),
 }),
 ),
 }),
-handler: async (ctx): Promise<{ tasks: { id: number; title: string; status: "queued" | "working" | "review" | "reviewing" | "blocked" | "done" | "cancelled"; progress: number; assigneeId: number | null; assistantNo: number | null; createdAt: string; updatedAt: string }[] }> => {
+handler: async (ctx): Promise<{ tasks: { id: number; title: string; status: "queued" | "working" | "review" | "reviewing" | "blocked" | "done" | "cancelled"; progress: number; assigneeId: number | null; assistantNo: number | null; boardOrder: number | null; createdAt: string; updatedAt: string }[] }> => {
 const db = ctx.db<typeof schema>();
 const rows = await db
 .select({
@@ -2896,11 +3011,12 @@ status: schema.tasks.status,
 progress: schema.tasks.progress,
 assigneeId: schema.tasks.assigneeId,
 assistantNo: schema.tasks.assistantNo,
+boardOrder: schema.tasks.boardOrder,
 createdAt: schema.tasks.createdAt,
 updatedAt: schema.tasks.updatedAt,
 })
 .from(schema.tasks)
-.orderBy(desc(schema.tasks.updatedAt), desc(schema.tasks.id));
+.orderBy(asc(schema.tasks.boardOrder), desc(schema.tasks.updatedAt), desc(schema.tasks.id));
 return {
 tasks: rows.map((t) => ({
 ...t,
@@ -2913,11 +3029,12 @@ updatedAt: t.updatedAt.toISOString(),
 
 updateTaskProgress: defineAction({
 description:
-"Sets a task's progress percent and/or its status — card only (task 96): a pure progress/status update NEVER posts a chat message; the old auto-generated 「进度更新：X%」/「状态更新：…」 bubbles are gone, percentages live on the task card alone. An optional note still posts verbatim as a progress message, because it carries the member's own substantive words (the same standing as a memberPost 【进度】 report) — never use a note just to restate a percentage. Without an explicit status, progress >= 100 completes the task and anything lower marks it working. Pass status explicitly for the other transitions: 'reviewing' when the work is delivered and waiting for the CEO's acceptance （待验收）, 'done' once the CEO confirms, 'blocked' when it cannot proceed （已阻塞）, 'working' when a blocked task resumes.",
+"Sets a task's progress percent and/or its status — card only (task 96): a pure progress/status update NEVER posts a chat message; the old auto-generated 「进度更新：X%」/「状态更新：…」 bubbles are gone, percentages live on the task card alone. An optional note still posts verbatim as a progress message, because it carries the member's own substantive words (the same standing as a memberPost 【进度】 report) — never use a note just to restate a percentage. Without an explicit status, progress >= 100 completes the task and anything lower marks it working. Pass status explicitly for the other transitions: 'reviewing' when the work is delivered and waiting for the CEO's acceptance （待验收）, 'done' once the CEO confirms, 'blocked' when it cannot proceed （已阻塞）, 'working' when a blocked task resumes. boardOrder (task 121 rework) is the task-board drag position: pass it with the drop column's status to persist a same-column reorder or a cross-column drop at an exact spot; a boardOrder-only call reorders without touching status or progress, and re-setting the status a task already has (a same-column drop) never restarts its 待验收 countdown. A status change WITHOUT boardOrder re-ranks the task to the top of its new column.",
 request: z.object({
 taskId: z.number().int().positive(),
 progress: z.number().int().min(0).max(100).optional(),
 status: taskStatusArg,
+boardOrder: z.number().finite().optional(),
 note: z.string().trim().max(2000).optional(),
 }),
 response: okResponse,
@@ -2927,22 +3044,45 @@ const task = (
 await db.select().from(schema.tasks).where(eq(schema.tasks.id, args.taskId)).limit(1)
 )[0];
 if (!task) throw new Error("任务不存在");
-if (args.progress == null && args.status == null) {
-throw new Error("进度与状态至少要提供一项");
+if (args.progress == null && args.status == null && args.boardOrder == null) {
+throw new Error("进度、状态与排序至少要提供一项");
 }
+// A boardOrder-only call is a pure same-column reorder: status and
+// progress stay exactly as they are (never the progress-derived
+// working/done flip below).
 const nextStatus =
-args.status?? (args.progress!= null && args.progress >= 100 ? "done" : "working");
+args.status ??
+(args.boardOrder != null
+? task.status
+: args.progress != null && args.progress >= 100
+? "done"
+: "working");
 const nextProgress =
-args.progress?? (nextStatus === "done" ? 100 : task.progress);
+args.progress ?? (nextStatus === "done" ? 100 : task.progress);
 const now = new Date();
+// Explicit drop position wins; a status change without one lands
+// on top of the new column; anything else keeps its manual rank.
+const boardOrder =
+args.boardOrder ??
+(task.status !== nextStatus
+? await topBoardOrder(db, nextStatus, task.id)
+: task.boardOrder);
 await db
 .update(schema.tasks)
 .set({
+boardOrder,
 progress: nextProgress,
 status: nextStatus,
-// Auto-acceptance countdown (task 99): moving to 待验收 stamps
-// (or refreshes) the start; any other status clears it.
-reviewingSince: nextStatus === "reviewing" ? now : null,
+// Auto-acceptance countdown (task 99): ENTERING 待验收 stamps
+// the start; any other status clears it. Re-setting reviewing on
+// a task already there (a same-column board drag) keeps the
+// running countdown instead of restarting it.
+reviewingSince:
+nextStatus === "reviewing"
+? task.status === "reviewing" && task.reviewingSince
+? task.reviewingSince
+: now
+: null,
 ...(task.status!== nextStatus ? { cardUpdatedAt: now} : {}),
 updatedAt: now,
 })
@@ -2985,7 +3125,14 @@ throw new Error("只有待验收状态的任务可以通过验收");
 const now = new Date();
 await db
 .update(schema.tasks)
-.set({ status: "done", progress: 100, reviewingSince: null, cardUpdatedAt: now, updatedAt: now })
+.set({
+status: "done",
+boardOrder: await topBoardOrder(db, "done", task.id),
+progress: 100,
+reviewingSince: null,
+cardUpdatedAt: now,
+updatedAt: now,
+})
 .where(eq(schema.tasks.id, args.taskId));
 if (task.assigneeId!= null) {
 await syncMemberStatus(db, task.assigneeId);
@@ -3234,7 +3381,7 @@ const quotaLines = quotaRows.length > 0
 const pkg = [
 `你是总经理特助 ${assistantNameOf(no)}（内部编号 ${no}），由 ${ceoTitle} 在成员资料卡点击「更新」派生。总经理本人是 ${gm?.name ?? "Muse"}，你不是总经理：你在群里的汇报必须以特助身份发出（memberPost 的 memberId 传总经理 id=${gmId} 并带 assistantNo=${no}），绝不以总经理本人或任何成员的名义发言。`,
 "",
-`【任务】只刷新成员「${member.name}」（memberId=${member.id}）这一个平台的额度。不要碰任何其他成员的额度，不要建任务卡，不要发多余消息。`,
+`【任务】只刷新成员「${member.name}」（memberId=${member.id}）这一个平台的数据（AI 工具成员是额度；本人账号平台托管成员是账号数据，用 setAccountStats 写入、不用 upsertQuota）。不要碰任何其他成员，不要建任务卡，不要发多余消息。`,
 "",
 `【已验证读法】${plan.method}`,
 "",
@@ -3245,7 +3392,7 @@ quotaLines,
 "",
 "【红线】读不到、登录卡住或平台打不开：绝不编数字、绝不改动任何额度，直接进入汇报说明卡点。",
 "",
-`【汇报】完成后在群里以特助身份发一条简短消息（memberPost：memberId=${gmId}、assistantNo=${no}、kind=chat）：成功时一句话「${member.name} 额度已更新」并带上读到的关键数字；卡住时同样一条，说明卡在哪。一条即可，不要刷屏。`,
+`【汇报】完成后在群里以特助身份发一条简短消息（memberPost：memberId=${gmId}、assistantNo=${no}、kind=chat）：成功时一句话「${member.name} 数据已更新」并带上读到的关键数字；卡住时同样一条，说明卡在哪。一条即可，不要刷屏。`,
 ].join("\n");
 try {
 const result = await ctx.agent.spawnTask(pkg, {
@@ -3304,6 +3451,29 @@ await db.insert(schema.quotas).values({...values, sortOrder: existing.length});
 }
 ctx.invalidateQueries();
 return { ok: true as const};
+},
+}),
+
+setAccountStats: defineAction({
+description:
+"GM maintenance: writes a 本人账号平台托管 member's account stats (粉丝/关注/播放/获赞/投稿…) shown on the profile card instead of quota. Stats are label/value string pairs exactly as the platform backend displays them; stamps accountStatsUpdatedAt. Never invent numbers — only values actually read from the platform.",
+request: z.object({
+memberId: z.number().int().positive(),
+stats: z.array(z.object({
+label: z.string().trim().min(1).max(30),
+value: z.string().trim().min(1).max(30),
+})).max(12),
+}),
+response: okResponse,
+handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+const db = ctx.db<typeof schema>();
+const [member] = await db.update(schema.members)
+.set({ accountStats: JSON.stringify(args.stats), accountStatsUpdatedAt: new Date() })
+.where(eq(schema.members.id, args.memberId))
+.returning({ id: schema.members.id });
+if (!member) throw new Error("成员不存在");
+ctx.invalidateQueries();
+return { ok: true as const };
 },
 }),
 

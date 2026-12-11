@@ -204,6 +204,34 @@
       "when": 1796934617645,
       "tag": "0029_append_no_reply_command_to_stored_command_set_fix",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1796951098471,
+      "tag": "0030_member_account_stats",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1796953133594,
+      "tag": "0031_task_board_order",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1796953607093,
+      "tag": "0032_append_hosted_member_reply_rule_to_discipline",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1796954130022,
+      "tag": "0033_hosted_member_mention_only_real_at",
+      "breakpoints": true
     }
   ]
 }
