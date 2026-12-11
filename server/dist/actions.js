@@ -6388,9 +6388,135 @@ var settings = sqliteTable("settings", {
 var ASSISTANT_AVATAR_MIME = "image/webp";
 var ASSISTANT_AVATAR_BASE64 = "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";
 
+// src/memberImages.ts
+var MEMBER_IMAGE_SPECS = {
+  avatar: {
+    width: 160,
+    height: 160,
+    displayWidth: 80,
+    displayHeight: 80,
+    quality: 82,
+    focusX: 0.5,
+    focusY: 0.5
+  },
+  cover: {
+    width: 1024,
+    height: 416,
+    displayWidth: 512,
+    displayHeight: 208,
+    quality: 82,
+    focusX: 0.5,
+    focusY: 0.3
+  }
+};
+function memberImageBlobKey(kind, owner, mimeType) {
+  const ext = mimeType === "image/webp" ? "webp" : mimeType === "image/png" ? "png" : mimeType === "image/jpeg" ? "jpg" : "img";
+  const folder = kind === "avatar" ? "avatars" : "covers";
+  return `${folder}/${owner}-${Date.now()}.${ext}`;
+}
+function imageDimensions(bytes) {
+  const u16le = (o) => (bytes[o] ?? 0) | (bytes[o + 1] ?? 0) << 8;
+  const u24le = (o) => (bytes[o] ?? 0) | (bytes[o + 1] ?? 0) << 8 | (bytes[o + 2] ?? 0) << 16;
+  const u32be = (o) => (bytes[o] ?? 0) << 24 | (bytes[o + 1] ?? 0) << 16 | (bytes[o + 2] ?? 0) << 8 | (bytes[o + 3] ?? 0);
+  const tag = (o, n) => String.fromCharCode(...bytes.subarray(o, o + n));
+  if (bytes.length >= 24 && tag(1, 3) === "PNG") {
+    return { width: u32be(16), height: u32be(20), format: "png" };
+  }
+  if (bytes.length >= 30 && tag(0, 4) === "RIFF" && tag(8, 4) === "WEBP") {
+    const chunk = tag(12, 4);
+    if (chunk === "VP8X") {
+      return { width: u24le(24) + 1, height: u24le(27) + 1, format: "webp" };
+    }
+    if (chunk === "VP8L") {
+      const b0 = bytes[21] ?? 0;
+      const b1 = bytes[22] ?? 0;
+      const b2 = bytes[23] ?? 0;
+      const b3 = bytes[24] ?? 0;
+      const width = 1 + ((b1 & 63) << 8 | b0);
+      const height = 1 + ((b3 & 15) << 10 | b2 << 2 | (b1 & 192) >> 6);
+      return { width, height, format: "webp" };
+    }
+    if (chunk === "VP8 ") {
+      return {
+        width: u16le(26) & 16383,
+        height: u16le(28) & 16383,
+        format: "webp"
+      };
+    }
+    return null;
+  }
+  if (bytes.length >= 4 && bytes[0] === 255 && bytes[1] === 216) {
+    let o = 2;
+    while (o + 9 < bytes.length) {
+      if (bytes[o] !== 255)
+        break;
+      const marker = bytes[o + 1] ?? 0;
+      const len = (bytes[o + 2] ?? 0) << 8 | (bytes[o + 3] ?? 0);
+      if (marker >= 192 && marker <= 207 && marker !== 196 && marker !== 200 && marker !== 204) {
+        const height = (bytes[o + 5] ?? 0) << 8 | (bytes[o + 6] ?? 0);
+        const width = (bytes[o + 7] ?? 0) << 8 | (bytes[o + 8] ?? 0);
+        return { width, height, format: "jpeg" };
+      }
+      if (len < 2)
+        break;
+      o += 2 + len;
+    }
+    return null;
+  }
+  return null;
+}
+function validateMemberImage(kind, bytes, mimeType) {
+  const spec = MEMBER_IMAGE_SPECS[kind];
+  const label = kind === "avatar" ? "\u5934\u50CF" : "\u8D44\u6599\u5361\u80CC\u666F\u56FE";
+  if (!mimeType.startsWith("image/")) {
+    throw new Error(`${label}\u5FC5\u987B\u662F\u56FE\u7247\u6587\u4EF6`);
+  }
+  const dims = imageDimensions(bytes);
+  if (!dims) {
+    throw new Error(`${label}\u683C\u5F0F\u65E0\u6CD5\u8BC6\u522B\uFF1A\u8BF7\u5148\u7528 ops/set-member-image.py ${kind} <\u56FE\u7247> \u5904\u7406\u6210 ${spec.width}x${spec.height} WebP \u518D\u8BBE\u7F6E`);
+  }
+  if (dims.width !== spec.width || dims.height !== spec.height) {
+    throw new Error(`${label}\u5C3A\u5BF8\u987B\u4E3A ${spec.width}x${spec.height}\uFF08\u5F53\u524D ${dims.width}x${dims.height}\uFF09\uFF1A\u8BF7\u5148\u7528 ops/set-member-image.py ${kind} <\u56FE\u7247> \u81EA\u52A8\u88C1\u5207\u7F29\u653E\u538B\u7F29\u518D\u8BBE\u7F6E\uFF0C\u4E0D\u8981\u76F4\u63A5\u4F20\u539F\u56FE`);
+  }
+  if (dims.format !== "webp" && dims.format !== "png" && dims.format !== "jpeg") {
+    throw new Error(`${label}\u987B\u4E3A WebP \u683C\u5F0F\uFF08\u5F53\u524D ${dims.format}\uFF09`);
+  }
+}
+
+// src/version.ts
+var APP_VERSION = "0.1.1211-1";
+var APP_REPO = "Lnta-Li/musekong-zhi-tai";
+var VERSION_RE = /^(\d+)\.(\d+)\.(\d{3,4})-(\d+)$/;
+function parseAppVersion(v) {
+  const m = VERSION_RE.exec(v.trim());
+  if (!m)
+    return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    date: Number(m[3]),
+    build: Number(m[4])
+  };
+}
+function compareAppVersions(a, b) {
+  const pa = parseAppVersion(a);
+  const pb = parseAppVersion(b);
+  if (!pa && !pb)
+    return 0;
+  if (!pa)
+    return -1;
+  if (!pb)
+    return 1;
+  for (const key of ["major", "minor", "date", "build"]) {
+    if (pa[key] !== pb[key])
+      return pa[key] < pb[key] ? -1 : 1;
+  }
+  return 0;
+}
+
 // src/actions.ts
 var assistantNoArg = number2().int().positive().max(1e5).optional();
-var platformKindArg = _enum(["gemini-web", "deepseek-web", "doubao-web", "fal-web", "minimax-api", "codex-cli", "bilibili-web", "custom", "none"]).nullable().optional();
+var platformKindArg = _enum(["gemini-web", "chatgpt-web", "deepseek-web", "doubao-web", "fal-web", "minimax-api", "codex-cli", "bilibili-web", "custom", "none"]).nullable().optional();
 var HOSTED_PLATFORM_KINDS = new Set(["bilibili-web"]);
 function isHostedMember(m) {
   return m?.platformKind != null && HOSTED_PLATFORM_KINDS.has(m.platformKind);
@@ -7200,6 +7326,13 @@ async function storeFile(ctx, file) {
   await ctx.blobs.put(blobKey, bytes, { contentType: file.mimeType });
   return { blobKey, kind };
 }
+async function storeMemberImage(ctx, kind, owner, file) {
+  const bytes = Buffer.from(file.dataBase64, "base64");
+  validateMemberImage(kind, bytes, file.mimeType);
+  const blobKey = memberImageBlobKey(kind, owner, file.mimeType);
+  await ctx.blobs.put(blobKey, bytes, { contentType: file.mimeType });
+  return blobKey;
+}
 async function applyPostEffects(db, args) {
   if (args.taskId != null) {
     const derived = args.kind === "progress" ? "working" : args.kind === "result" ? "done" : args.kind === "blocked" ? "blocked" : null;
@@ -7276,6 +7409,8 @@ function platformRouteLine(m, ceoTitle, gmId) {
   switch (m.platformKind) {
     case "gemini-web":
       return `${head}\u4E91\u6D4F\u89C8\u5668\u6253\u5F00 ${url ?? "Gemini \u5E73\u53F0\u9996\u9875\uFF0C\u8FDB\u5165\u5176\u4E3B\u5BF9\u8BDD"} \u53D1\u9001\u3002\u672A\u767B\u5F55\u65F6\u7528\u6D4F\u89C8\u5668\u4FDD\u5B58\u7684\u767B\u5F55\u51ED\u636E\u767B\u5F55\u540E\u91CD\u8BD5\uFF1B\u9700\u8981\u624B\u673A\u9A8C\u8BC1\uFF08\u70B9\u6570\u5B57\u7B49\uFF09\u65F6\uFF0C\u4EE5 ${m.name} \u8EAB\u4EFD\u5728\u7FA4\u91CC\u5982\u5B9E\u56DE\u590D\u767B\u5F55\u72B6\u6001\u5DF2\u8FC7\u671F\u3001\u9700\u8981 ${ceoTitle} \u6309\u5E73\u53F0\u63D0\u793A\u5B8C\u6210\u9A8C\u8BC1\uFF08\u628A\u5E73\u53F0\u63D0\u793A\u539F\u6587\u8F6C\u8FF0\uFF0C\u5982\u6253\u5F00\u9A8C\u8BC1\u5E94\u7528\u70B9\u300C\u662F\u300D\u518D\u70B9\u6570\u5B57 X\uFF09\uFF0C\u7136\u540E reportStage blocked \u5E76\u7ED3\u675F\u7B49\u5F85\uFF0C\u4E0D\u8981\u539F\u5730\u6B7B\u7B49\u2014\u2014${ceoTitle} \u9A8C\u8BC1\u540E\u7684\u56DE\u590D\u4F1A\u6D3E\u751F\u65B0\u4EE3\u7406\u63A5\u7EED\u3002`;
+    case "chatgpt-web":
+      return `${head}\u4E91\u6D4F\u89C8\u5668\u6253\u5F00 ${url ?? "ChatGPT \u5E73\u53F0\u9996\u9875\uFF08chatgpt.com\uFF09\uFF0C\u8FDB\u5165\u5176\u4E3B\u5BF9\u8BDD"} \u53D1\u9001\u3002\u4E0E Gemini \u7F51\u9875\u7AEF\u540C\u7C7B\uFF1A\u5904\u7406\u804A\u5929\u4E0E\u56FE\u7247\u751F\u6210\uFF0C\u6CA1\u6709\u89C6\u9891\u751F\u6210\u80FD\u529B\uFF0C\u89C6\u9891\u7C7B\u4EFB\u52A1\u4E0D\u8981\u6D3E\u7ED9\u4ED6\u3002\u672A\u767B\u5F55\u65F6\u7528\u6D4F\u89C8\u5668\u4FDD\u5B58\u7684\u767B\u5F55\u51ED\u636E\u767B\u5F55\u540E\u91CD\u8BD5\uFF1B\u9700\u8981\u624B\u673A/\u90AE\u7BB1\u9A8C\u8BC1\u7B49\u4E3B\u4EBA\u672C\u4EBA\u5B8C\u6210\u7684\u6B65\u9AA4\u65F6\uFF0C\u4EE5 ${m.name} \u8EAB\u4EFD\u5728\u7FA4\u91CC\u5982\u5B9E\u56DE\u590D\u767B\u5F55\u72B6\u6001\u4E0E\u5E73\u53F0\u63D0\u793A\u539F\u6587\uFF0C\u8BF7 ${ceoTitle} \u5B8C\u6210\u9A8C\u8BC1\uFF0C\u7136\u540E reportStage blocked \u5E76\u7ED3\u675F\u7B49\u5F85\uFF0C\u4E0D\u8981\u539F\u5730\u6B7B\u7B49\u2014\u2014${ceoTitle} \u9A8C\u8BC1\u540E\u7684\u56DE\u590D\u4F1A\u6D3E\u751F\u65B0\u4EE3\u7406\u63A5\u7EED\u3002\u6CE8\uFF1A\u4ED6\u4E0E Codex CLI \u662F\u540C\u4E00\u4EA7\u54C1\uFF08ChatGPT \u8D26\u53F7\uFF09\u7684\u4E24\u4E2A\u5E73\u53F0\uFF0C\u7F51\u9875\u7AEF\u7BA1\u804A\u5929\u751F\u56FE\u3001CLI \u4E13\u6CE8\u4EE3\u7801\uFF0C\u5206\u5DE5\u4E0D\u8981\u6DF7\u3002`;
     case "deepseek-web":
       return `${head}\u4E91\u6D4F\u89C8\u5668\u6253\u5F00 ${url ?? "DeepSeek \u5E73\u53F0\u9996\u9875\uFF0C\u8FDB\u5165\u5176\u4E3B\u5BF9\u8BDD"} \u53D1\u9001\u3002\u672A\u767B\u5F55\u7528\u4FDD\u5B58\u7684\u767B\u5F55\u51ED\u636E\u767B\u5F55\uFF1B\u8D70\u4E0D\u901A\u4EE5 ${m.name} \u8EAB\u4EFD\u5982\u5B9E\u56DE\u590D\u5E76 blocked\u3002`;
     case "doubao-web":
@@ -7479,11 +7614,15 @@ function quotaRefreshPlan(member) {
     return { note: "\u603B\u7ECF\u7406\u7684\u989D\u5EA6\u662F\u8BA2\u9605\u5236\u3001\u6CA1\u6709\u53EF\u5728\u7EBF\u8BFB\u53D6\u7684\u6570\u5B57\uFF0C\u6309\u8D26\u672C\u7EF4\u62A4\uFF0C\u65E0\u9700\u5237\u65B0\u3002" };
   }
   const name = member.name.toLowerCase();
-  const kind = member.platformKind ?? (name.includes("gemini") ? "gemini-web" : name.includes("fal") ? "fal-web" : name.includes("minimax") ? "minimax-api" : name.includes("codex") || name.includes("chatgpt") ? "codex-cli" : name.includes("deepseek") ? "deepseek-web" : member.name.includes("\u8C46\u5305") || name.includes("doubao") ? "doubao-web" : null);
+  const kind = member.platformKind ?? (name.includes("gemini") ? "gemini-web" : name.includes("chatgpt") ? "chatgpt-web" : name.includes("fal") ? "fal-web" : name.includes("minimax") ? "minimax-api" : name.includes("codex") ? "codex-cli" : name.includes("deepseek") ? "deepseek-web" : member.name.includes("\u8C46\u5305") || name.includes("doubao") ? "doubao-web" : null);
   switch (kind) {
     case "gemini-web":
       return {
         method: "\u4E91\u6D4F\u89C8\u5668\u6253\u5F00 gemini.google.com/usage\uFF08\u5DE6\u4E0B\u89D2\u9F7F\u8F6E\u8BBE\u7F6E \u2192 \u7528\u91CF\u9650\u989D\uFF09\uFF0C\u8BFB 5 \u5C0F\u65F6\u7A97\u53E3\u4E0E\u6BCF\u5468\u9650\u989D\u5404\u81EA\u7684\u5DF2\u7528\u767E\u5206\u6BD4\u4E0E\u91CD\u7F6E\u65F6\u95F4\u3002\u767B\u5F55\u8FC7\u671F\u65F6\u7528\u6D4F\u89C8\u5668\u4FDD\u5B58\u7684\u767B\u5F55\u51ED\u636E\u91CD\u65B0\u767B\u5F55\u540E\u91CD\u8BD5\uFF1B\u9047\u5230\u624B\u673A\u9A8C\u8BC1\uFF08\u70B9\u6570\u5B57\u7B49\uFF09\u5C31\u505C\u4E0B\uFF0C\u5982\u5B9E\u62A5\u544A\u5361\u5728\u767B\u5F55\u9A8C\u8BC1\uFF0C\u7EDD\u4E0D\u7F16\u6570\u5B57\u3002"
+      };
+    case "chatgpt-web":
+      return {
+        method: "\u4E91\u6D4F\u89C8\u5668\u6253\u5F00 chatgpt.com\uFF0C\u70B9\u5934\u50CF \u2192 \u8BBE\u7F6E\uFF0C\u67E5\u770B\u8BA2\u9605\u72B6\u6001\u4E0E\u9875\u9762\u5B9E\u9645\u5C55\u793A\u7684\u7528\u91CF/\u9650\u989D\u4FE1\u606F\uFF08ChatGPT \u7F51\u9875\u7AEF\u6CA1\u6709 Gemini \u90A3\u79CD\u767E\u5206\u6BD4\u7528\u91CF\u9875\uFF0C\u9875\u9762\u5C55\u793A\u4EC0\u4E48\u8BFB\u4EC0\u4E48\uFF09\u3002\u767B\u5F55\u8FC7\u671F\u65F6\u7528\u6D4F\u89C8\u5668\u4FDD\u5B58\u7684\u767B\u5F55\u51ED\u636E\u91CD\u65B0\u767B\u5F55\u540E\u91CD\u8BD5\uFF1B\u8BFB\u4E0D\u5230\u660E\u786E\u6570\u5B57\u5C31\u5982\u5B9E\u62A5\u544A\u3001\u4E0D\u8981\u7F16\u6570\u5B57\uFF0C\u989D\u5EA6\u6309\u8D26\u672C\u7EF4\u62A4\u3002\u6CE8\uFF1A\u4E0E Codex CLI \u5171\u7528\u540C\u4E00 ChatGPT \u8D26\u53F7\uFF0CCLI \u7684 rate_limits \u7A97\u53E3\u5728 Codex CLI \u6210\u5458\u5361\u4E0A\u8BFB\uFF0C\u4E0D\u8981\u91CD\u590D\u8BB0\u5230\u8FD9\u91CC\u3002"
       };
     case "fal-web":
       return {
@@ -7746,19 +7885,46 @@ var Actions = {
       return { ok: true };
     }
   }),
+  requestUpdate: defineAction({
+    description: "CEO clicked the sidebar version capsule's blue \u66F4\u65B0 button after the client detected a newer version in the GitHub repo (Lnta-Li/musekong-zhi-tai main). Writes a pending escalation \u2014 the same wake channel escalateToGm uses \u2014 so the GM himself is woken to git pull the repo, build/publish the new version, report in the group and resolve the escalation. The app itself never pulls or builds. Idempotent per remote version: a second click while an update escalation for that version is still pending writes nothing. Refuses when the claimed remote version is not actually newer than the running APP_VERSION.",
+    request: object({ remoteVersion: string2().trim().min(1).max(40) }),
+    response: object({ ok: literal(true), alreadyPending: boolean2() }),
+    handler: async (ctx, args) => {
+      if (!parseAppVersion(args.remoteVersion))
+        throw new Error("\u7248\u672C\u53F7\u683C\u5F0F\u4E0D\u6B63\u786E");
+      if (compareAppVersions(args.remoteVersion, APP_VERSION) <= 0) {
+        throw new Error("\u8FDC\u7AEF\u7248\u672C\u4E0D\u6BD4\u5F53\u524D\u7248\u672C\u65B0\uFF0C\u65E0\u9700\u66F4\u65B0");
+      }
+      const db = ctx.db();
+      const marker = `\u3010\u5E94\u7528\u66F4\u65B0\u3011${APP_VERSION} \u2192 ${args.remoteVersion}`;
+      const pending = await db.select({ id: escalations.id, detail: escalations.detail }).from(escalations).where(eq(escalations.status, "pending"));
+      if (pending.some((e) => e.detail.includes(marker))) {
+        return { ok: true, alreadyPending: true };
+      }
+      const detail = [
+        `${marker}`,
+        `CEO \u5728\u4FA7\u8FB9\u680F\u70B9\u51FB\u4E86\u300C\u66F4\u65B0\u300D\u6309\u94AE\uFF1AGitHub \u4ED3\u5E93 ${APP_REPO}\uFF08main \u5206\u652F\uFF09\u5DF2\u6709\u65B0\u7248\u672C ${args.remoteVersion}\uFF0C\u5F53\u524D\u8FD0\u884C\u7248\u672C ${APP_VERSION}\u3002`,
+        `\u8BF7\u603B\u7ECF\u7406\u672C\u4EBA\u6267\u884C\u66F4\u65B0\uFF1A1) \u5728\u5E94\u7528\u6E90\u7801\u76EE\u5F55 git pull \u62C9\u53D6\u4ED3\u5E93\u6700\u65B0\u4EE3\u7801\uFF08\u6CE8\u610F\u4FDD\u7559\u672C\u5730\u672A\u63D0\u4EA4\u6539\u52A8\uFF0C\u51B2\u7A81\u65F6\u5148\u6C47\u62A5 CEO \u518D\u5904\u7406\uFF09\uFF1B2) \u6784\u5EFA\u53D1\u5E03\u65B0\u7248\u672C\uFF1B3) \u5728\u7FA4\u91CC\u4EE5\u603B\u7ECF\u7406\u8EAB\u4EFD\u6C47\u62A5\u5DF2\u66F4\u65B0\u5230 ${args.remoteVersion} \u5E76\u8BF7 CEO \u9A8C\u6536\uFF1B4) resolveEscalation \u5173\u6389\u672C\u6761\u5347\u7EA7\u8BB0\u5F55\u3002`
+      ].join(`
+`);
+      await db.insert(escalations).values({
+        taskId: null,
+        messageId: 0,
+        assistantNo: 0,
+        detail,
+        status: "pending"
+      });
+      ctx.invalidateQueries();
+      return { ok: true, alreadyPending: false };
+    }
+  }),
   setAssistantAvatar: defineAction({
-    description: "Stores a new shared avatar image for all GM assistants (every numbered assistant uses this one image; only the number differs) and makes it effective immediately. Set from the console settings sheet by the CEO, or by the GM.",
+    description: "Stores a new shared avatar image for all GM assistants (every numbered assistant uses this one image; only the number differs) and makes it effective immediately. Set from the console settings sheet by the CEO, or by the GM. The file must already be processed to the member-image spec (160x160 WebP): the settings UI does this in-browser, the team runs ops/set-member-image.py avatar <image> first.",
     request: object({ file: fileArg }),
     response: okResponse,
     handler: async (ctx, args) => {
       const db = ctx.db();
-      if (!args.file.mimeType.startsWith("image/"))
-        throw new Error("\u5934\u50CF\u5FC5\u987B\u662F\u56FE\u7247\u6587\u4EF6");
-      const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
-      const blobKey = `avatars/assistant-${Date.now()}-${safeName}`;
-      await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
-        contentType: args.file.mimeType
-      });
+      const blobKey = await storeMemberImage(ctx, "avatar", "assistant", args.file);
       await setSetting(db, "assistant_avatar_blob_key", blobKey);
       ctx.invalidateQueries();
       return { ok: true };
@@ -7987,64 +8153,65 @@ var Actions = {
       return { ok: true, messageIds };
     }
   }),
+  setMemberImage: defineAction({
+    description: "The member-image module's unified store action (task 131): associates a processed avatar (160x160 WebP) or profile-card cover (1024x416 WebP) with any member \u2014 CEO, GM, or tool member \u2014 storing the bytes as an owned blob and writing members.avatar_blob_key / cover_blob_key, so team-configured images are database data, never hardcoded app assets. The file must already be processed to spec: run ops/set-member-image.py <avatar|cover> <image> first (it crops to the aspect ratio, resizes to the minimum needed size, and WebP-compresses automatically); raw unprocessed images are rejected with the remedy. A stored avatar takes display precedence over the member's bundled official-logo fallback (avatarKey).",
+    request: object({
+      memberId: number2().int().positive(),
+      kind: _enum(["avatar", "cover"]),
+      file: fileArg
+    }),
+    response: okResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      const member = (await db.select().from(members).where(eq(members.id, args.memberId)).limit(1))[0];
+      if (!member)
+        throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
+      const blobKey = await storeMemberImage(ctx, args.kind, `member-${member.id}`, args.file);
+      await db.update(members).set(args.kind === "avatar" ? { avatarBlobKey: blobKey } : { coverBlobKey: blobKey }).where(eq(members.id, member.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
   setCeoAvatar: defineAction({
-    description: "Stores the CEO's self-uploaded avatar image and makes it his group avatar immediately. Only the CEO member's avatar is changed; tool members use their platform's official logo asset instead.",
+    description: "Stores the CEO's self-uploaded avatar image and makes it his group avatar immediately. Only the CEO member's avatar is changed. The profile-card UI processes the upload to the member-image spec (160x160 WebP) in-browser before calling; equivalent to setMemberImage with kind=avatar for the CEO.",
     request: object({ file: fileArg }),
     response: okResponse,
     handler: async (ctx, args) => {
       const db = ctx.db();
-      if (!args.file.mimeType.startsWith("image/"))
-        throw new Error("\u5934\u50CF\u5FC5\u987B\u662F\u56FE\u7247\u6587\u4EF6");
       const ceo = (await db.select().from(members).where(eq(members.role, "ceo")).limit(1))[0];
       if (!ceo)
         throw new Error("\u7FA4\u6210\u5458\u6570\u636E\u4E0D\u5B8C\u6574\uFF1A\u7F3A\u5C11 CEO");
-      const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
-      const blobKey = `avatars/ceo-${Date.now()}-${safeName}`;
-      await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
-        contentType: args.file.mimeType
-      });
+      const blobKey = await storeMemberImage(ctx, "avatar", "ceo", args.file);
       await db.update(members).set({ avatarBlobKey: blobKey }).where(eq(members.id, ceo.id));
       ctx.invalidateQueries();
       return { ok: true };
     }
   }),
   setCeoCover: defineAction({
-    description: "Stores the CEO's self-uploaded profile cover image and shows it at the top of his profile card immediately. Only the CEO member's cover is changed; tool members' covers are GM-maintained via setMemberCover.",
+    description: "Stores the CEO's self-uploaded profile cover image and shows it at the top of his profile card immediately. Only the CEO member's cover is changed; other members' covers are GM-maintained via setMemberImage / setMemberCover. The profile-card UI processes the upload to the member-image spec (1024x416 WebP) in-browser before calling.",
     request: object({ file: fileArg }),
     response: okResponse,
     handler: async (ctx, args) => {
       const db = ctx.db();
-      if (!args.file.mimeType.startsWith("image/"))
-        throw new Error("\u80CC\u666F\u56FE\u5FC5\u987B\u662F\u56FE\u7247\u6587\u4EF6");
       const ceo = (await db.select().from(members).where(eq(members.role, "ceo")).limit(1))[0];
       if (!ceo)
         throw new Error("\u7FA4\u6210\u5458\u6570\u636E\u4E0D\u5B8C\u6574\uFF1A\u7F3A\u5C11 CEO");
-      const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
-      const blobKey = `covers/ceo-${Date.now()}-${safeName}`;
-      await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
-        contentType: args.file.mimeType
-      });
+      const blobKey = await storeMemberImage(ctx, "cover", "ceo", args.file);
       await db.update(members).set({ coverBlobKey: blobKey }).where(eq(members.id, ceo.id));
       ctx.invalidateQueries();
       return { ok: true };
     }
   }),
   setMemberCover: defineAction({
-    description: "Stores a member's profile cover (background poster) image; the profile card shows it immediately as a fixed-height banner whose bottom fades into the card. GM-maintained \u2014 typically set from a portrait the member generated of themselves. Clear it via updateMember with coverBlobKey: null.",
+    description: "Stores a member's profile cover (background poster) image; the profile card shows it immediately as a fixed-height banner whose bottom fades into the card. GM-maintained \u2014 typically set from a portrait the member generated of themselves, processed first with ops/set-member-image.py cover <image> (1024x416 WebP; raw images are rejected). Equivalent to setMemberImage with kind=cover. Clear it via updateMember with coverBlobKey: null.",
     request: object({ memberId: number2().int().positive(), file: fileArg }),
     response: okResponse,
     handler: async (ctx, args) => {
       const db = ctx.db();
-      if (!args.file.mimeType.startsWith("image/"))
-        throw new Error("\u80CC\u666F\u56FE\u5FC5\u987B\u662F\u56FE\u7247\u6587\u4EF6");
       const member = (await db.select().from(members).where(eq(members.id, args.memberId)).limit(1))[0];
       if (!member)
         throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
-      const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
-      const blobKey = `covers/member-${member.id}-${Date.now()}-${safeName}`;
-      await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
-        contentType: args.file.mimeType
-      });
+      const blobKey = await storeMemberImage(ctx, "cover", `member-${member.id}`, args.file);
       await db.update(members).set({ coverBlobKey: blobKey }).where(eq(members.id, member.id));
       ctx.invalidateQueries();
       return { ok: true };
@@ -8548,6 +8715,33 @@ ${body}`;
         patch.credentialNote = fields.credentialNote;
       if (Object.keys(patch).length > 0) {
         await db.update(members).set(patch).where(eq(members.id, id));
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  reorderMembers: defineAction({
+    description: "Persists the sidebar member order after a long-press drag reorder: orderedIds is the full roster in its new display order; each member's sort_order is rewritten to its index (getState already returns members ordered by sort_order, then id). Every member \u2014 CEO and GM included \u2014 can be reordered; this only changes display order, never roles. New members still append at the end (addMember sets sort_order to the roster count).",
+    request: object({
+      orderedIds: array(number2().int().positive()).min(1).max(200)
+    }),
+    response: okResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      const existing = await db.select({ id: members.id }).from(members);
+      const existingIds = new Set(existing.map((m) => m.id));
+      const seen = new Set;
+      for (const id of args.orderedIds) {
+        if (!existingIds.has(id))
+          throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
+        if (seen.has(id))
+          throw new Error("\u6210\u5458\u987A\u5E8F\u5305\u542B\u91CD\u590D\u9879");
+        seen.add(id);
+      }
+      if (seen.size !== existingIds.size)
+        throw new Error("\u6210\u5458\u987A\u5E8F\u4E0D\u5B8C\u6574");
+      for (let i = 0;i < args.orderedIds.length; i++) {
+        await db.update(members).set({ sortOrder: i }).where(eq(members.id, args.orderedIds[i]));
       }
       ctx.invalidateQueries();
       return { ok: true };

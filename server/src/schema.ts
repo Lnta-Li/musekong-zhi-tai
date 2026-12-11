@@ -27,13 +27,17 @@ export const members = sqliteTable("members", {
   // attached afterwards (a generated portrait only when the platform has
   // no official logo) and never blocks joining.
   avatarKey: text("avatar_key"),
-  // The CEO's self-uploaded avatar: bytes live in ctx.blobs under this key.
-  // Set only through the setCeoAvatar action from the CEO's profile card.
+  // Team-configured avatar (task 131 member-image module): bytes live in
+  // ctx.blobs under this key, processed to 160x160 WebP by
+  // ops/set-member-image.py (team) or the client canvas pipeline (CEO
+  // upload) and stored via setMemberImage / setCeoAvatar. Takes display
+  // precedence over the avatarKey logo fallback; configured images are
+  // database data, never hardcoded app assets.
   avatarBlobKey: text("avatar_blob_key"),
   // Profile-card cover (background poster): bytes live in ctx.blobs under
-  // this key. Set through the setMemberCover action (GM-maintained, e.g.
-  // from a member's own generated portrait); null renders the card's
-  // default gradient cover. Same fixed-height banner on every card.
+  // this key, processed to 1024x416 WebP the same way and stored via
+  // setMemberImage / setMemberCover / setCeoCover; null renders the
+  // card's default gradient cover. Same fixed-height banner on every card.
   coverBlobKey: text("cover_blob_key"),
   // Per-member profile detail that differs by how the member is actually
   // connected (API key recorded, browser login, subscription, …). Every
@@ -41,8 +45,9 @@ export const members = sqliteTable("members", {
   // member-specific part of their profile card.
   profileNote: text("profile_note").notNull().default(""),
   // How the member's platform is reached (open-install generalization):
-  // a kind tag — "gemini-web" / "deepseek-web" / "doubao-web" /
-  // "fal-web" / "minimax-api" / "codex-cli" / "custom" / "none" — that
+  // a kind tag — "gemini-web" / "chatgpt-web" / "deepseek-web" /
+  // "doubao-web" / "fal-web" / "minimax-api" / "codex-cli" /
+  // "bilibili-web" / "custom" / "none" — that
   // selects the generic route instructions the dispatch context package
   // generates for this member, plus the member's own conversation URL
   // on that platform (null = open the platform home and enter its main
@@ -69,6 +74,9 @@ export const members = sqliteTable("members", {
     .notNull()
     .default("none"),
   credentialNote: text("credential_note").notNull().default(""),
+  // Sidebar display order (long-press drag reorder, 2026-12-11):
+  // getState returns members by sort_order then id; reorderMembers
+  // rewrites it to the roster index, addMember appends at the count.
   sortOrder: integer("sort_order").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()

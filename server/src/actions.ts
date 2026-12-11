@@ -15,6 +15,12 @@ import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk"
 import { and, asc, desc, eq, gt, inArray, isNotNull, lte, max, ne, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { ASSISTANT_AVATAR_BASE64, ASSISTANT_AVATAR_MIME } from "./assistantAvatar";
+import {
+  memberImageBlobKey,
+  validateMemberImage,
+  type MemberImageKind,
+} from "./memberImages";
+import { APP_REPO, APP_VERSION, compareAppVersions, parseAppVersion } from "./version";
 
 // Optional assistant number accepted by every posting action: the
 // on-duty assistant spawned from a CEO message passes its own number
@@ -31,7 +37,7 @@ const assistantNoArg = z.number().int().positive().max(100_000).optional();
 // null kind on rows that predate the column) fall back to the generic
 // route — follow the member's employee card / profile note.
 const platformKindArg = z
-  .enum(["gemini-web", "deepseek-web", "doubao-web", "fal-web", "minimax-api", "codex-cli", "bilibili-web", "custom", "none"])
+  .enum(["gemini-web", "chatgpt-web", "deepseek-web", "doubao-web", "fal-web", "minimax-api", "codex-cli", "bilibili-web", "custom", "none"])
   .nullable()
   .optional();
 
@@ -1242,6 +1248,29 @@ await ctx.blobs.put(blobKey, bytes, { contentType: file.mimeType});
 return { blobKey, kind};
 }
 
+/**
+ * Member-image module entry point (task 131, see ./memberImages.ts):
+ * validate the processed image against the spec (avatar 160x160 /
+ * cover 1024x416 WebP — produced by ops/set-member-image.py for team
+ * configuration, or by the client's canvas pipeline for UI uploads),
+ * store the bytes as an owned blob, and return the blob key for the
+ * caller to associate with the member row / setting. Raw unprocessed
+ * images are rejected here, so no caller can bypass the pipeline and
+ * no configured image is ever hardcoded into the app.
+ */
+async function storeMemberImage(
+ctx: Ctx,
+kind: MemberImageKind,
+owner: string,
+file: z.infer<typeof fileArg>,
+): Promise<string> {
+const bytes = Buffer.from(file.dataBase64, "base64");
+validateMemberImage(kind, bytes, file.mimeType);
+const blobKey = memberImageBlobKey(kind, owner, file.mimeType);
+await ctx.blobs.put(blobKey, bytes, { contentType: file.mimeType});
+return blobKey;
+}
+
 /** Shared side effects for a member post: task progress / result transitions. */
 async function applyPostEffects(
 db: Db,
@@ -1454,6 +1483,8 @@ function platformRouteLine(m: MemberRouteRow, ceoTitle: string, gmId: number): s
   switch (m.platformKind) {
     case "gemini-web":
       return `${head}云浏览器打开 ${url ?? "Gemini 平台首页，进入其主对话"} 发送。未登录时用浏览器保存的登录凭据登录后重试；需要手机验证（点数字等）时，以 ${m.name} 身份在群里如实回复登录状态已过期、需要 ${ceoTitle} 按平台提示完成验证（把平台提示原文转述，如打开验证应用点「是」再点数字 X），然后 reportStage blocked 并结束等待，不要原地死等——${ceoTitle} 验证后的回复会派生新代理接续。`;
+    case "chatgpt-web":
+      return `${head}云浏览器打开 ${url ?? "ChatGPT 平台首页（chatgpt.com），进入其主对话"} 发送。与 Gemini 网页端同类：处理聊天与图片生成，没有视频生成能力，视频类任务不要派给他。未登录时用浏览器保存的登录凭据登录后重试；需要手机/邮箱验证等主人本人完成的步骤时，以 ${m.name} 身份在群里如实回复登录状态与平台提示原文，请 ${ceoTitle} 完成验证，然后 reportStage blocked 并结束等待，不要原地死等——${ceoTitle} 验证后的回复会派生新代理接续。注：他与 Codex CLI 是同一产品（ChatGPT 账号）的两个平台，网页端管聊天生图、CLI 专注代码，分工不要混。`;
     case "deepseek-web":
       return `${head}云浏览器打开 ${url ?? "DeepSeek 平台首页，进入其主对话"} 发送。未登录用保存的登录凭据登录；走不通以 ${m.name} 身份如实回复并 blocked。`;
     case "doubao-web":
@@ -1785,11 +1816,13 @@ function quotaRefreshPlan(member: {
     member.platformKind ??
     (name.includes("gemini")
       ? "gemini-web"
-      : name.includes("fal")
+      : name.includes("chatgpt")
+        ? "chatgpt-web"
+        : name.includes("fal")
         ? "fal-web"
         : name.includes("minimax")
           ? "minimax-api"
-          : name.includes("codex") || name.includes("chatgpt")
+          : name.includes("codex")
             ? "codex-cli"
             : name.includes("deepseek")
               ? "deepseek-web"
@@ -1801,6 +1834,11 @@ function quotaRefreshPlan(member: {
       return {
         method:
           "云浏览器打开 gemini.google.com/usage（左下角齿轮设置 → 用量限额），读 5 小时窗口与每周限额各自的已用百分比与重置时间。登录过期时用浏览器保存的登录凭据重新登录后重试；遇到手机验证（点数字等）就停下，如实报告卡在登录验证，绝不编数字。",
+      };
+    case "chatgpt-web":
+      return {
+        method:
+          "云浏览器打开 chatgpt.com，点头像 → 设置，查看订阅状态与页面实际展示的用量/限额信息（ChatGPT 网页端没有 Gemini 那种百分比用量页，页面展示什么读什么）。登录过期时用浏览器保存的登录凭据重新登录后重试；读不到明确数字就如实报告、不要编数字，额度按账本维护。注：与 Codex CLI 共用同一 ChatGPT 账号，CLI 的 rate_limits 窗口在 Codex CLI 成员卡上读，不要重复记到这里。",
       };
     case "fal-web":
       return {
@@ -2224,19 +2262,50 @@ return { ok: true as const };
 },
 }),
 
+requestUpdate: defineAction({
+description:
+"CEO clicked the sidebar version capsule's blue 更新 button after the client detected a newer version in the GitHub repo (Lnta-Li/musekong-zhi-tai main). Writes a pending escalation — the same wake channel escalateToGm uses — so the GM himself is woken to git pull the repo, build/publish the new version, report in the group and resolve the escalation. The app itself never pulls or builds. Idempotent per remote version: a second click while an update escalation for that version is still pending writes nothing. Refuses when the claimed remote version is not actually newer than the running APP_VERSION.",
+request: z.object({ remoteVersion: z.string().trim().min(1).max(40) }),
+response: z.object({ ok: z.literal(true), alreadyPending: z.boolean() }),
+handler: async (ctx, args): Promise<{ ok: true; alreadyPending: boolean }> => {
+if (!parseAppVersion(args.remoteVersion)) throw new Error("版本号格式不正确");
+if (compareAppVersions(args.remoteVersion, APP_VERSION) <= 0) {
+throw new Error("远端版本不比当前版本新，无需更新");
+}
+const db = ctx.db<typeof schema>();
+const marker = `【应用更新】${APP_VERSION} → ${args.remoteVersion}`;
+const pending = await db
+.select({ id: schema.escalations.id, detail: schema.escalations.detail })
+.from(schema.escalations)
+.where(eq(schema.escalations.status, "pending"));
+if (pending.some((e) => e.detail.includes(marker))) {
+return { ok: true as const, alreadyPending: true };
+}
+const detail = [
+`${marker}`,
+`CEO 在侧边栏点击了「更新」按钮：GitHub 仓库 ${APP_REPO}（main 分支）已有新版本 ${args.remoteVersion}，当前运行版本 ${APP_VERSION}。`,
+`请总经理本人执行更新：1) 在应用源码目录 git pull 拉取仓库最新代码（注意保留本地未提交改动，冲突时先汇报 CEO 再处理）；2) 构建发布新版本；3) 在群里以总经理身份汇报已更新到 ${args.remoteVersion} 并请 CEO 验收；4) resolveEscalation 关掉本条升级记录。`,
+].join("\n");
+await db.insert(schema.escalations).values({
+taskId: null,
+messageId: 0,
+assistantNo: 0,
+detail,
+status: "pending",
+});
+ctx.invalidateQueries();
+return { ok: true as const, alreadyPending: false };
+},
+}),
+
 setAssistantAvatar: defineAction({
 description:
-"Stores a new shared avatar image for all GM assistants (every numbered assistant uses this one image; only the number differs) and makes it effective immediately. Set from the console settings sheet by the CEO, or by the GM.",
+"Stores a new shared avatar image for all GM assistants (every numbered assistant uses this one image; only the number differs) and makes it effective immediately. Set from the console settings sheet by the CEO, or by the GM. The file must already be processed to the member-image spec (160x160 WebP): the settings UI does this in-browser, the team runs ops/set-member-image.py avatar <image> first.",
 request: z.object({ file: fileArg }),
 response: okResponse,
 handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
 const db = ctx.db<typeof schema>();
-if (!args.file.mimeType.startsWith("image/")) throw new Error("头像必须是图片文件");
-const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
-const blobKey = `avatars/assistant-${Date.now()}-${safeName}`;
-await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
-contentType: args.file.mimeType,
-});
+const blobKey = await storeMemberImage(ctx, "avatar", "assistant", args.file);
 await setSetting(db, "assistant_avatar_blob_key", blobKey);
 ctx.invalidateQueries();
 return { ok: true as const };
@@ -2614,23 +2683,43 @@ return { ok: true as const, messageIds };
 },
 }),
 
+setMemberImage: defineAction({
+description:
+"The member-image module's unified store action (task 131): associates a processed avatar (160x160 WebP) or profile-card cover (1024x416 WebP) with any member — CEO, GM, or tool member — storing the bytes as an owned blob and writing members.avatar_blob_key / cover_blob_key, so team-configured images are database data, never hardcoded app assets. The file must already be processed to spec: run ops/set-member-image.py <avatar|cover> <image> first (it crops to the aspect ratio, resizes to the minimum needed size, and WebP-compresses automatically); raw unprocessed images are rejected with the remedy. A stored avatar takes display precedence over the member's bundled official-logo fallback (avatarKey).",
+request: z.object({
+memberId: z.number().int().positive(),
+kind: z.enum(["avatar", "cover"]),
+file: fileArg,
+}),
+response: okResponse,
+handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+const db = ctx.db<typeof schema>();
+const member = (
+await db.select().from(schema.members).where(eq(schema.members.id, args.memberId)).limit(1)
+)[0];
+if (!member) throw new Error("成员不存在");
+const blobKey = await storeMemberImage(ctx, args.kind, `member-${member.id}`, args.file);
+await db
+.update(schema.members)
+.set(args.kind === "avatar" ? { avatarBlobKey: blobKey} : { coverBlobKey: blobKey})
+.where(eq(schema.members.id, member.id));
+ctx.invalidateQueries();
+return { ok: true as const};
+},
+}),
+
 setCeoAvatar: defineAction({
 description:
-"Stores the CEO's self-uploaded avatar image and makes it his group avatar immediately. Only the CEO member's avatar is changed; tool members use their platform's official logo asset instead.",
+"Stores the CEO's self-uploaded avatar image and makes it his group avatar immediately. Only the CEO member's avatar is changed. The profile-card UI processes the upload to the member-image spec (160x160 WebP) in-browser before calling; equivalent to setMemberImage with kind=avatar for the CEO.",
 request: z.object({ file: fileArg}),
 response: okResponse,
 handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
 const db = ctx.db<typeof schema>();
-if (!args.file.mimeType.startsWith("image/")) throw new Error("头像必须是图片文件");
 const ceo = (
 await db.select().from(schema.members).where(eq(schema.members.role, "ceo")).limit(1)
 )[0];
 if (!ceo) throw new Error("群成员数据不完整：缺少 CEO");
-const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
-const blobKey = `avatars/ceo-${Date.now()}-${safeName}`;
-await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
-contentType: args.file.mimeType,
-});
+const blobKey = await storeMemberImage(ctx, "avatar", "ceo", args.file);
 await db
 .update(schema.members)
 .set({ avatarBlobKey: blobKey})
@@ -2642,21 +2731,16 @@ return { ok: true as const};
 
 setCeoCover: defineAction({
 description:
-"Stores the CEO's self-uploaded profile cover image and shows it at the top of his profile card immediately. Only the CEO member's cover is changed; tool members' covers are GM-maintained via setMemberCover.",
+"Stores the CEO's self-uploaded profile cover image and shows it at the top of his profile card immediately. Only the CEO member's cover is changed; other members' covers are GM-maintained via setMemberImage / setMemberCover. The profile-card UI processes the upload to the member-image spec (1024x416 WebP) in-browser before calling.",
 request: z.object({ file: fileArg}),
 response: okResponse,
 handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
 const db = ctx.db<typeof schema>();
-if (!args.file.mimeType.startsWith("image/")) throw new Error("背景图必须是图片文件");
 const ceo = (
 await db.select().from(schema.members).where(eq(schema.members.role, "ceo")).limit(1)
 )[0];
 if (!ceo) throw new Error("群成员数据不完整：缺少 CEO");
-const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
-const blobKey = `covers/ceo-${Date.now()}-${safeName}`;
-await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
-contentType: args.file.mimeType,
-});
+const blobKey = await storeMemberImage(ctx, "cover", "ceo", args.file);
 await db
 .update(schema.members)
 .set({ coverBlobKey: blobKey})
@@ -2668,21 +2752,16 @@ return { ok: true as const};
 
 setMemberCover: defineAction({
 description:
-"Stores a member's profile cover (background poster) image; the profile card shows it immediately as a fixed-height banner whose bottom fades into the card. GM-maintained — typically set from a portrait the member generated of themselves. Clear it via updateMember with coverBlobKey: null.",
+"Stores a member's profile cover (background poster) image; the profile card shows it immediately as a fixed-height banner whose bottom fades into the card. GM-maintained — typically set from a portrait the member generated of themselves, processed first with ops/set-member-image.py cover <image> (1024x416 WebP; raw images are rejected). Equivalent to setMemberImage with kind=cover. Clear it via updateMember with coverBlobKey: null.",
 request: z.object({ memberId: z.number().int().positive(), file: fileArg}),
 response: okResponse,
 handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
 const db = ctx.db<typeof schema>();
-if (!args.file.mimeType.startsWith("image/")) throw new Error("背景图必须是图片文件");
 const member = (
 await db.select().from(schema.members).where(eq(schema.members.id, args.memberId)).limit(1)
 )[0];
 if (!member) throw new Error("成员不存在");
-const safeName = args.file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
-const blobKey = `covers/member-${member.id}-${Date.now()}-${safeName}`;
-await ctx.blobs.put(blobKey, Buffer.from(args.file.dataBase64, "base64"), {
-contentType: args.file.mimeType,
-});
+const blobKey = await storeMemberImage(ctx, "cover", `member-${member.id}`, args.file);
 await db
 .update(schema.members)
 .set({ coverBlobKey: blobKey})
@@ -3293,6 +3372,35 @@ if (fields.credentialStatus!== undefined) patch.credentialStatus = fields.creden
 if (fields.credentialNote!== undefined) patch.credentialNote = fields.credentialNote;
 if (Object.keys(patch).length > 0) {
 await db.update(schema.members).set(patch).where(eq(schema.members.id, id));
+}
+ctx.invalidateQueries();
+return { ok: true as const};
+},
+}),
+
+reorderMembers: defineAction({
+description:
+"Persists the sidebar member order after a long-press drag reorder: orderedIds is the full roster in its new display order; each member's sort_order is rewritten to its index (getState already returns members ordered by sort_order, then id). Every member — CEO and GM included — can be reordered; this only changes display order, never roles. New members still append at the end (addMember sets sort_order to the roster count).",
+request: z.object({
+orderedIds: z.array(z.number().int().positive()).min(1).max(200),
+}),
+response: okResponse,
+handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+const db = ctx.db<typeof schema>();
+const existing = await db.select({ id: schema.members.id }).from(schema.members);
+const existingIds = new Set(existing.map((m) => m.id));
+const seen = new Set<number>();
+for (const id of args.orderedIds) {
+if (!existingIds.has(id)) throw new Error("成员不存在");
+if (seen.has(id)) throw new Error("成员顺序包含重复项");
+seen.add(id);
+}
+if (seen.size !== existingIds.size) throw new Error("成员顺序不完整");
+for (let i = 0; i < args.orderedIds.length; i++) {
+await db
+.update(schema.members)
+.set({ sortOrder: i })
+.where(eq(schema.members.id, args.orderedIds[i]!));
 }
 ctx.invalidateQueries();
 return { ok: true as const};

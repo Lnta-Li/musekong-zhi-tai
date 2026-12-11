@@ -62,6 +62,14 @@ X,
 import { api, type ApiResponse } from "./api";
 import { attachChatOverscroll } from "./chatOverscroll";
 import { clipboardFiles } from "./clipboardFiles";
+import { prepareMemberImage } from "./memberImage";
+import {
+  APP_REPO,
+  APP_VERSION,
+  APP_VERSION_FILE,
+  compareAppVersions,
+  extractAppVersion,
+} from "../../server/src/version";
 import type { Actions } from "../../server/src/actions";
 import logoMuse from "./assets/logo-muse.svg";
 import logoGemini from "./assets/logo-gemini.svg";
@@ -141,11 +149,12 @@ type Media = NonNullable<Message["media"]>;
 // is reached); the kind itself is per-install data set by the GM.
 const PLATFORM_KIND_LABELS: Record<string, string> = {
   "gemini-web": "Gemini 网页端",
+  "chatgpt-web": "ChatGPT 网页端",
   "deepseek-web": "DeepSeek 网页端",
   "doubao-web": "豆包网页端",
   "fal-web": "Fal 网页端",
   "minimax-api": "MiniMax API",
-  "codex-cli": "Codex 命令行",
+  "codex-cli": "Codex CLI 命令行",
   "bilibili-web": "哔哩哔哩（本人账号托管）",
   custom: "自定义接入",
   none: "无平台路线",
@@ -157,7 +166,11 @@ const PLATFORM_KIND_LABELS: Record<string, string> = {
 // talking ABOUT the member, not @'ing him, and must neither resolve
 // nor highlight as a mention. Server resolveMentions matches.
 
-// Official platform brand logos, keyed by members.avatar_key. The CEO has
+// Official platform brand logos, keyed by members.avatar_key — FALLBACK
+// only (task 131): a team-configured avatar stored in the database
+// (member.avatarUrl, set via ops/set-member-image.py + setMemberImage)
+// always takes precedence, and new configured images must go through
+// that pipeline, never be added here as bundled assets. The CEO has
 // no logo — his avatar is his own uploaded photo (member.avatarUrl).
 const AVATAR_IMAGES: Record<string, string> = {
   "logo-muse": logoMuse,
@@ -1580,6 +1593,8 @@ const EXPAND_EASING = "cubic-bezier(0.32, 0.72, 0, 1)";
 // button reads wrong there. Desktop keeps the grow-from-button
 // expand. The slide rides the same non-linear easing; it travels a
 // full panel height, so it runs a touch longer than the expand.
+// Task 129 rework: the 更多 task-management board is likewise a
+// bottom drawer on mobile, so it slides the same way.
 const SHEET_SLIDE_OPEN_MS = 360;
 const SHEET_SLIDE_CLOSE_MS = 280;
 function isBottomSheetViewport(): boolean {
@@ -1648,13 +1663,13 @@ function expandFrames(panel: HTMLElement, origin: ExpandOrigin): Keyframe[] | nu
 // motion: no WAAPI animation — the caller keeps the old sheet-up /
 // sheet-out classes for that path.
 //
-// Task 129: with `slideFromBottom` (mobile add-member / settings
-// bottom drawers) the panel instead slides up from below the screen
-// edge on the same non-linear easing and slides back down on close;
-// the content rides the panel (no separate fade) and the shadow
-// alpha eases with the travel so it never pops at either end. The
-// App keeps those two sheets mounted a little longer on mobile so
-// the slide-down lands whole before unmount.
+// Task 129: with `slideFromBottom` (mobile add-member / settings /
+// task-board bottom drawers) the panel instead slides up from below
+// the screen edge on the same non-linear easing and slides back
+// down on close; the content rides the panel (no separate fade) and
+// the shadow alpha eases with the travel so it never pops at either
+// end. The App keeps those panels mounted a little longer on mobile
+// so the slide-down lands whole before unmount.
 function bottomSlideFrames(): Keyframe[] {
   return [
     {
@@ -3709,37 +3724,11 @@ function MediaViewer({
 // status only. Quotas live in the member's detail sheet, so every member
 // card keeps the same height and layout.
 
-function MemberRow({
-  member,
-  onOpen,
-  onMenu,
-}: {
-  member: Member;
-  onOpen: (m: Member, origin?: ExpandOrigin | null) => void;
-  onMenu: (
-    e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
-    m: Member,
-  ) => void;
-}) {
-  // Long press anywhere on the row (the avatar included) opens the same
-  // menu as the desktop right-click; the tap that follows a fired long
-  // press is swallowed so it doesn't also open the profile sheet.
-  const rowLongPress = useLongPress((x, y) =>
-    onMenu({ clientX: x, clientY: y }, member),
-  );
-  const { onClickCapture: _lpClickCapture, ...rowLpHandlers } = rowLongPress.handlers;
+// Row content shared by the list row and the drag overlay clone, so
+// the floating row looks exactly like the one it lifted from.
+function MemberRowContent({ member }: { member: Member }) {
   return (
-    <button
-      type="button"
-      onClick={(e) => {
-        if (rowLongPress.consumeLongPressClick()) return;
-        onOpen(member, captureExpandOrigin(e.currentTarget));
-      }}
-      onContextMenu={(e) => onMenu(e, member)}
-      {...rowLpHandlers}
-      className="pressable long-press-target flex w-full items-center gap-3 px-4 py-2.5 text-left"
-      style={{ minHeight: 64 }}
-    >
+    <>
       <div className="relative shrink-0">
         <Avatar member={member} size={44} />
         {/* Plain solid status dot — deliberately no ring, border, or halo. */}
@@ -3760,6 +3749,114 @@ function MemberRow({
         </p>
       </div>
       <ChevronRight size={16} style={{ color: "var(--dim)" }} className="shrink-0" />
+    </>
+  );
+}
+
+function MemberRow({
+  member,
+  onOpen,
+  onMenu,
+  onPressStart,
+}: {
+  member: Member;
+  onOpen: (m: Member, origin?: ExpandOrigin | null) => void;
+  onMenu: (
+    e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
+    m: Member,
+  ) => void;
+  // Long-press drag reorder (2026-12-11): Sidebar owns the gesture —
+  // press-and-hold ~350ms lifts the row into a drag (mouse or touch);
+  // a plain tap still opens the profile, right-click still opens the
+  // menu, and a long press released without moving opens the menu
+  // too (the old long-press behaviour, preserved).
+  onPressStart: (e: RPointerEvent<HTMLButtonElement>, m: Member) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={(e) => onOpen(member, captureExpandOrigin(e.currentTarget))}
+      onContextMenu={(e) => onMenu(e, member)}
+      onPointerDown={(e) => onPressStart(e, member)}
+      aria-label={`${member.name}，点击查看资料，长按拖动调整顺序`}
+      className="pressable long-press-target flex w-full select-none items-center gap-3 px-4 py-2.5 text-left"
+      style={{ minHeight: 64 }}
+    >
+      <MemberRowContent member={member} />
+    </button>
+  );
+}
+
+/* --------------------- version capsule + update check --------------------
+   CEO 2026-12-11: the sidebar header's old 添加成员 button is gone;
+   in its place a grey capsule shows the running app version
+   (大.小.月日-当天第几次构建, server/src/version.ts). On every app
+   open the capsule asynchronously reads the same file from the
+   GitHub repo's main branch (timestamp param defeats the raw CDN
+   cache); when the remote version is newer the capsule turns into
+   a blue 更新 button. Clicking it calls requestUpdate, which writes
+   an escalation waking the GM to git pull + build/publish — the
+   app itself never pulls. Any check failure (offline, rate limit,
+   garbled file) silently keeps the grey capsule. */
+function VersionCapsule() {
+  const [remoteVersion, setRemoteVersion] = useState<string | null>(null);
+  const [updateState, setUpdateState] = useState<"idle" | "requesting" | "requested">("idle");
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const url =
+          `https://raw.githubusercontent.com/${APP_REPO}/main/${APP_VERSION_FILE}` +
+          `?t=${Date.now()}`;
+        const res = await fetch(url, { cache: "no-store" });
+        if (!res.ok) return;
+        const remote = extractAppVersion(await res.text());
+        if (!cancelled && remote && compareAppVersions(remote, APP_VERSION) > 0) {
+          setRemoteVersion(remote);
+        }
+      } catch {
+        /* silent: grey capsule stays */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (!remoteVersion) {
+    return (
+      <span
+        className="flex items-center rounded-full px-2.5 text-xs font-medium tabular-nums"
+        style={{ background: "var(--surface-2)", color: "var(--dim-2)", height: 26 }}
+        title={`当前版本 v${APP_VERSION}`}
+        aria-label={`当前版本 ${APP_VERSION}`}
+      >
+        v{APP_VERSION}
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      disabled={updateState !== "idle"}
+      onClick={async () => {
+        setUpdateState("requesting");
+        try {
+          await api.requestUpdate({ remoteVersion });
+          setUpdateState("requested");
+        } catch {
+          setUpdateState("idle");
+        }
+      }}
+      className="pressable flex items-center gap-1 rounded-full px-2.5 text-xs font-semibold text-white tabular-nums"
+      style={{ background: "var(--accent)", height: 26, opacity: updateState === "idle" ? 1 : 0.75 }}
+      title={`发现新版本 v${remoteVersion}（当前 v${APP_VERSION}），点击更新`}
+      aria-label={`更新到新版本 ${remoteVersion}`}
+    >
+      <RefreshCw size={12} className={updateState === "requesting" ? "animate-spin" : undefined} />
+      {updateState === "requested" ? "更新中…" : `更新 v${remoteVersion}`}
     </button>
   );
 }
@@ -3789,21 +3886,295 @@ function Sidebar({
   onOpenTaskBoard: (origin?: ExpandOrigin | null) => void;
 }) {
   const recentTasks = state.tasks.slice(0, 6);
+
+  /* ---------------- member long-press drag reorder ---------------- */
+  // CEO 2026-12-11: press-and-hold a sidebar member (mouse or touch,
+  // ~350ms) to lift the row and drag it to a new position, with the
+  // task board's feel — floating clone under the pointer, dashed
+  // placeholder at the insertion point, the other rows gliding out
+  // of its way via FLIP. Every member can be reordered, CEO and GM
+  // included (display order only). A tap still opens the profile, a
+  // scroll/swipe cancels the pending press before it lifts, and a
+  // long press released without moving opens the member menu (the
+  // previous long-press behaviour). The new order persists through
+  // reorderMembers (members.sort_order; getState already sorts by it).
+  const queryClient = useQueryClient();
+  const [memberDrag, setMemberDrag] = useState<{
+    member: Member;
+    pointerId: number;
+    grabDX: number;
+    grabDY: number;
+    w: number;
+    h: number;
+    x: number;
+    y: number;
+    index: number;
+    moved: boolean;
+  } | null>(null);
+  const memberDragRef = useRef<typeof memberDrag>(null);
+  const pressRef = useRef<{
+    member: Member;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    rect: DOMRect;
+    timer: number;
+  } | null>(null);
+  const suppressClickUntil = useRef(0);
+  const memberRowEls = useRef(new Map<number, HTMLDivElement>());
+  const memberListRef = useRef<HTMLDivElement>(null);
+  const sidebarScrollRef = useRef<HTMLDivElement>(null);
+  const memberOverlayRef = useRef<HTMLDivElement>(null);
+  const prevMemberLayout = useRef(new Map<number, number>());
+  const lastMemberAutoScrollAt = useRef(0);
+  const [reorderError, setReorderError] = useState("");
+
+  const reorder = useMutation({
+    mutationFn: async (orderedIds: number[]) => await api.reorderMembers({ orderedIds }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["state"] }),
+    onError: () => {
+      queryClient.invalidateQueries({ queryKey: ["state"] });
+      setReorderError("成员顺序保存失败，已恢复为最新状态，请重试");
+    },
+  });
+
+  const clearMemberTransforms = useCallback(() => {
+    for (const el of memberRowEls.current.values()) {
+      el.style.transition = "";
+      el.style.transform = "";
+    }
+    prevMemberLayout.current.clear();
+  }, []);
+
+  // Insertion index among the OTHER members, from layout positions
+  // only (offsetTop ignores FLIP transforms; rows below the
+  // placeholder are discounted by its height so the index doesn't
+  // oscillate at the placeholder's own boundary — same guard as the
+  // task board's hitTest).
+  const memberHitIndex = useCallback((clientY: number): number => {
+    const list = memberListRef.current;
+    if (!list) return 0;
+    const y = clientY - list.getBoundingClientRect().top;
+    const ph = list.querySelector<HTMLElement>("[data-member-placeholder]");
+    const phTop = ph ? ph.offsetTop : Number.POSITIVE_INFINITY;
+    const phShift = ph ? ph.offsetHeight : 0;
+    const rows = Array.from(list.querySelectorAll<HTMLElement>("[data-member-row]"));
+    for (let i = 0; i < rows.length; i++) {
+      const el = rows[i]!;
+      const layoutTop = el.offsetTop - (el.offsetTop > phTop ? phShift : 0);
+      if (y < layoutTop + el.offsetHeight / 2) return i;
+    }
+    return rows.length;
+  }, []);
+
+  const memberAutoScroll = useCallback((clientY: number) => {
+    const el = sidebarScrollRef.current;
+    if (!el || el.scrollHeight <= el.clientHeight + 4) return;
+    const now = performance.now();
+    const dt = Math.min(50, now - lastMemberAutoScrollAt.current);
+    lastMemberAutoScrollAt.current = now;
+    if (dt <= 0) return;
+    const r = el.getBoundingClientRect();
+    const edge = 48;
+    const maxStep = (dt / 1000) * 420;
+    if (clientY < r.top + edge) el.scrollTop -= maxStep * (1 - (clientY - r.top) / edge);
+    else if (clientY > r.bottom - edge) {
+      el.scrollTop += maxStep * (1 - (r.bottom - clientY) / edge);
+    }
+  }, []);
+
+  const endMemberDrag = useCallback(
+    (commit: boolean) => {
+      const active = memberDragRef.current;
+      memberDragRef.current = null;
+      setMemberDrag(null);
+      clearMemberTransforms();
+      if (!active) return;
+      suppressClickUntil.current = Date.now() + 500;
+      if (!commit) return;
+      if (!active.moved) {
+        // Long press without a drag: the member menu, as before.
+        onMemberMenu({ clientX: active.x, clientY: active.y }, active.member);
+        return;
+      }
+      const siblings = state.members.filter((m) => m.id !== active.member.id);
+      const index = Math.max(0, Math.min(active.index, siblings.length));
+      const originIndex = state.members.findIndex((m) => m.id === active.member.id);
+      if (index === originIndex) return;
+      const ordered = [...siblings.slice(0, index), active.member, ...siblings.slice(index)];
+      setReorderError("");
+      queryClient.setQueryData<State>(["state"], (cur) =>
+        cur ? { ...cur, members: ordered } : cur,
+      );
+      reorder.mutate(ordered.map((m) => m.id));
+    },
+    [clearMemberTransforms, onMemberMenu, queryClient, reorder, state.members],
+  );
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const press = pressRef.current;
+      if (press && e.pointerId === press.pointerId) {
+        // Movement before the long press fires = scroll / drawer
+        // swipe / mouse drag-select: cancel, never lift.
+        if (Math.hypot(e.clientX - press.startX, e.clientY - press.startY) > 10) {
+          window.clearTimeout(press.timer);
+          pressRef.current = null;
+        }
+        return;
+      }
+      const active = memberDragRef.current;
+      if (!active || e.pointerId !== active.pointerId) return;
+      e.preventDefault();
+      const overlay = memberOverlayRef.current;
+      if (overlay) {
+        overlay.style.left = `${e.clientX - active.grabDX}px`;
+        overlay.style.top = `${e.clientY - active.grabDY}px`;
+      }
+      const index = memberHitIndex(e.clientY);
+      const moved =
+        active.moved || Math.hypot(e.clientX - active.x, e.clientY - active.y) > 6;
+      if (index !== active.index || moved !== active.moved) {
+        const next = { ...active, index, moved, x: e.clientX, y: e.clientY };
+        memberDragRef.current = next;
+        setMemberDrag(next);
+      }
+      memberAutoScroll(e.clientY);
+    };
+    const onUp = (e: PointerEvent) => {
+      const press = pressRef.current;
+      if (press && e.pointerId === press.pointerId) {
+        window.clearTimeout(press.timer);
+        pressRef.current = null;
+        return; // plain tap: the row's click opens the profile
+      }
+      if (memberDragRef.current?.pointerId === e.pointerId) endMemberDrag(true);
+    };
+    const onCancel = (e: PointerEvent) => {
+      const press = pressRef.current;
+      if (press && e.pointerId === press.pointerId) {
+        window.clearTimeout(press.timer);
+        pressRef.current = null;
+      }
+      if (memberDragRef.current?.pointerId === e.pointerId) endMemberDrag(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && memberDragRef.current) endMemberDrag(false);
+    };
+    // While dragging, touch scrolling must not steal the gesture
+    // (rows keep touch-action: pan-y so a pre-lift scroll still works).
+    const onTouchMove = (e: TouchEvent) => {
+      if (memberDragRef.current) e.preventDefault();
+    };
+    const onContextMenu = (e: Event) => {
+      if (memberDragRef.current || pressRef.current) e.preventDefault();
+    };
+    window.addEventListener("pointermove", onMove, { passive: false });
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("touchmove", onTouchMove, { passive: false });
+    window.addEventListener("contextmenu", onContextMenu, true);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("touchmove", onTouchMove);
+      window.removeEventListener("contextmenu", onContextMenu, true);
+    };
+  }, [endMemberDrag, memberAutoScroll, memberHitIndex]);
+
+  // FLIP let-way, same recipe as the task board: layout offsetTop
+  // only, shift capped at one placeholder height.
+  useLayoutEffect(() => {
+    if (!memberDrag) return;
+    const maxShift = memberDrag.h + 24;
+    for (const [id, el] of memberRowEls.current) {
+      const top = el.offsetTop;
+      const prev = prevMemberLayout.current.get(id);
+      if (prev != null) {
+        const dy = prev - top;
+        if (Math.abs(dy) > 1 && Math.abs(dy) <= maxShift) {
+          el.style.transition = "none";
+          el.style.transform = `translateY(${dy}px)`;
+          requestAnimationFrame(() => {
+            el.style.transition = "transform 200ms cubic-bezier(0.25, 0.9, 0.3, 1)";
+            el.style.transform = "";
+          });
+        } else if (Math.abs(dy) > maxShift && el.style.transform) {
+          el.style.transition = "";
+          el.style.transform = "";
+        }
+      }
+      prevMemberLayout.current.set(id, top);
+    }
+  });
+
+  const onMemberPressStart = (e: RPointerEvent<HTMLButtonElement>, member: Member) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (pressRef.current || memberDragRef.current) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const { pointerId, clientX: startX, clientY: startY } = e;
+    const timer = window.setTimeout(() => {
+      pressRef.current = null;
+      prevMemberLayout.current = new Map(
+        [...memberRowEls.current].map(([id, el]) => [id, el.offsetTop] as const),
+      );
+      try {
+        navigator.vibrate?.(10);
+      } catch {
+        /* haptics are best-effort */
+      }
+      try {
+        window.getSelection()?.removeAllRanges();
+      } catch {
+        /* selection cleanup is best-effort */
+      }
+      const next = {
+        member,
+        pointerId,
+        grabDX: startX - rect.left,
+        grabDY: startY - rect.top,
+        w: rect.width,
+        h: rect.height,
+        x: startX,
+        y: startY,
+        index: state.members.findIndex((m) => m.id === member.id),
+        moved: false,
+      };
+      memberDragRef.current = next;
+      setMemberDrag(next);
+    }, 350);
+    pressRef.current = { member, pointerId, startX, startY, rect, timer };
+  };
+
+  const openMemberGuarded = (m: Member, origin?: ExpandOrigin | null) => {
+    if (Date.now() < suppressClickUntil.current) return;
+    onOpenMember(m, origin);
+  };
+
+  const visibleMembers = memberDrag
+    ? state.members.filter((m) => m.id !== memberDrag.member.id)
+    : state.members;
+  const memberPlaceholder = memberDrag ? (
+    <div
+      data-member-placeholder
+      className="flex-none"
+      style={{
+        height: memberDrag.h,
+        border: "1.5px dashed var(--accent)",
+        background: "color-mix(in srgb, var(--accent) 7%, transparent)",
+      }}
+    />
+  ) : null;
+
   return (
     <div className="flex h-full flex-col" style={{ background: "var(--surface)" }}>
       <div className="flex items-center justify-between px-4 pb-1 pt-4">
         <h2 className="text-xl font-bold">成员</h2>
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={(e) => onAddMember(captureExpandOrigin(e.currentTarget))}
-            aria-label="拉入新成员"
-            title="拉入新成员"
-            className="pressable flex items-center justify-center rounded-full text-white"
-            style={{ background: "var(--accent)", width: 34, height: 34 }}
-          >
-            <UserPlus size={16} />
-          </button>
+          <VersionCapsule />
           <button
             type="button"
             onClick={(e) => onOpenSettings(captureExpandOrigin(e.currentTarget))}
@@ -3828,14 +4199,64 @@ function Sidebar({
           )}
         </div>
       </div>
-      <div className="no-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
-        <div className="divide-y" style={{ borderColor: "var(--border)" }}>
-          {state.members.map((m) => (
-            <div key={m.id} style={{ borderColor: "var(--border)" }}>
-              <MemberRow member={m} onOpen={onOpenMember} onMenu={onMemberMenu} />
+      <div
+        ref={sidebarScrollRef}
+        className="no-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
+        style={memberDrag ? { overflowY: "hidden", overflowAnchor: "none" } : undefined}
+      >
+        {reorderError && (
+          <p className="px-4 pb-1 text-xs" style={{ color: "var(--red)" }} role="alert">
+            {reorderError}
+          </p>
+        )}
+        <div
+          ref={memberListRef}
+          className="relative"
+          style={{ overflowAnchor: "none" }}
+        >
+          {visibleMembers.map((m, i) => (
+            <div key={m.id} className="contents">
+              {memberDrag && memberDrag.index === i && memberPlaceholder}
+              <div
+                ref={(el) => {
+                  if (el) memberRowEls.current.set(m.id, el);
+                  else memberRowEls.current.delete(m.id);
+                }}
+                data-member-row={m.id}
+                style={{ borderBottom: "1px solid var(--border)" }}
+              >
+                <MemberRow
+                  member={m}
+                  onOpen={openMemberGuarded}
+                  onMenu={onMemberMenu}
+                  onPressStart={onMemberPressStart}
+                />
+              </div>
             </div>
           ))}
+          {memberDrag && memberDrag.index >= visibleMembers.length && memberPlaceholder}
         </div>
+        {/* 添加成员入口 (CEO 2026-12-11): moved out of the sidebar
+            header (version capsule lives there now) to the bottom of
+            the member list. */}
+        <button
+          type="button"
+          onClick={(e) => onAddMember(captureExpandOrigin(e.currentTarget))}
+          className="pressable flex w-full items-center gap-3 px-4 py-2.5 text-left"
+          style={{ minHeight: 52, color: "var(--accent)" }}
+        >
+          <span
+            className="flex items-center justify-center rounded-full"
+            style={{
+              width: 44,
+              height: 44,
+              border: "1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent)",
+            }}
+          >
+            <UserPlus size={17} />
+          </span>
+          <span className="text-sm font-medium">拉入新成员</span>
+        </button>
         {recentTasks.length > 0 && (
           <div className="px-4 pb-8 pt-5">
             <div className="mb-2 flex items-center justify-between">
@@ -3905,6 +4326,33 @@ function Sidebar({
           </div>
         )}
       </div>
+      {memberDrag && (
+        <div
+          ref={memberOverlayRef}
+          className="pointer-events-none fixed z-[70]"
+          style={{
+            left: memberDrag.x - memberDrag.grabDX,
+            top: memberDrag.y - memberDrag.grabDY,
+            width: memberDrag.w,
+            transform: "scale(1.02)",
+            filter: "drop-shadow(0 14px 28px rgba(0,0,0,0.28))",
+            opacity: 0.97,
+          }}
+          aria-hidden="true"
+        >
+          <div
+            className="flex items-center gap-3 px-4 py-2.5"
+            style={{
+              minHeight: 64,
+              background: "var(--surface)",
+              border: "1px solid var(--border)",
+              borderRadius: 14,
+            }}
+          >
+            <MemberRowContent member={memberDrag.member} />
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -3996,7 +4444,13 @@ function TaskBoardSheet({
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  useExpandAnimation(panelRef, contentRef, expandOrigin, closing);
+  // Task 129 rework: on mobile this board is a bottom drawer (flush
+  // with the screen bottom, rounded top corners only), so it slides
+  // up from the bottom edge like add-member / settings instead of
+  // growing out of the 更多 chip; desktop keeps the expand. Decided
+  // once at mount so the exit matches the entrance.
+  const [slideFromBottom] = useState(() => isBottomSheetViewport());
+  useExpandAnimation(panelRef, contentRef, expandOrigin, closing, slideFromBottom);
   const queryClient = useQueryClient();
   const board = useQuery({
     queryKey: ["taskBoard"],
@@ -4370,12 +4824,24 @@ function TaskBoardSheet({
         type="button"
         aria-label="关闭"
         className={`overlay-backdrop absolute inset-0 ${closing ? "backdrop-out" : "fade-in"}`}
-        style={{ background: "rgba(0,0,0,0.4)", backgroundImage: "none" }}
+        style={{
+          background: "rgba(0,0,0,0.4)",
+          backgroundImage: "none",
+          // Task 129 rework: the dim rides the bottom slide's full
+          // travel instead of finishing ahead of the panel.
+          ...(slideFromBottom
+            ? {
+                animationDuration: `${
+                  closing ? SHEET_SLIDE_CLOSE_MS : SHEET_SLIDE_OPEN_MS
+                }ms`,
+              }
+            : null),
+        }}
         onClick={onClose}
       />
       <div
         ref={panelRef}
-        className={`${expandOrigin ? "" : closing ? "sheet-out" : "sheet-up"} relative flex w-full flex-col overflow-hidden rounded-t-3xl sm:rounded-3xl`}
+        className={`${expandOrigin || slideFromBottom ? "" : closing ? "sheet-out" : "sheet-up"} relative flex w-full flex-col overflow-hidden rounded-t-3xl sm:rounded-3xl`}
         style={{
           background: "var(--surface)",
           width: "min(1340px, 100%)",
@@ -4916,12 +5382,15 @@ function MemberSheet({
 
   const uploadAvatar = useMutation({
     mutationFn: async (file: File) => {
-      const encoded = await fileToBase64(file);
+      // Member-image module (task 131): crop/resize/WebP in-browser to
+      // the same spec the team script produces (avatar 160x160).
+      const prepared = await prepareMemberImage(file, "avatar");
+      const encoded = await fileToBase64(prepared);
       return await api.setCeoAvatar({
         file: {
           dataBase64: encoded.dataBase64,
-          mimeType: encoded.mimeType || file.type || "application/octet-stream",
-          filename: file.name,
+          mimeType: encoded.mimeType || prepared.type || "application/octet-stream",
+          filename: prepared.name,
         },
       });
     },
@@ -4936,12 +5405,14 @@ function MemberSheet({
   // covers are set by the GM and have no control here.
   const uploadCover = useMutation({
     mutationFn: async (file: File) => {
-      const encoded = await fileToBase64(file);
+      // Member-image module (task 131): cover spec 1024x416 WebP.
+      const prepared = await prepareMemberImage(file, "cover");
+      const encoded = await fileToBase64(prepared);
       return await api.setCeoCover({
         file: {
           dataBase64: encoded.dataBase64,
-          mimeType: encoded.mimeType || file.type || "application/octet-stream",
-          filename: file.name,
+          mimeType: encoded.mimeType || prepared.type || "application/octet-stream",
+          filename: prepared.name,
         },
       });
     },
@@ -5881,12 +6352,14 @@ function SettingsSheet({
   // independent of the settings form's save button below.
   const uploadAssistantAvatar = useMutation({
     mutationFn: async (file: File) => {
-      const encoded = await fileToBase64(file);
+      // Member-image module (task 131): avatar spec 160x160 WebP.
+      const prepared = await prepareMemberImage(file, "avatar");
+      const encoded = await fileToBase64(prepared);
       return await api.setAssistantAvatar({
         file: {
           dataBase64: encoded.dataBase64,
-          mimeType: encoded.mimeType || file.type || "application/octet-stream",
-          filename: file.name,
+          mimeType: encoded.mimeType || prepared.type || "application/octet-stream",
+          filename: prepared.name,
         },
       });
     },
@@ -6772,8 +7245,16 @@ export function App() {
       ),
     [beginClose],
   );
+  // Task 129 rework: on mobile the task board slides back down over
+  // SHEET_SLIDE_CLOSE_MS, so keep it mounted until it lands;
+  // desktop's shrink-back fits the usual CLOSE_FADE_MS.
   const closeTaskBoard = useCallback(
-    () => beginClose("taskboard", () => setTaskBoardOpen(false)),
+    () =>
+      beginClose(
+        "taskboard",
+        () => setTaskBoardOpen(false),
+        isBottomSheetViewport() ? SHEET_SLIDE_CLOSE_MS + 20 : CLOSE_FADE_MS,
+      ),
     [beginClose],
   );
   const closeGmNotice = useCallback(
