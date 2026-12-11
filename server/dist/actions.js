@@ -5273,6 +5273,9 @@ Subquery.prototype.getSQL = function() {
 };
 
 // ../node_modules/drizzle-orm/utils.js
+function getTableColumns(table) {
+  return table[Table.Symbol.Columns];
+}
 function getColumnNameAndConfig(a, b) {
   return {
     name: typeof a === "string" && a.length > 0 ? a : "",
@@ -5305,6 +5308,20 @@ function and(...unfilteredConditions) {
   return new SQL([
     new StringChunk("("),
     sql.join(conditions, new StringChunk(" and ")),
+    new StringChunk(")")
+  ]);
+}
+function or(...unfilteredConditions) {
+  const conditions = unfilteredConditions.filter((c) => c !== undefined);
+  if (conditions.length === 0) {
+    return;
+  }
+  if (conditions.length === 1) {
+    return new SQL(conditions);
+  }
+  return new SQL([
+    new StringChunk("("),
+    sql.join(conditions, new StringChunk(" or ")),
     new StringChunk(")")
   ]);
 }
@@ -6487,7 +6504,7 @@ function validateMemberImage(kind, bytes, mimeType) {
 }
 
 // src/version.ts
-var APP_VERSION = "0.1.1211-13";
+var APP_VERSION = "0.2.1211-9";
 var APP_REPO = "Lnta-Li/musekong-zhi-tai";
 var APP_VERSION_FILE = "server/src/version.ts";
 var VERSION_RE = /^(\d+)\.(\d+)\.(\d{3,4})-(\d+)$/;
@@ -6657,6 +6674,8 @@ var memberOut = object({
   avatarKey: string2().nullable(),
   avatarUrl: string2().nullable(),
   coverUrl: string2().nullable(),
+  avatarBlobKey: string2().nullable(),
+  coverBlobKey: string2().nullable(),
   profileNote: string2(),
   platformKind: string2().nullable(),
   platformUrl: string2().nullable(),
@@ -6672,7 +6691,8 @@ var mediaOut = object({
   kind: _enum(["image", "video", "audio", "file"]),
   name: string2(),
   mime: string2(),
-  url: string2()
+  url: string2(),
+  blobKey: string2().optional()
 });
 var mentionsOut = object({
   all: boolean2(),
@@ -6859,6 +6879,8 @@ var stateResponse = object({
   typingSignals: array(typingSignalOut),
   stageEvents: array(stageEventOut),
   assistantAvatarUrl: string2().nullable(),
+  assistantAvatarBlobKey: string2().nullable(),
+  changeStamp: string2(),
   escalations: array(escalationOut)
 });
 var DEFAULT_RELAY_CONTEXT_COUNT = 20;
@@ -7103,8 +7125,60 @@ async function sweepUnresponsiveAssistants(db) {
     }
   }
 }
+var sweepInFlight = null;
+var lastSweepFinishedAt = 0;
+async function runSweeps(db) {
+  if (sweepInFlight)
+    return sweepInFlight;
+  if (Date.now() - lastSweepFinishedAt < 1000)
+    return;
+  sweepInFlight = (async () => {
+    try {
+      await Promise.all([sweepAutoAccept(db), sweepUnresponsiveAssistants(db)]);
+    } finally {
+      lastSweepFinishedAt = Date.now();
+      sweepInFlight = null;
+    }
+  })();
+  return sweepInFlight;
+}
+async function computeChangeStamp(db) {
+  const [msg, task, member, quota, signal, stage, esc] = await Promise.all([
+    db.select({ v: max(messages.id) }).from(messages),
+    db.select({ id: max(tasks.id), updated: max(tasks.updatedAt) }).from(tasks),
+    db.select({ v: max(members.id) }).from(members),
+    db.select({ v: max(quotas.updatedAt) }).from(quotas),
+    db.select({ v: max(typingSignals.id) }).from(typingSignals),
+    db.select({ v: max(stageEvents.id) }).from(stageEvents),
+    db.select({ v: max(escalations.id) }).from(escalations)
+  ]);
+  return [
+    msg[0]?.v ?? 0,
+    task[0]?.id ?? 0,
+    task[0]?.updated ? task[0].updated.getTime() : 0,
+    member[0]?.v ?? 0,
+    quota[0]?.v ? quota[0].v.getTime() : 0,
+    signal[0]?.v ?? 0,
+    stage[0]?.v ?? 0,
+    esc[0]?.v ?? 0
+  ].join(":");
+}
 var MESSAGE_PAGE_SIZE = 50;
-async function composeMessages(ctx, db, messageRows, memberRows, taskRows) {
+async function resolveBlobUrls(ctx, keys) {
+  const unique = [...new Set(keys.filter((key) => Boolean(key)))];
+  const urls = new Map;
+  const concurrency = 8;
+  for (let offset = 0;offset < unique.length; offset += concurrency) {
+    await Promise.all(unique.slice(offset, offset + concurrency).map(async (key) => {
+      try {
+        urls.set(key, await ctx.blobs.getUrl(key));
+      } catch {}
+    }));
+  }
+  return urls;
+}
+var messageBlobKeys = (rows) => rows.map((row) => row.mediaKind ? row.mediaBlobKey : null);
+async function composeMessages(ctx, db, messageRows, memberRows, taskRows, blobUrls) {
   const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
   const roleById = new Map(memberRows.map((m) => [m.id, m.role]));
   const displayNameOf = (senderId, assistantNo) => {
@@ -7142,18 +7216,10 @@ async function composeMessages(ctx, db, messageRows, memberRows, taskRows) {
     return r.createdAt.getTime();
   };
   const orderedRows = streamRows.slice().sort((a, b) => displayTimeOf(a) - displayTimeOf(b) || a.id - b.id);
+  const urls = blobUrls ?? await resolveBlobUrls(ctx, messageBlobKeys(orderedRows));
   const messages2 = [];
   for (const r of orderedRows) {
-    let media = null;
-    if (r.mediaBlobKey && r.mediaKind) {
-      let url = "";
-      try {
-        url = await ctx.blobs.getUrl(r.mediaBlobKey);
-      } catch {
-        url = "";
-      }
-      media = { kind: r.mediaKind, name: r.mediaName, mime: r.mediaMime, url };
-    }
+    const media = r.mediaBlobKey && r.mediaKind ? { kind: r.mediaKind, name: r.mediaName, mime: r.mediaMime, url: urls.get(r.mediaBlobKey) ?? "", blobKey: r.mediaBlobKey } : null;
     let replyTo = null;
     if (r.replyToId != null) {
       const target = byId.get(r.replyToId);
@@ -7181,46 +7247,67 @@ async function composeMessages(ctx, db, messageRows, memberRows, taskRows) {
   }
   return messages2;
 }
-async function loadState(ctx, db) {
-  const memberRows = await db.select().from(members).orderBy(asc(members.sortOrder), asc(members.id));
-  const quotaRows = await db.select().from(quotas).orderBy(asc(quotas.sortOrder), asc(quotas.id));
-  const taskRows = await db.select().from(tasks).orderBy(desc(tasks.id)).limit(60);
-  const messageRows = await db.select().from(messages).orderBy(desc(messages.id)).limit(MESSAGE_PAGE_SIZE + 1);
+async function loadState(ctx, db, compact) {
+  const [memberRows, quotaRows, messageRows, typingRows, escalationRows, settings2, changeStamp] = await Promise.all([
+    db.select().from(members).orderBy(asc(members.sortOrder), asc(members.id)),
+    db.select().from(quotas).orderBy(asc(quotas.sortOrder), asc(quotas.id)),
+    db.select().from(messages).orderBy(desc(messages.id)).limit(MESSAGE_PAGE_SIZE + 1),
+    db.select().from(typingSignals).where(gt(typingSignals.createdAt, new Date(Date.now() - 600000))).orderBy(asc(typingSignals.id)),
+    db.select().from(escalations).where(eq(escalations.status, "pending")).orderBy(asc(escalations.id)),
+    loadSettings(db),
+    computeChangeStamp(db)
+  ]);
   const hasMoreMessages = messageRows.length > MESSAGE_PAGE_SIZE;
   if (hasMoreMessages)
     messageRows.length = MESSAGE_PAGE_SIZE;
-  const typingRows = await db.select().from(typingSignals).where(gt(typingSignals.createdAt, new Date(Date.now() - 600000))).orderBy(asc(typingSignals.id));
-  const stageRows = await db.select().from(stageEvents).orderBy(desc(stageEvents.id)).limit(300);
-  const escalationRows = await db.select().from(escalations).where(eq(escalations.status, "pending")).orderBy(asc(escalations.id));
-  const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey } = await loadSettings(db);
-  const messages2 = await composeMessages(ctx, db, messageRows, memberRows, taskRows);
+  const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey } = settings2;
+  const { detail, dispatchContext, ...taskSummaryColumns } = getTableColumns(tasks);
+  const taskSelect = {
+    ...taskSummaryColumns,
+    detail: compact ? sql`''` : detail,
+    dispatchContext: compact ? sql`null` : dispatchContext
+  };
+  const referencedTaskIds = [...new Set(messageRows.map((r) => r.taskId).filter((id) => id != null))];
+  const loadTasks = async () => {
+    if (!compact) {
+      return db.select(taskSelect).from(tasks).orderBy(desc(tasks.id)).limit(60);
+    }
+    const [recent, needed] = await Promise.all([
+      db.select(taskSelect).from(tasks).orderBy(desc(tasks.id)).limit(12),
+      db.select(taskSelect).from(tasks).where(or(inArray(tasks.status, [...OPEN_TASK_STATUSES]), ...referencedTaskIds.length ? [inArray(tasks.id, referencedTaskIds)] : []))
+    ]);
+    const byId = new Map([...needed, ...recent].map((t) => [t.id, t]));
+    return [...byId.values()].sort((a, b) => b.id - a.id);
+  };
+  const { detail: stageDetail, ...stageColumns } = getTableColumns(stageEvents);
+  const loadStageRows = async () => {
+    if (compact && messageRows.length === 0)
+      return [];
+    const query = db.select({
+      ...stageColumns,
+      detail: compact ? sql`case when ${stageColumns.stage}
+      in ('no_action', 'blocked', 'spawn_failed', 'attached', 'escalated', 'no_response')
+      then ${stageDetail} else '' end` : stageDetail
+    }).from(stageEvents);
+    return (compact ? query.where(inArray(stageEvents.messageId, messageRows.map((r) => r.id))) : query).orderBy(desc(stageEvents.id)).limit(300);
+  };
+  const [taskRows, stageRows] = await Promise.all([loadTasks(), loadStageRows()]);
+  const blobUrls = await resolveBlobUrls(ctx, [
+    ...messageBlobKeys(messageRows),
+    ...memberRows.flatMap((member) => [member.avatarBlobKey, member.coverBlobKey]),
+    assistantAvatarBlobKey
+  ]);
+  const messages2 = await composeMessages(ctx, db, messageRows, memberRows, taskRows, blobUrls);
   const activeByMember = new Map;
   for (const t of taskRows) {
     if (t.assigneeId != null && (t.status === "working" || t.status === "queued") && !activeByMember.has(t.assigneeId)) {
       activeByMember.set(t.assigneeId, { id: t.id, title: t.title, progress: t.progress });
     }
   }
-  const avatarUrlById = new Map;
-  const coverUrlById = new Map;
-  for (const m of memberRows) {
-    if (m.avatarBlobKey) {
-      try {
-        avatarUrlById.set(m.id, await ctx.blobs.getUrl(m.avatarBlobKey));
-      } catch {
-        avatarUrlById.set(m.id, null);
-      }
-    }
-    if (m.coverBlobKey) {
-      try {
-        coverUrlById.set(m.id, await ctx.blobs.getUrl(m.coverBlobKey));
-      } catch {
-        coverUrlById.set(m.id, null);
-      }
-    }
-  }
   return {
-    commands,
-    discipline,
+    commands: compact ? [] : commands,
+    discipline: compact ? "" : discipline,
+    changeStamp,
     relayContextCount,
     autoAcceptHours,
     staleCheckSecs,
@@ -7235,7 +7322,8 @@ async function loadState(ctx, db) {
       detail: s.detail,
       createdAt: s.createdAt.toISOString()
     })),
-    assistantAvatarUrl: assistantAvatarBlobKey ? await ctx.blobs.getUrl(assistantAvatarBlobKey).catch(() => null) : null,
+    assistantAvatarUrl: assistantAvatarBlobKey ? blobUrls.get(assistantAvatarBlobKey) ?? null : null,
+    assistantAvatarBlobKey,
     escalations: escalationRows.map((e) => ({
       id: e.id,
       taskId: e.taskId,
@@ -7263,8 +7351,10 @@ async function loadState(ctx, db) {
       initials: m.initials,
       color: m.color,
       avatarKey: m.avatarKey,
-      avatarUrl: avatarUrlById.get(m.id) ?? null,
-      coverUrl: coverUrlById.get(m.id) ?? null,
+      avatarUrl: m.avatarBlobKey ? blobUrls.get(m.avatarBlobKey) ?? null : null,
+      coverUrl: m.coverBlobKey ? blobUrls.get(m.coverBlobKey) ?? null : null,
+      avatarBlobKey: m.avatarBlobKey,
+      coverBlobKey: m.coverBlobKey,
       profileNote: m.profileNote,
       platformKind: m.platformKind,
       platformUrl: m.platformUrl,
@@ -7455,16 +7545,26 @@ async function buildContextPackage(db, info, assistantNo, extraInstruction) {
   const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
   const roster = memberRows.map((m) => `- id=${m.id} \u540D\u5B57=${m.name} \u90E8\u95E8=${m.department} \u804C\u79F0=${m.title}`).join(`
 `) || "\u65E0";
-  const openTaskRows = await db.select().from(tasks).where(inArray(tasks.status, [...OPEN_TASK_STATUSES])).orderBy(desc(tasks.id)).limit(50);
+  const { tasks: tasks2, messages: messages2 } = exports_schema;
+  const openTaskRows = await db.select({
+    id: tasks2.id,
+    title: tasks2.title,
+    assigneeId: tasks2.assigneeId,
+    assistantNo: tasks2.assistantNo,
+    status: tasks2.status,
+    detail: tasks2.detail,
+    result: tasks2.result
+  }).from(tasks2).where(inArray(tasks2.status, [...OPEN_TASK_STATUSES])).orderBy(desc(tasks2.id)).limit(50);
   let openTasks = "\u65E0";
   if (openTaskRows.length > 0) {
-    const lines = [];
-    for (const t of openTaskRows) {
-      const latest = await db.select().from(messages).where(eq(messages.taskId, t.id)).orderBy(desc(messages.id)).limit(1);
-      const summary = latest[0]?.body?.trim() ? truncateText(latest[0].body.trim(), 200) : truncateText(t.detail || t.result || "", 200) || "\u65E0";
-      lines.push(`- id=${t.id} \u6807\u9898=${t.title} \u627F\u63A5\u4EBA=${t.assigneeId != null ? nameById.get(t.assigneeId) ?? `#${t.assigneeId}` : "\u672A\u6307\u6D3E"} \u72B6\u6001=${TASK_STATUS_LABEL[t.status] ?? t.status}(${t.status}) \u7279\u52A9\u5185\u90E8\u7F16\u53F7=${t.assistantNo ?? "\u65E0"} \u6700\u8FD1\u8FDB\u5EA6\u6458\u8981=${summary}`);
-    }
-    openTasks = lines.join(`
+    const latestIds = db.select({ id: sql`max(${messages2.id})` }).from(messages2).where(inArray(messages2.taskId, openTaskRows.map((task) => task.id))).groupBy(messages2.taskId);
+    const latestRows = await db.select({ taskId: messages2.taskId, body: messages2.body }).from(messages2).where(inArray(messages2.id, latestIds));
+    const latestByTask = new Map(latestRows.map((row) => [row.taskId, row.body]));
+    openTasks = openTaskRows.map((t) => {
+      const body = latestByTask.get(t.id)?.trim();
+      const summary = body ? truncateText(body, 200) : truncateText(t.detail || t.result || "", 200) || "\u65E0";
+      return `- id=${t.id} \u6807\u9898=${t.title} \u627F\u63A5\u4EBA=${t.assigneeId != null ? nameById.get(t.assigneeId) ?? `#${t.assigneeId}` : "\u672A\u6307\u6D3E"} \u72B6\u6001=${TASK_STATUS_LABEL[t.status] ?? t.status}(${t.status}) \u7279\u52A9\u5185\u90E8\u7F16\u53F7=${t.assistantNo ?? "\u65E0"} \u6700\u8FD1\u8FDB\u5EA6\u6458\u8981=${summary}`;
+    }).join(`
 `);
   }
   const recentRows = await db.select().from(messages).orderBy(desc(messages.id)).limit(12);
@@ -7674,15 +7774,48 @@ function quotaRefreshPlan(member) {
 }
 var Actions = {
   getState: defineAction({
-    description: "Returns the full console state: member roster with quotas and live status, the newest 50 group-chat messages (older history lazy-loads via getMessagesBefore; hasMoreMessages says whether any remains) with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a \u5F85\u9A8C\u6536 task also carries reviewingSince \u2014 when its countdown started \u2014 and autoAcceptAt, the auto-acceptance deadline computed from the current \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting) \u2014 the member command set, the relay discipline text, the \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the \u5B50\u8FDB\u7A0B\u65E0\u54CD\u5E94\u5224\u5B9A setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any \u5F85\u9A8C\u6536 task past its deadline is flipped to \u5DF2\u5B8C\u6210 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows \u7279\u52A9\u65E0\u54CD\u5E94 instead of silence.",
-    request: object({}),
+    description: "Returns the full console state: member roster with quotas and live status, the newest 50 group-chat messages (older history lazy-loads via getMessagesBefore; hasMoreMessages says whether any remains) with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a \u5F85\u9A8C\u6536 task also carries reviewingSince \u2014 when its countdown started \u2014 and autoAcceptAt, the auto-acceptance deadline computed from the current \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting) \u2014 the member command set, the relay discipline text, the \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the \u5B50\u8FDB\u7A0B\u65E0\u54CD\u5E94\u5224\u5B9A setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any \u5F85\u9A8C\u6536 task past its deadline is flipped to \u5DF2\u5B8C\u6210 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows \u7279\u52A9\u65E0\u54CD\u5E94 instead of silence. With compact=true (the client's poll snapshot), task input/context and expanded stage descriptions load separately, stage events cover only the visible 50-message window, tasks cover only the newest 12 plus window-referenced and still-open ones, and discipline/commands are omitted (fetch them via getConsoleSettings); omitted or false preserves the full legacy response. The response also carries changeStamp \u2014 the stamp this snapshot was read at, identical in composition to getChangeStamp \u2014 so the client can tell a bridge-delivered change from a new one and never fetch the same change twice.",
+    request: object({ compact: boolean2().optional() }),
     response: stateResponse,
-    async handler(ctx) {
+    async handler(ctx, { compact = false }) {
       const db = ctx.db();
       await ensureSeeded(ctx, db);
-      await sweepAutoAccept(db);
-      await sweepUnresponsiveAssistants(db);
-      return loadState(ctx, db);
+      await runSweeps(db);
+      return loadState(ctx, db, compact);
+    }
+  }),
+  getConsoleSettings: defineAction({
+    description: "Returns the standing relay discipline text and member command set for the settings sheet. Compact getState snapshots omit both (~13KB that used to ride every poll); the sheet fetches them when it opens. Non-compact getState still carries them inline for older clients.",
+    request: object({}),
+    response: object({ discipline: string2(), commands: array(commandOut) }),
+    async handler(ctx) {
+      const db = ctx.db();
+      const { discipline, commands } = await loadSettings(db);
+      return { discipline, commands };
+    }
+  }),
+  getTaskDetails: defineAction({
+    description: "Returns the original input and dispatch context for one task.",
+    request: object({ taskId: number2().int().positive() }),
+    response: object({ detail: string2(), dispatchContext: dispatchContextSchema.nullable() }).nullable(),
+    async handler(ctx, { taskId }) {
+      const db = ctx.db();
+      const { id, detail, dispatchContext } = tasks;
+      const [task] = await db.select({ detail, dispatchContext }).from(tasks).where(eq(id, taskId)).limit(1);
+      return task ?? null;
+    }
+  }),
+  getStageDetails: defineAction({
+    description: "Returns the expanded stage descriptions for one chat message.",
+    request: object({
+      messageId: number2().int().positive(),
+      eventIds: array(number2().int().positive()).min(1).max(300)
+    }),
+    response: array(object({ id: number2(), detail: string2() })),
+    async handler(ctx, { messageId, eventIds }) {
+      const db = ctx.db();
+      const { id, detail, messageId: trigger } = stageEvents;
+      return db.select({ id, detail }).from(stageEvents).where(and(eq(trigger, messageId), inArray(id, eventIds)));
     }
   }),
   getMessagesBefore: defineAction({
@@ -7712,26 +7845,8 @@ var Actions = {
     response: changeStampResponse,
     handler: async (ctx) => {
       const db = ctx.db();
-      await sweepAutoAccept(db);
-      await sweepUnresponsiveAssistants(db);
-      const [msg] = await db.select({ v: max(messages.id) }).from(messages);
-      const [task] = await db.select({ id: max(tasks.id), updated: max(tasks.updatedAt) }).from(tasks);
-      const [member] = await db.select({ v: max(members.id) }).from(members);
-      const [quota] = await db.select({ v: max(quotas.updatedAt) }).from(quotas);
-      const [signal] = await db.select({ v: max(typingSignals.id) }).from(typingSignals);
-      const [stage] = await db.select({ v: max(stageEvents.id) }).from(stageEvents);
-      const [esc] = await db.select({ v: max(escalations.id) }).from(escalations);
-      const stamp = [
-        msg?.v ?? 0,
-        task?.id ?? 0,
-        task?.updated ? task.updated.getTime() : 0,
-        member?.v ?? 0,
-        quota?.v ? quota.v.getTime() : 0,
-        signal?.v ?? 0,
-        stage?.v ?? 0,
-        esc?.v ?? 0
-      ].join(":");
-      return { stamp };
+      await runSweeps(db);
+      return { stamp: await computeChangeStamp(db) };
     }
   }),
   typingSignal: defineAction({
@@ -7818,7 +7933,7 @@ var Actions = {
       const id = inserted[0]?.id;
       if (!id)
         throw new Error("recordDispatchPrompt: insert returned no rows");
-      ctx.invalidateQueries();
+      ctx.invalidateQueries({ queryKey: ["message-prompt"] });
       return { id };
     }
   }),
@@ -8159,7 +8274,6 @@ var Actions = {
       }
       if (anchorId == null)
         anchorId = messageIds[0] ?? null;
-      ctx.invalidateQueries();
       const firstId = messageIds[0];
       const dispatchId = anchorId ?? firstId;
       if (firstId != null && dispatchId != null) {
@@ -8279,6 +8393,7 @@ var Actions = {
             } catch {}
           }
       }
+      ctx.invalidateQueries();
       return { ok: true, messageIds };
     }
   }),

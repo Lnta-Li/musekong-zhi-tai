@@ -90,27 +90,22 @@ def cleanup_signals(con):
 def check_and_light(con, watermark):
     """Return new watermark. Light typing for CEO messages past watermark
     that have no typing signal within +-20s of the message time."""
-    cleanup_signals(con)
     rows = con.execute(
         "SELECT id, created_at, mentions FROM messages "
         "WHERE sender_id = 1 AND id > ? ORDER BY id",
         (watermark,),
     ).fetchall()
-    if not rows:
-        con.commit()
-        return watermark
+    if rows:
+        # Give sendMessage the first chance to light typing. Wait before
+        # cleanup's first DELETE acquires SQLite's write lock.
+        wait_ms = max(row[1] for row in rows) + GRACE_MS - int(time.time() * 1000)
+        if wait_ms > 0:
+            time.sleep(wait_ms / 1000.0)
+    cleanup_signals(con)
+
     import json
 
     for msg_id, created_at, mentions_raw in rows:
-        # Grace period: sendMessage stores the message first and inserts
-        # its typing signal a few ms later. Checking instantly races it
-        # and both sides insert, leaving two signals for one message.
-        # Wait until the message is GRACE_MS old so the action-side
-        # signal lands first; this fallback then only fires when the
-        # action side truly never lit one.
-        wait_ms = created_at + GRACE_MS - int(time.time() * 1000)
-        if wait_ms > 0:
-            time.sleep(wait_ms / 1000.0)
         member_id = 2
         try:
             mentions = json.loads(mentions_raw or "{}")
@@ -136,7 +131,7 @@ def check_and_light(con, watermark):
             ),
         )
     con.commit()
-    return rows[-1][0]
+    return rows[-1][0] if rows else watermark
 
 
 def main():
@@ -190,6 +185,7 @@ def main():
                     watermark = new_wm
                     save_watermark(watermark)
             except sqlite3.Error as e:
+                con.rollback()
                 print(f"check failed: {e}", file=sys.stderr, flush=True)
                 time.sleep(0.2)
 

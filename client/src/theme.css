@@ -105,34 +105,6 @@ body {
   }
 }
 
-/* New-message entrance (CEO, task 66): the whole row — avatar,
-   sender name/department and content together — rises from just below
-   its resting place and fades in, once, in a single short, quiet
-   motion. No scale, no overshoot: the premium feel is in the restraint.
-   0.25s sits in the middle of the requested 0.2–0.3s band; the
-   easeOutQuint curve starts decisively and settles without a bounce.
-   Making room is the stream's own smooth follow-scroll: as the row is
-   inserted at the bottom the older rows glide up, and this rise plays
-   inside the space that opens. */
-@keyframes msg-in {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-.msg-in {
-  animation: msg-in 0.25s cubic-bezier(0.22, 1, 0.36, 1);
-}
-@media (prefers-reduced-motion: reduce) {
-  .msg-in {
-    animation: none;
-  }
-}
-
 /* 进行中 breathing dot — a soft, slow pulse (opacity + scale over ~2s,
    gentle ease) shared by the task card chip and the sidebar recent-task
    rows so an in-progress status reads identically everywhere. */
@@ -341,10 +313,7 @@ body {
 .chat-scrollbar {
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
-  /* Reserve the scrollbar slot so its appearance never narrows the
-     stream and rewraps bubbles; native anchoring stays off for good
-     (the app positions the stream itself) so removing .chat-initial
-     cannot hand positioning back to the browser mid-settle. */
+  /* Keep bubble widths stable and leave anchoring to TimelineViewport. */
   scrollbar-gutter: stable;
   overflow-anchor: none;
 }
@@ -365,21 +334,13 @@ body {
   background-clip: padding-box;
 }
 
-/* First-open phase (CEO, 2026-12-11): while the stream carries
-   .chat-initial, NOTHING inside it animates — no message entrance,
-   no stage-bar grow — and scrolling is forced instant with native
-   scroll anchoring off, so the opening view is simply already at
-   the newest message. The class is removed once fresh data has
-   landed and settled, or on the reader's first gesture. */
+/* Keep the first layout pass free of entrance animations. */
 .chat-initial {
   scroll-behavior: auto !important;
   overflow-anchor: none;
 }
-.chat-initial .msg-in,
-.chat-initial .stage-bar-in,
 .chat-initial .stage-row-in,
-.chat-initial .stage-row-in > .stage-row-inner,
-.chat-initial .stage-header-detail {
+.chat-initial .stage-row-in > .stage-row-inner {
   animation: none !important;
 }
 
@@ -449,18 +410,8 @@ body {
   min-height: 0;
 }
 
-/* Stage status bar (CEO, 2026-12-10): each new stage row enters by
-   growing its own grid track 0fr -> 1fr, so the card extends downward
-   smoothly in exactly the same motion as the row fading/rising in —
-   never a jump, never a row popping into already-open space. The
-   bottom-pinning that slides the whole stream up with the extension
-   lives in StageBar (App.tsx); this is only the height/fade half.
-   .stage-bar-in is the same trick for the card's own first appearance
-   under a just-sent message. */
-.stage-bar-in {
-  display: grid;
-  animation: stage-grow 0.45s cubic-bezier(0.32, 0.72, 0.24, 1);
-}
+/* Expanded stage rows animate their own content. The timeline
+   viewport observes the resulting size changes. */
 .stage-bar-inner {
   overflow: hidden;
   min-height: 0;
@@ -479,18 +430,13 @@ body {
 /* Fold/unfold region (CEO, 2026-12-10): height is driven frame by
    frame from StageBar (measured pixels, non-linear easing) because
    the CSS grid-rows transition does not animate in the phone
-   WebView; this is only the clipping/will-change half. The header
-   detail line that appears on a terminal stage fades/rises in with
-   the same ease instead of popping. */
+   WebView. These rules clip the region during the animation. */
 .stage-region {
   overflow: hidden;
   will-change: height;
 }
 .stage-region-inner {
   will-change: opacity, transform;
-}
-.stage-header-detail {
-  animation: stage-row-rise 0.45s cubic-bezier(0.22, 1, 0.36, 1);
 }
 @keyframes stage-grow {
   from {
@@ -637,10 +583,8 @@ body {
   .report-region {
     transition: none;
   }
-  .stage-bar-in,
   .stage-row-in,
   .stage-row-in > .stage-row-inner,
-  .stage-header-detail,
   .stage-dot-live,
   .stage-jump-dot {
     animation: none;

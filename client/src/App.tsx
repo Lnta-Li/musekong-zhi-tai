@@ -15,10 +15,12 @@ type FormEvent,
   type TouchEvent as RTouchEvent,
 type ReactNode
 } from "react";
+import { fetchChangeStamp, fetchConsoleState, noteChangeStamp, shareConsoleState } from "./timeline/consoleState";
+import { scheduleMarkdown } from "./timeline/markdownQueue";
 import { createPortal } from "react-dom";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim, fileToBase64 } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import {
@@ -61,9 +63,13 @@ Users,
 X,
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
+import { useMessages } from "./timeline/useMessages";
+import { createDraft, DraftFields } from "./timeline/draft";
+import { TimelineViewport } from "./timeline/viewport";
 import { attachChatOverscroll } from "./chatOverscroll";
 import { clipboardFiles } from "./clipboardFiles";
 import { prepareMemberImage } from "./memberImage";
+import { resolveCachedImage, useCachedImageSrc } from "./imageCache";
 import { APP_VERSION } from "../../server/src/version";
 import type { Actions } from "../../server/src/actions";
 import logoMuse from "./assets/logo-muse.svg";
@@ -72,7 +78,7 @@ import logoFal from "./assets/logo-fal.png";
 import logoMinimax from "./assets/logo-minimax.png";
 import logoChatgpt from "./assets/logo-chatgpt.svg";
 import logoDeepseek from "./assets/logo-deepseek.svg";
-import logoDoubao from "./assets/logo-doubao.png";
+import logoDoubao from "./assets/logo-doubao.webp";
 import logoBilibili from "./assets/logo-bilibili.svg";
 import avatarAssistantDefault from "./assets/avatar-assistant.webp";
 
@@ -80,31 +86,24 @@ const FIELDS = actionFields<typeof Actions>();
 
 type State = ApiResponse<typeof api, "getState">;
 
-/* --------------------- last-state cache (task 102) -----------------------
-   Why 「正在进入群聊…」 used to sit on screen for seconds: the app
-   rendered NOTHING until the first getState resolved, and that fetch
-   is the heaviest one the console makes (50 messages, 60 tasks,
-   every media/avatar/cover blob URL, two lazy server sweeps, ~300KB
-   of JSON) — on a phone WebView that round-trip plus the first
-   render of the full stream is seconds, all of it behind a bare
-   loading line. The fix is cache-first rendering: every successful
-   state fetch is persisted to localStorage, and the next open seeds
-   the query with it as initialData, so the chat paints immediately
-   from the last known state while the real fetch refreshes it in the
-   background (the query is stale on arrival, so the refresh starts
-   at once and lands like any poll update — new rows stagger in,
-   changed cards move, nothing flashes). The loading screen now only
-   ever appears on the very first open of an install, before any
-   cache exists. The cache is best-effort: quota errors, private
-   mode and corrupt JSON all fall back to the plain first fetch. */
-const STATE_CACHE_KEY = "muse-console-state-v2";
+// First-paint cache. The live query refreshes this seed on mount.
+const STATE_CACHE_KEY = "muse-console-state-v3";
+const STATE_CACHE_KEY_V2 = "muse-console-state-v2";
 type StateCacheEntry = { savedAt: number; state: State };
 let stateCacheMemo: StateCacheEntry | null | undefined;
+// Last good snapshot this session, outside the query lifecycle: the
+// host SDK evicts inactive+invalidated queries, so the query object
+// can be rebuilt at any remount — this survives that.
+let lastKnownState: State | undefined;
+function seedState(): State | undefined {
+  return lastKnownState ?? readStateCache()?.state;
+}
 function readStateCache(): StateCacheEntry | null {
   if (stateCacheMemo !== undefined) return stateCacheMemo;
   stateCacheMemo = null;
   try {
-    const raw = window.localStorage.getItem(STATE_CACHE_KEY);
+    const raw = window.localStorage.getItem(STATE_CACHE_KEY)
+      ?? window.localStorage.getItem(STATE_CACHE_KEY_V2);
     if (raw) {
       const parsed = JSON.parse(raw) as StateCacheEntry;
       if (
@@ -125,9 +124,42 @@ function readStateCache(): StateCacheEntry | null {
 }
 function writeStateCache(state: State) {
   try {
-    const entry: StateCacheEntry = { savedAt: Date.now(), state };
-    window.localStorage.setItem(STATE_CACHE_KEY, JSON.stringify(entry));
+    const taskIds = new Set(state.messages.map((message) => message.taskId));
+    const entry: StateCacheEntry = {
+      savedAt: Date.now(),
+      state: {
+        ...state,
+        tasks: state.tasks
+          .filter((task, index) => index < 6 || taskIds.has(task.id))
+          .map((task) => ({ ...task, detail: "", dispatchContext: null })),
+        members: state.members.map((member) => ({
+          ...member,
+          profileNote: "",
+          credentialNote: "",
+          coverUrl: null,
+        })),
+        commands: [],
+        discipline: "",
+        stageEvents: [],
+        typingSignals: [],
+        escalations: [],
+      },
+    };
     stateCacheMemo = entry;
+    lastKnownState = state;
+    let serialized = JSON.stringify(entry);
+    if (serialized.length > 256_000) {
+      // Truncate oldest messages and retry instead of silently
+      // giving up — a stale seed beats no seed.
+      entry.state = { ...entry.state, messages: entry.state.messages.slice(-20) };
+      serialized = JSON.stringify(entry);
+      if (serialized.length > 256_000) {
+        entry.state = { ...entry.state, messages: entry.state.messages.slice(-5) };
+        serialized = JSON.stringify(entry);
+      }
+      if (serialized.length > 256_000) return;
+    }
+    window.localStorage.setItem(STATE_CACHE_KEY, serialized);
   } catch {
     // quota / private mode — caching is an optimization only
   }
@@ -231,14 +263,17 @@ function rowAssistantNo(
 
 function AssistantAvatar({
   url,
+  cacheKey = null,
   size = 36,
 }: {
   url: string | null;
+  cacheKey?: string | null;
   size?: number;
 }) {
+  const src = useCachedImageSrc(cacheKey, url);
   return (
     <img
-      src={url ?? avatarAssistantDefault}
+      src={src ?? avatarAssistantDefault}
       alt=""
       draggable={false}
       className="long-press-target shrink-0 select-none rounded-full object-cover"
@@ -332,7 +367,7 @@ async function copyTextRobust(text: string): Promise<boolean> {
     ta.style.top = "0";
     ta.style.opacity = "0";
     document.body.appendChild(ta);
-    ta.focus();
+    ta.focus({ preventScroll: true });
     ta.select();
     ta.setSelectionRange(0, text.length);
     const ok = document.execCommand("copy");
@@ -567,7 +602,7 @@ function useLongPress(onLongPress: (clientX: number, clientY: number) => void) {
 // In the media viewer — which always shows the complete original, both
 // for a plain image tap and for the 「查看原图」 entry — a ~500ms press
 // opens the app's context menu at the press point, carrying the
-// 「下载图片」 item (see MediaViewer). Gesture arbitration: moving more
+// 「下载原图」 item (see MediaViewer). Gesture arbitration: moving more
 // than the tolerance cancels the press (a pan or scroll wins), a
 // second finger cancels it outright (pinch zoom wins), and once the
 // press has fired, the click the finger lift leaves behind is
@@ -692,33 +727,84 @@ function useViewerImageLongPress(onFire: (x: number, y: number) => void) {
   return { pressHandlers, guardClickCapture };
 }
 
-// Saves the viewer's original image through the browser's own save
-// capability. An a[download] click alone does not actually save on
-// mobile browsers (iOS Safari ignores it), so the primary path is the
-// Web Share API with a File: the system share sheet offers the native
-// 「保存图像 / 存储到相册」 entry. navigator.share must be invoked from
-// inside the user-gesture task, so MediaViewer prefetches the File
-// when the viewer opens and the menu item's onSelect (which runs
-// synchronously in the menu button's click handler) hands that ready
-// File straight to shareImageFile — no await sits between the tap and
-// the share call. Fallbacks, in order: a[download] on the File's
-// object URL (the desktop path), then opening the original's direct
-// URL. Every outcome is reported honestly through onNotify — a
-// cancelled share sheet stays silent, and a failure says so.
+// Saves an original chat image through the browser's own save
+// capability (task 137, CEO 2026-12-11: 「下载原图」 in the chat
+// image's right-click / long-press menu and a download button beside
+// the viewer's close button, working on desktop and mobile alike).
+// The right mechanism differs per platform, so the save branches:
+//  - iPhone / iPad (Safari and every iOS browser, all WebKit):
+//    a[download] does not save to Photos there, so the primary path
+//    is the Web Share API with a File — the system share sheet
+//    offers the native 「保存图像 / 存储到相册」 entry. iPadOS reports
+//    a desktop Macintosh UA, so it is told apart by touch points.
+//  - Desktop (Chrome / Edge / Firefox / Safari) and Android
+//    browsers: a[download] on the fetched File's object URL is a
+//    real download with the original filename — even where the
+//    share API exists (desktop Safari/Chrome), a download request
+//    must download, not open a share sheet.
+//  - If the bytes cannot be fetched at all (expired URL, CORS,
+//    offline), the original's direct URL opens in a new tab as the
+//    last resort, with a hint for saving from there.
+// navigator.share must be invoked from inside the user-gesture
+// task, so callers prefetch the File before the tap lands
+// (MediaViewer on open, the message menu on open) and hand the
+// ready File straight in — no await sits between the tap and the
+// share call on the iOS path. Every outcome is reported honestly
+// through onNotify — a cancelled share sheet stays silent, and a
+// failure says so.
 type FileShareNavigator = Navigator & {
   canShare?: (data: { files: File[] }) => boolean;
   share?: (data: { files: File[] }) => Promise<void>;
 };
 
+function isAppleTouchDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent;
+  return (
+    /iP(hone|ad|od)/.test(ua) ||
+    // iPadOS 13+ masquerades as desktop Safari on a Mac.
+    (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
+  );
+}
+
+const IMAGE_EXT_BY_MIME: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/avif": "avif",
+  "image/svg+xml": "svg",
+  "image/bmp": "bmp",
+  "image/heic": "heic",
+  "image/heif": "heif",
+};
+
+// The saved file keeps the original name; when that name carries no
+// extension (some generated images arrive bare), one is derived
+// from the actual bytes' type so the download opens as an image
+// everywhere instead of an extensionless mystery file.
+function originalImageFileName(media: Media, blobType: string): string {
+  const name = (media.name || "image").trim() || "image";
+  if (/\.[A-Za-z0-9]{2,5}$/.test(name)) return name;
+  const ext =
+    IMAGE_EXT_BY_MIME[blobType] ??
+    IMAGE_EXT_BY_MIME[media.mime ?? ""] ??
+    "png";
+  return `${name}.${ext}`;
+}
+
 async function fetchImageFile(media: Media): Promise<File | null> {
   if (!media.url) return null;
   try {
-    const res = await fetch(media.url);
+    // Bytes come from the blob-key image cache when present (the
+    // thumbnail already cached them); resolveCachedImage falls
+    // back to the signed URL, fetched force-cache as before.
+    const cached = await resolveCachedImage(media.blobKey, media.url);
+    const res = await fetch(cached ?? media.url, { cache: "force-cache" });
     if (!res.ok) return null;
     const blob = await res.blob();
-    return new File([blob], media.name || "image", {
-      type: blob.type || media.mime || "image/png",
-    });
+    const type = blob.type || media.mime || "image/png";
+    return new File([blob], originalImageFileName(media, type), { type });
   } catch {
     return null;
   }
@@ -737,9 +823,9 @@ function canShareImageFile(file: File): boolean {
   }
 }
 
-// Invokes the system share sheet for the image file. Returns true when
-// the sheet was invoked; a non-abort failure falls back to a plain
-// download of the same File.
+// Invokes the system share sheet for the image file (the iOS save
+// path). Returns true when the sheet was invoked; a non-abort
+// failure falls back to a plain download of the same File.
 function shareImageFile(
   file: File,
   onNotify?: (text: string) => void,
@@ -757,38 +843,47 @@ function shareImageFile(
   return true;
 }
 
-// a[download] hand-off for a ready File (desktop path, and the
-// fallback when file sharing is unavailable or itself fails).
+// a[download] hand-off for a ready File (desktop + Android path,
+// and the fallback when file sharing is unavailable or itself
+// fails). The object URL lives a while after the click: some
+// browsers (Safari especially) resolve the download lazily, and
+// revoking too early can abort the save.
 function downloadImageFile(file: File, onNotify?: (text: string) => void) {
   try {
     const objectUrl = URL.createObjectURL(file);
     const a = document.createElement("a");
     a.href = objectUrl;
     a.download = file.name || "image";
+    a.rel = "noopener";
     document.body.appendChild(a);
     a.click();
     a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 4000);
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
     onNotify?.("已开始下载");
   } catch {
     onNotify?.("保存失败，请重试");
   }
 }
 
-// The 「下载图片」 menu item's action. With the prefetched File ready,
-// the share sheet is invoked synchronously inside the click task,
-// keeping the gesture chain the Web Share API requires; if the fetch
-// is somehow still in flight, it is awaited first (a same-origin fetch
-// lands well inside the browser's transient-activation window).
+// The 「下载原图」 action shared by the chat menu item, the viewer
+// download button and the viewer's long-press menu. With the
+// prefetched File ready, the platform branch runs synchronously
+// inside the click task, keeping the gesture chain the Web Share
+// API requires on iOS; if the fetch is somehow still in flight it
+// is awaited first (a cached same-URL fetch lands well inside the
+// browser's transient-activation window).
 function saveOriginalImage(
   media: Media,
   readyFile: File | null,
   pendingFile: Promise<File | null> | null,
   onNotify?: (text: string) => void,
 ) {
+  const deliver = (file: File) => {
+    if (isAppleTouchDevice() && shareImageFile(file, onNotify)) return;
+    downloadImageFile(file, onNotify);
+  };
   if (readyFile) {
-    if (shareImageFile(readyFile, onNotify)) return;
-    downloadImageFile(readyFile, onNotify);
+    deliver(readyFile);
     return;
   }
   void (async () => {
@@ -797,14 +892,18 @@ function saveOriginalImage(
     if (!file) {
       if (media.url) {
         window.open(media.url, "_blank", "noopener,noreferrer");
-        onNotify?.("已打开原图");
+        onNotify?.(
+          isAppleTouchDevice() ||
+            window.matchMedia("(pointer: coarse)").matches
+            ? "已打开原图，长按图片可保存"
+            : "已打开原图，可右键另存为",
+        );
       } else {
         onNotify?.("保存失败，请重试");
       }
       return;
     }
-    if (shareImageFile(file, onNotify)) return;
-    downloadImageFile(file, onNotify);
+    deliver(file);
   })();
 }
 
@@ -817,11 +916,13 @@ function Avatar({
   member: Member;
   size?: number;
 }) {
-  // The CEO's own uploaded photo.
+  // The CEO's own uploaded photo (byte-cached under its stable
+  // blob key; placeholder disc color shows until it resolves).
+  const cachedAvatar = useCachedImageSrc(member.avatarBlobKey, member.avatarUrl);
   if (member.avatarUrl) {
     return (
       <img
-        src={member.avatarUrl}
+        src={cachedAvatar ?? undefined}
         alt={member.name}
         draggable={false}
         className="long-press-target shrink-0 select-none rounded-full object-cover"
@@ -1084,41 +1185,53 @@ function buildMarkdownHtml(body: string, names: string[]): string {
 
 const MarkdownBody = memo(function MarkdownBody({
   body,
-  members,
+  names,
   onAccentBg,
+  deferInitial,
+  waitForViewport,
 }: {
   body: string;
-  members: Member[];
+  names: string[];
   onAccentBg: boolean;
+  deferInitial: boolean;
+  waitForViewport: boolean;
 }): ReactNode {
-  // Depend on the member NAMES only, never the members array identity:
-  // every getState that changes any member field (status, active task)
-  // ships a fresh array, and keying the parse on it re-ran
-  // marked+DOMPurify for every visible bubble on every poll update —
-  // a main-thread stall that read as the app freezing, then suddenly
-  // refreshing (2026-12-11). Names change only when the roster does.
-  const namesKey = members.map((m) => m.name).join("\u0000");
-  const html = useMemo(() => {
-    const names = ["所有人", ...namesKey.split("\u0000")]
-      .filter(Boolean)
-      .sort((a, b) => b.length - a.length);
-    return buildMarkdownHtml(body, names);
-  }, [body, namesKey]);
-  // Preserve the text nodes while the menu opens and closes, so stored
-  // ranges and active selections survive those renders.
-  const markup = useMemo(() => ({ __html: html }), [html]);
+  const [rendered, setRendered] = useState(() => deferInitial || waitForViewport ? null : ({
+    body, names, markup: { __html: buildMarkdownHtml(body, names) },
+  }));
+  const previewRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (rendered?.body === body && rendered.names === names) return;
+    const queue = () => scheduleMarkdown(() => {
+      setRendered({ body, names, markup: { __html: buildMarkdownHtml(body, names) } });
+    });
+    const preview = previewRef.current;
+    if (rendered || !waitForViewport || !preview || typeof IntersectionObserver === "undefined") return queue();
+
+    let cancel: (() => void) | undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      observer.disconnect();
+      cancel = queue();
+    }, { root: preview.closest(".chat-scrollbar"), rootMargin: "600px 0px" });
+    observer.observe(preview);
+    return () => {
+      observer.disconnect();
+      cancel?.();
+    };
+  }, [body, names, rendered, waitForViewport]);
+  if (!rendered) {
+    return <div ref={previewRef} aria-busy="true" className="whitespace-pre-wrap break-words">
+      {body.length > 160 ? body.slice(0, 160) + "…" : body}
+    </div>;
+  }
   return (
     <div
       className={`md-body${onAccentBg ? " md-on-accent" : ""}`}
-      dangerouslySetInnerHTML={markup}
+      dangerouslySetInnerHTML={rendered.markup}
     />
   );
-}, (prev, next) =>
-  prev.body === next.body &&
-  prev.onAccentBg === next.onAccentBg &&
-  prev.members.map((m) => m.name).join("\u0000") ===
-    next.members.map((m) => m.name).join("\u0000"),
-);
+});
 
 function messageWordAtPoint(bubble: HTMLElement, x: number, y: number): Range | undefined {
   const doc = document as Document & {
@@ -1511,13 +1624,12 @@ function AutoAcceptHint({ task }: { task: Task }) {
 // and system status (title / assignee / status). Replies to him — the
 // GM's and every member's — are standalone chat messages, never shown
 // inside the card.
-function TaskCard({ task, members, onOpen, onRework }: {
+const TaskCard = memo(function TaskCard({ task, assignee, onOpen, onRework }: {
   task: Task;
-  members: Member[];
+  assignee: Member | undefined;
   onOpen: (taskId: number) => void;
   onRework: (task: Task) => void;
 }) {
-  const assignee = members.find((m) => m.id === task.assigneeId);
   // A GM-self-run task an assistant carried shows the assistant as its
   // handler; member-run tasks keep the member's own name regardless.
   const assistantNo = rowAssistantNo(assignee, task.assistantNo);
@@ -1559,7 +1671,18 @@ function TaskCard({ task, members, onOpen, onRework }: {
       </div>
     </div>
   );
-}
+}, (previous, next) =>
+  previous.task === next.task &&
+  previous.onOpen === next.onOpen &&
+  previous.onRework === next.onRework &&
+  // The card shows only the assignee's name/department (and role,
+  // for the assistant identity) — a re-signed avatar URL or a quota
+  // tick on the member object must not re-render every card.
+  previous.assignee?.id === next.assignee?.id &&
+  previous.assignee?.name === next.assignee?.name &&
+  previous.assignee?.department === next.assignee?.department &&
+  previous.assignee?.role === next.assignee?.role,
+);
 
 function taskCardElement(taskId: number) {
   return document.querySelector<HTMLElement>(`[data-task-card="${taskId}"]`);
@@ -1616,6 +1739,11 @@ type ExpandOrigin = {
   width: number;
   height: number;
   radius: number;
+  // Live source element (media viewer): re-measured on close so the
+  // shrink lands on the thumbnail's CURRENT rect even if the chat
+  // scrolled/shifted while the preview was open, and hidden while
+  // the preview shows so one image never appears twice.
+  el?: HTMLElement | null;
 };
 
 function captureExpandOrigin(el: Element | null | undefined): ExpandOrigin | null {
@@ -1631,10 +1759,15 @@ function captureExpandOrigin(el: Element | null | undefined): ExpandOrigin | nul
     // rounded-full computes to a huge radius; the visible corner is
     // capped by half the smaller side.
     radius: Math.min(radius, rect.width / 2, rect.height / 2),
+    el: el instanceof HTMLElement ? el : null,
   };
 }
 
-function expandFrames(panel: HTMLElement, origin: ExpandOrigin): Keyframe[] | null {
+function expandFrames(
+  panel: HTMLElement,
+  origin: ExpandOrigin,
+  withShadow = true,
+): Keyframe[] | null {
   const target = panel.getBoundingClientRect();
   if (!target.width || !target.height) return null;
   if (origin.top + origin.height <= 0 || origin.top >= window.innerHeight) return null;
@@ -1652,10 +1785,59 @@ function expandFrames(panel: HTMLElement, origin: ExpandOrigin): Keyframe[] | nu
       // Counter-scaled so the visible corner matches the tapped
       // element's radius at the start, then morphs to the panel's.
       borderRadius: `${origin.radius / sx}px / ${origin.radius / sy}px`,
-      boxShadow: TASK_PANEL_SHADOW_TRANSPARENT,
+      // The media viewer (task 137) grows the image/video element
+      // itself — no panel, so no shadow to ease in or out.
+      ...(withShadow ? { boxShadow: TASK_PANEL_SHADOW_TRANSPARENT } : {}),
       opacity: 1,
     },
-    { transform: "none", borderRadius: endRadius, boxShadow: TASK_PANEL_SHADOW, opacity: 1 },
+    {
+      transform: "none",
+      borderRadius: endRadius,
+      ...(withShadow ? { boxShadow: TASK_PANEL_SHADOW } : {}),
+      opacity: 1,
+    },
+  ];
+}
+
+// Media viewer frames (task 137 follow-up, CEO 2026-12-11): chat
+// thumbnails are object-cover cropped to a clamped box ratio
+// (0.5..2.35, square in grids) while the preview shows the full
+// natural ratio. The generic expandFrames non-uniform scale
+// (sx != sy) squashes the full image into the thumbnail box, so on
+// close the landing frame's content does not match the cropped
+// thumbnail and it visibly jumps. Instead: uniform cover scale
+// (content matches the thumbnail's crop exactly) + clip-path inset
+// animating the crop window open to the full frame. Landing rect,
+// content crop and corner radius all coincide with the thumbnail.
+function mediaExpandFrames(
+  panel: HTMLElement,
+  origin: ExpandOrigin,
+): Keyframe[] | null {
+  const target = panel.getBoundingClientRect();
+  if (!target.width || !target.height) return null;
+  if (origin.top + origin.height <= 0 || origin.top >= window.innerHeight) return null;
+  const k = Math.max(origin.width / target.width, origin.height / target.height);
+  const x = origin.left + origin.width / 2 - (target.left + target.width / 2);
+  const y = origin.top + origin.height / 2 - (target.top + target.height / 2);
+  const insetX = Math.max(0, ((target.width * k - origin.width) / 2 / (target.width * k)) * 100);
+  const insetY = Math.max(0, ((target.height * k - origin.height) / 2 / (target.height * k)) * 100);
+  const cs = getComputedStyle(panel);
+  const endRadius =
+    `${cs.borderTopLeftRadius} ${cs.borderTopRightRadius} ` +
+    `${cs.borderBottomRightRadius} ${cs.borderBottomLeftRadius}`;
+  return [
+    {
+      transform: `translate(${x}px, ${y}px) scale(${k})`,
+      clipPath: `inset(${insetY}% ${insetX}% ${insetY}% ${insetX}% round ${origin.radius / k}px)`,
+      borderRadius: `${origin.radius / k}px`,
+      opacity: 1,
+    },
+    {
+      transform: "none",
+      clipPath: `inset(0% 0% 0% 0% round ${cs.borderTopLeftRadius})`,
+      borderRadius: endRadius,
+      opacity: 1,
+    },
   ];
 }
 
@@ -1826,6 +2008,13 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
   // sidebar card and shrinks back into it, like every other card.
   expandOrigin?: ExpandOrigin | null;
 }) {
+  const details = useQuery({
+    queryKey: ["taskDetails", task.id, task.updatedAt],
+    queryFn: () => api.getTaskDetails({ taskId: task.id }),
+  });
+  const detail = details.data?.detail ?? task.detail;
+  const dispatch = details.data?.dispatchContext ?? task.dispatchContext;
+  const detailStatus = details.isPending ? "正在加载…" : details.isError ? "详情加载失败" : null;
   const dialog = useRef<HTMLDialogElement>(null);
   const panel = useRef<HTMLElement>(null);
   const scrim = useRef<HTMLDivElement>(null);
@@ -1967,18 +2156,18 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
             </div>
             <section className="task-details-section">
               <h3>任务输入</h3>
-              <p className="task-details-text">{task.detail.trim() ? task.detail : "暂无任务说明"}</p>
+              <p className="task-details-text">{detail.trim() ? detail : detailStatus ?? "暂无任务说明"}</p>
             </section>
             <section className="task-details-section">
               <h3>派发上下文</h3>
-              {task.dispatchContext ? (
+              {dispatch ? (
                 <dl className="task-dispatch-context">
-                  <div><dt>相关上下文</dt><dd className="task-details-text">{task.dispatchContext.context}</dd></div>
-                  <div><dt>员工卡</dt><dd className="task-details-text">{task.dispatchContext.employeeCard}</dd></div>
-                  <div><dt>口令集</dt><dd className="task-details-text">{task.dispatchContext.commands}</dd></div>
-                  <div><dt>总经理发言</dt><dd className="task-details-text">{task.dispatchContext.gmMessage}</dd></div>
+                  <div><dt>相关上下文</dt><dd className="task-details-text">{dispatch.context}</dd></div>
+                  <div><dt>员工卡</dt><dd className="task-details-text">{dispatch.employeeCard}</dd></div>
+                  <div><dt>口令集</dt><dd className="task-details-text">{dispatch.commands}</dd></div>
+                  <div><dt>总经理发言</dt><dd className="task-details-text">{dispatch.gmMessage}</dd></div>
                 </dl>
-              ) : <p className="task-details-text">暂无记录</p>}
+              ) : <p className="task-details-text">{detailStatus ?? "暂无记录"}</p>}
             </section>
           </div>
         </div>
@@ -2003,14 +2192,16 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
 
 type TypingSignal = State["typingSignals"][number];
 
-function TypingIndicator({
+const TypingIndicator = memo(function TypingIndicator({
   signal,
   member,
   assistantAvatarUrl,
+  assistantAvatarKey,
 }: {
   signal: TypingSignal;
   member: Member;
   assistantAvatarUrl: string | null;
+  assistantAvatarKey?: string | null;
 }) {
   // A signal carrying an assistant number (memberId is the GM's) is
   // the assistant typing, and renders with the shared assistant
@@ -2025,30 +2216,23 @@ function TypingIndicator({
   const [phase, setPhase] = useState<"typing" | "paused">("typing");
 
   useEffect(() => {
-    let alive = true;
-    let timer = 0;
-    // Deterministic per-signal variation: typing stretches land in the
-    // 2–4s band, pauses in the 3–4.5s band (never under the 3s floor).
+    let timer: number | undefined;
     const typeMs = 2000 + ((signal.id * 733) % 2000);
     const pauseMs = 3000 + ((signal.id * 517) % 1500);
     const cycle = (typing: boolean) => {
-      if (!alive) return;
+      if (document.visibilityState !== "visible") return;
       setPhase(typing ? "typing" : "paused");
-      timer = window.setTimeout(
-        () => {
-          if (!alive) return;
-          // No self-retirement: keep alternating until the parent
-          // stops rendering this indicator (the member's reply has
-          // landed, or the signal hit the safety cap in typingActive).
-          cycle(!typing);
-        },
-        typing ? typeMs : pauseMs,
-      );
+      timer = window.setTimeout(() => cycle(!typing), typing ? typeMs : pauseMs);
     };
-    cycle(true);
-    return () => {
-      alive = false;
+    const sync = () => {
       window.clearTimeout(timer);
+      cycle(true);
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", sync);
     };
   }, [signal.id]);
 
@@ -2056,7 +2240,7 @@ function TypingIndicator({
     <div className="fade-in flex justify-start px-3 py-[3px]">
       <div className="mr-2 w-9 shrink-0">
         {assistantNo != null ? (
-          <AssistantAvatar url={assistantAvatarUrl} size={36} />
+          <AssistantAvatar url={assistantAvatarUrl} cacheKey={assistantAvatarKey} size={36} />
         ) : (
           <Avatar member={member} size={36} />
         )}
@@ -2085,7 +2269,16 @@ function TypingIndicator({
       </div>
     </div>
   );
-}
+}, (previous, next) =>
+  previous.signal === next.signal &&
+  previous.member.id === next.member.id &&
+  previous.member.name === next.member.name &&
+  previous.member.department === next.member.department &&
+  previous.member.title === next.member.title &&
+  previous.member.role === next.member.role &&
+  previous.member.avatarBlobKey === next.member.avatarBlobKey &&
+  previous.assistantAvatarKey === next.assistantAvatarKey,
+);
 
 /* ---------------------------- media display box ---------------------------- */
 // Chat images and videos render inside a display box, the way mature IM
@@ -2142,13 +2335,48 @@ function mediaBox(
   return { width, ratio: clamped, cropped: natural != null && Math.abs(ratio - clamped) > 0.01 };
 }
 
-function ImageMedia({ media, onOpen }: { media: Media; onOpen: (media: Media) => void }) {
+// Native loading="lazy" covers plain URLs. The stable-key byte cache
+// fetches explicitly, so delay entering that path until the thumbnail
+// approaches the scroller. The full viewer can still load immediately.
+function useTimelineImage(media: Media) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [nearViewport, setNearViewport] = useState(false);
+  useEffect(() => {
+    if (!media.blobKey || !media.url || nearViewport) return;
+    const element = ref.current;
+    if (!element || typeof IntersectionObserver === "undefined") {
+      setNearViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect();
+        setNearViewport(true);
+      }
+    }, { root: element.closest(".chat-scrollbar"), rootMargin: "600px 0px" });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [media.blobKey, media.url, nearViewport]);
+  const src = useCachedImageSrc(media.blobKey, !media.blobKey || nearViewport ? media.url : null);
+  return { ref, src };
+}
+
+function ImageMedia({
+  media,
+  onOpen,
+}: {
+  media: Media;
+  onOpen: (media: Media, origin?: ExpandOrigin | null) => void;
+}) {
+  const sizeKey = media.blobKey ?? media.url;
   const [natural, setNatural] = useState<NaturalSize | null>(() =>
-    media.url ? (naturalSizeCache.get(media.url) ?? null) : null,
+    sizeKey ? (naturalSizeCache.get(sizeKey) ?? null) : null,
   );
+  const { ref, src } = useTimelineImage(media);
   const box = mediaBox(natural, 4 / 3);
   return (
     <button
+      ref={ref}
       type="button"
       aria-label={`查看图片 ${media.name}`}
       className="pressable block overflow-hidden rounded-2xl"
@@ -2159,11 +2387,11 @@ function ImageMedia({ media, onOpen }: { media: Media; onOpen: (media: Media) =>
         width: box.width,
         maxWidth: "100%",
       }}
-      onClick={() => onOpen(media)}
+      onClick={(e) => onOpen(media, captureExpandOrigin(e.currentTarget))}
     >
       <span className="relative block w-full" style={{ aspectRatio: String(box.ratio) }}>
         <img
-          src={media.url}
+          src={src ?? undefined}
           alt={media.name}
           loading="lazy"
           className="absolute inset-0 h-full w-full object-cover"
@@ -2172,7 +2400,7 @@ function ImageMedia({ media, onOpen }: { media: Media; onOpen: (media: Media) =>
               w: e.currentTarget.naturalWidth,
               h: e.currentTarget.naturalHeight,
             };
-            if (media.url) rememberNaturalSize(media.url, size);
+            if (sizeKey) rememberNaturalSize(sizeKey, size);
             setNatural(size);
           }}
         />
@@ -2189,7 +2417,13 @@ function ImageMedia({ media, onOpen }: { media: Media; onOpen: (media: Media) =>
   );
 }
 
-function VideoMedia({ media, onOpen }: { media: Media; onOpen: (media: Media) => void }) {
+function VideoMedia({
+  media,
+  onOpen,
+}: {
+  media: Media;
+  onOpen: (media: Media, origin?: ExpandOrigin | null) => void;
+}) {
   const [natural, setNatural] = useState<NaturalSize | null>(() =>
     media.url ? (naturalSizeCache.get(media.url) ?? null) : null,
   );
@@ -2225,7 +2459,9 @@ function VideoMedia({ media, onOpen }: { media: Media; onOpen: (media: Media) =>
         type="button"
         aria-label={`播放视频 ${media.name}`}
         className="absolute inset-0 flex items-center justify-center"
-        onClick={() => onOpen(media)}
+        onClick={(e) =>
+          onOpen(media, captureExpandOrigin(e.currentTarget.parentElement))
+        }
       >
         <span
           className="flex items-center justify-center rounded-full"
@@ -2252,14 +2488,14 @@ function VideoMedia({ media, onOpen }: { media: Media; onOpen: (media: Media) =>
 
 /* -------------------------------- media card ------------------------------- */
 
-function MediaCard({
+const MediaCard = memo(function MediaCard({
   media,
   isCeo,
   onOpen,
 }: {
   media: Media;
   isCeo: boolean;
-  onOpen: (media: Media) => void;
+  onOpen: (media: Media, origin?: ExpandOrigin | null) => void;
 }) {
   if (media.kind === "image") {
     return media.url ? (
@@ -2304,7 +2540,7 @@ function MediaCard({
         border: "1px solid var(--border)",
         maxWidth: 264,
       }}
-      onClick={() => onOpen(media)}
+      onClick={(e) => onOpen(media, captureExpandOrigin(e.currentTarget))}
     >
       <span
         className="flex shrink-0 items-center justify-center rounded-xl"
@@ -2320,7 +2556,7 @@ function MediaCard({
       </span>
     </button>
   );
-}
+});
 
 function MediaPlaceholder({ media, isCeo }: { media: Media; isCeo: boolean }) {
   return (
@@ -2395,22 +2631,6 @@ function stageDetailText(detail: string): string {
   return text;
 }
 
-// Task 91 + task 111: while a reader's own tap is unfolding/folding a
-// stage bar, every AUTOMATIC bottom re-pin in the stream stands down
-// until this instant. The one exception is the bar's own expand pin
-// (task 111): a reader who was AT the very bottom when they tapped
-// expand stays pinned to the bottom through the unfold, so the whole
-// stream slides up and the newest message never drops below the fold.
-// Tapping a bar near the bottom used to yank the view to the newest
-// message through two paths at once: the bar's own pin effect re-ran
-// on the `expanded` change, and the task-89 ResizeObserver re-pin
-// treated the fold animation's height change as growth to follow.
-// The hold covers the fold animation (~520ms) plus the observer's
-// debounce (~360ms) with margin; arrival-driven follow behaviour
-// outside a toggle is untouched (the stream's main follow positioning
-// never consults this — only the re-pin checks do).
-let stageToggleHoldUntil = 0;
-
 // Three dots hopping in a wave behind an in-progress stage title
 // (正在派发…), same rhythm as the 进行中 characters on a task card
 // (CEO, 2026-12-10). Decorative only — the title text carries the
@@ -2446,12 +2666,13 @@ function StageJumpDots() {
 // pixel for pixel.
 function useStageTuck(
   ref: RefObject<HTMLDivElement | null>,
+  enabled: boolean,
   widthFromChildren = false,
 ): { tuckPx: number; compact: boolean; bubbleWidth: number } {
   const [size, setSize] = useState({ height: 0, width: 0 });
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!el) return;
+    if (!enabled || !el) return;
     const measure = () => {
       const rect = el.getBoundingClientRect();
       const width = widthFromChildren
@@ -2475,7 +2696,7 @@ function useStageTuck(
       for (const child of Array.from(el.children)) ro.observe(child);
     }
     return () => ro.disconnect();
-  }, [ref, widthFromChildren]);
+  }, [enabled, ref, widthFromChildren]);
   const { height, width: bubbleWidth } = size;
   // Short-bubble compact tuck (CEO, 2026-12-11): a single-line bubble
   // (content ≲ 50px tall) can be much narrower than the 450px-minimum
@@ -2497,7 +2718,7 @@ function useStageTuck(
   };
 }
 
-function StageBar({
+const StageBar = memo(function StageBar({
   events,
   tuckPx = 24,
   compact = false,
@@ -2543,11 +2764,22 @@ function StageBar({
   // while this bar is on screen plays the entrance (and the box
   // extension that comes with it). A remount therefore never replays.
   const [initialIds] = useState(() => new Set(events.map((ev) => ev.id)));
-  const sorted = [...events].sort((a, b) => a.id - b.id);
+  const sorted = useMemo(() => [...events].sort((a, b) => a.id - b.id), [events]);
   const first = sorted[0];
   const last = sorted[sorted.length - 1];
   const terminal = last ? STAGE_TERMINAL.has(last.stage) : false;
   const expanded = expandedOverride ?? false;
+  const detailIds = useMemo(() => sorted.filter((event) => !event.detail).map((event) => event.id), [sorted]);
+  const details = useQuery({
+    queryKey: ["stageDetails", first?.messageId, detailIds],
+    enabled: expanded && first != null && detailIds.length > 0,
+    queryFn: () => api.getStageDetails({ messageId: first!.messageId, eventIds: detailIds }),
+    staleTime: Infinity,
+    placeholderData: (previous) => previous,
+  });
+  const detailById = useMemo(() => new Map(details.data?.map((event) => [event.id, event.detail])),
+    [details.data]);
+
   // Fold/unfold animation (CEO, 2026-12-10): the detail region's
   // height is animated frame by frame from its measured pixel height
   // (Web Animations API), not by a CSS grid-rows transition — the
@@ -2564,12 +2796,6 @@ function StageBar({
   const prevExpandedRef = useRef(expanded);
   const regionAnimRef = useRef<Animation | null>(null);
   const innerAnimRef = useRef<Animation | null>(null);
-  // Task 111: set by the toggle tap (before the state flips) when the
-  // reader is expanding while sitting at the very bottom of the
-  // stream; the fold effect then pins scrollTop to the bottom frame
-  // by frame for the unfold's duration. Expanding from anywhere else
-  // (even near the bottom) keeps the task-91 in-place behaviour.
-  const expandPinRef = useRef(false);
   const [detailVisible, setDetailVisible] = useState(expanded);
   useLayoutEffect(() => {
     const region = regionRef.current;
@@ -2577,83 +2803,22 @@ function StageBar({
     // Mount only: later height changes are the toggle effect's job.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  // The bar itself only grows in when its first stage is fresh (the
-  // message was just sent); a historical bar mounting on reload or
-  // scroll-back appears settled, with no height animation.
-  const [animateMount] = useState(
-    () =>
-      !terminal &&
-      last != null &&
-      Date.now() - new Date(last.createdAt).getTime() < 15_000 &&
-      // First-open phase: render settled from the start. Latching the
-      // animation class here and suppressing it via .chat-initial only
-      // postpones it — removing that class releases stage-grow and the
-      // bar visibly shrinks then regrows (v0.1.1211-7).
-      !(typeof document !== "undefined" && document.querySelector(".chat-initial")),
-  );
   useEffect(() => {
     if (terminal) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [terminal]);
-  // Bottom anchoring (CEO 2026-12-10, the key point): when the box
-  // extends downward for a NEW ROW, a reader who is at the bottom must
-  // stay at the bottom: the whole stream slides up in step with the
-  // extension, frame by frame, so the newest content never drops below
-  // the fold. The decision is made before the extension gets going
-  // (layout effect: the new row is in the DOM but its grid-rows
-  // entrance still measures ~0), using the same 160px follow threshold
-  // as the rest of the stream; a reader who scrolled up into history
-  // is never yanked back. Any real gesture on the scroller cancels
-  // the pin at once.
-  // Task 91: the pin is for automatic extension ONLY. A run where just
-  // `expanded` flipped is the reader's own tap (or the auto-collapse
-  // riding an arrival, which the count change already covers): the
-  // bar then unfolds/folds in place at the current scroll position —
-  // pinning to scrollHeight threw the view to the newest message
-  // whenever the bar sat within 160px of the bottom but was not the
-  // stream's last element. A toggle moments ago also stands the pin
-  // down for a row that lands during the fold (stageToggleHoldUntil).
-  const eventCount = sorted.length;
-  const prevPinCountRef = useRef(eventCount);
-  useLayoutEffect(() => {
-    const countChanged = prevPinCountRef.current !== eventCount;
-    prevPinCountRef.current = eventCount;
-    if (!countChanged) return;
-    if (Date.now() < stageToggleHoldUntil) return;
-    const root = rootRef.current;
-    const scroller = root?.closest("[data-message-scroll-content]")
-      ?.parentElement?.parentElement as HTMLElement | null | undefined;
-    if (!root || !scroller) return;
-    const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    if (distance >= 160) return;
-    let raf = 0;
-    let cancelled = false;
-    const cancel = () => {
-      cancelled = true;
-      window.cancelAnimationFrame(raf);
+    let timer: number | undefined;
+    const sync = () => {
+      window.clearInterval(timer);
+      if (document.visibilityState !== "visible") return;
+      setNow(Date.now());
+      timer = window.setInterval(() => setNow(Date.now()), 1000);
     };
-    scroller.addEventListener("touchstart", cancel, { passive: true });
-    scroller.addEventListener("wheel", cancel, { passive: true });
-    scroller.addEventListener("pointerdown", cancel);
-    const until = performance.now() + 640;
-    const pin = () => {
-      if (cancelled) return;
-      scroller.scrollTop = scroller.scrollHeight;
-      if (performance.now() < until) raf = window.requestAnimationFrame(pin);
-    };
-    raf = window.requestAnimationFrame(pin);
+    sync();
+    document.addEventListener("visibilitychange", sync);
     return () => {
-      cancel();
-      scroller.removeEventListener("touchstart", cancel);
-      scroller.removeEventListener("wheel", cancel);
-      scroller.removeEventListener("pointerdown", cancel);
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", sync);
     };
-  }, [eventCount, expanded]);
-  // The fold/unfold itself, in the same pre-paint moment the pin
-  // above starts following it, so box, rows, chevron and stream all
-  // move as one motion. A mid-animation tap reverses from the
-  // height currently on screen, never from an endpoint.
+  }, [terminal]);
   useLayoutEffect(() => {
     if (prevExpandedRef.current === expanded) return;
     prevExpandedRef.current = expanded;
@@ -2665,13 +2830,6 @@ function StageBar({
       innerAnimRef.current?.cancel();
       region.style.height = expanded ? "auto" : "0px";
       setDetailVisible(expanded);
-      // Task 111, no animation to ride: land straight at the bottom.
-      if (expanded && expandPinRef.current) {
-        const scroller = rootRef.current?.closest("[data-message-scroll-content]")
-          ?.parentElement?.parentElement as HTMLElement | null | undefined;
-        if (scroller) scroller.scrollTop = scroller.scrollHeight;
-      }
-      expandPinRef.current = false;
       return;
     }
     const from = region.getBoundingClientRect().height;
@@ -2716,44 +2874,6 @@ function StageBar({
       },
     );
     innerAnimRef.current = innerAnim;
-    // Task 111 bottom pin: the reader tapped expand while at the very
-    // bottom (newest-message position), so follow the region's growth
-    // frame by frame — scrollTop tracks scrollHeight through the
-    // whole unfold and the stream slides up as one motion, ending
-    // still exactly at the bottom. A real gesture hands the view
-    // back at once. Collapse never pins (shrinking content is clamped
-    // by the browser and stays at the bottom on its own), and an
-    // expand from anywhere above the bottom never reaches here.
-    let pinCleanup: (() => void) | null = null;
-    if (expanded && expandPinRef.current) {
-      const scroller = rootRef.current?.closest("[data-message-scroll-content]")
-        ?.parentElement?.parentElement as HTMLElement | null | undefined;
-      if (scroller) {
-        let raf = 0;
-        let cancelled = false;
-        const cancel = () => {
-          cancelled = true;
-          window.cancelAnimationFrame(raf);
-        };
-        scroller.addEventListener("touchstart", cancel, { passive: true });
-        scroller.addEventListener("wheel", cancel, { passive: true });
-        scroller.addEventListener("pointerdown", cancel);
-        const until = performance.now() + duration + 120;
-        const pin = () => {
-          if (cancelled) return;
-          scroller.scrollTop = scroller.scrollHeight;
-          if (performance.now() < until) raf = window.requestAnimationFrame(pin);
-        };
-        raf = window.requestAnimationFrame(pin);
-        pinCleanup = () => {
-          cancel();
-          scroller.removeEventListener("touchstart", cancel);
-          scroller.removeEventListener("wheel", cancel);
-          scroller.removeEventListener("pointerdown", cancel);
-        };
-      }
-    }
-    expandPinRef.current = false;
     let superseded = false;
     anim.finished
       .then(() => {
@@ -2768,7 +2888,6 @@ function StageBar({
       });
     return () => {
       superseded = true;
-      pinCleanup?.();
     };
   }, [expanded]);
   if (!first || !last) return null;
@@ -2806,7 +2925,7 @@ function StageBar({
   return (
     <div
       ref={rootRef}
-      className={`max-w-full ${animateMount ? "stage-bar-in" : ""}`}
+      className="max-w-full"
       style={{
         // Width (task 117, CEO 2026-12-11): always exactly the
         // triggering bubble's measured width, floored at 450px — a
@@ -2884,31 +3003,6 @@ function StageBar({
             className="pressable stage-toggle block w-full min-w-0 text-left"
             style={{ minHeight: 20 }}
             onClick={() => {
-              // Task 91: this tap unfolds/folds the bar in place —
-              // hold every automatic bottom re-pin (this bar's
-              // new-row pin above, the stream's ResizeObserver
-              // re-pin and arrival settle check) until the fold
-              // animation and the observer's debounce have both run
-              // their course.
-              stageToggleHoldUntil = Date.now() + 1600;
-              // Task 111 (CEO): expanding while the view sits at the
-              // very bottom (newest-message position) is the one
-              // exception — the interface slides up with the unfold
-              // and stays at the bottom. Judged HERE, before the
-              // height changes, with the same <=24px "anchored"
-              // tolerance the stream uses for bottomAnchored; from
-              // anywhere above that, the original in-place logic is
-              // untouched.
-              if (!expanded) {
-                const scroller = rootRef.current?.closest(
-                  "[data-message-scroll-content]",
-                )?.parentElement?.parentElement as HTMLElement | null | undefined;
-                expandPinRef.current =
-                  scroller != null &&
-                  scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24;
-              } else {
-                expandPinRef.current = false;
-              }
               setExpandedOverride(!expanded);
             }}
           >
@@ -2990,7 +3084,7 @@ function StageBar({
                   region is height 0 and hidden, paragraph included. */}
               {headerDetail && (
                 <p
-                  className="stage-header-detail mt-0.5 break-words text-xs"
+                  className="mt-0.5 break-words text-xs"
                   style={{
                     // Paragraph text (task 94): thinner weight, a
                     // more translucent grey, slightly tighter line
@@ -3028,6 +3122,7 @@ function StageBar({
                   const isNewest = i === sorted.length - 1;
                   const isBottom = ri === sorted.length - 1;
                   const isNew = !initialIds.has(ev.id);
+                  const detail = stageDetailText(ev.detail || detailById.get(ev.id) || "");
                   return (
                     <li key={ev.id} className={isNew ? "stage-row-in" : undefined}>
                       <div className="stage-row-inner">
@@ -3088,7 +3183,7 @@ function StageBar({
                                 {segSecs} 秒
                               </span>
                             </div>
-                            {ev.detail && stageDetailText(ev.detail) && (
+                            {detail && (
                               <p
                                 className="mt-0.5 break-words text-xs"
                                 style={{
@@ -3098,7 +3193,7 @@ function StageBar({
                                   lineHeight: 1.45,
                                 }}
                               >
-                                {stageDetailText(ev.detail)}
+                                {detail}
                               </p>
                             )}
                           </div>
@@ -3114,18 +3209,20 @@ function StageBar({
       </div>
     </div>
   );
-}
+});
 
-function MessageRow({
+const MessageRow = memo(function MessageRow({
   message,
   sender,
   isCeo,
   showName,
   showAvatar,
   task,
-  members,
+  taskAssignee,
+  mentionNames,
+  deferMarkdown,
+  lazyStartupMarkdown,
   flash,
-  animateIn,
   onOpenMember,
   onAvatarMenu,
   onMessageMenu,
@@ -3135,18 +3232,22 @@ function MessageRow({
   onJumpTo,
   stageEvents,
   assistantAvatarUrl,
+  assistantAvatarKey,
 }: {
   message: Message;
   stageEvents?: StageEvent[];
   assistantAvatarUrl: string | null;
+  assistantAvatarKey?: string | null;
   sender: Member | undefined;
   isCeo: boolean;
   showName: boolean;
   showAvatar: boolean;
   task: Task | undefined;
-  members: Member[];
+  taskAssignee: Member | undefined;
+  mentionNames: string[];
+  deferMarkdown: boolean;
+  lazyStartupMarkdown: boolean;
   flash: boolean;
-  animateIn: boolean;
   onOpenMember: (member: Member, origin?: ExpandOrigin | null) => void;
   onAvatarMenu: (e: { clientX: number; clientY: number }, member: Member) => void;
   onMessageMenu: (
@@ -3154,7 +3255,7 @@ function MessageRow({
     message: Message,
     selectWord?: () => void,
   ) => void;
-  onOpenMedia: (media: Media) => void;
+  onOpenMedia: (media: Media, origin?: ExpandOrigin | null) => void;
   onOpenTask: (taskId: number) => void;
   onReworkTask: (task: Task) => void;
   onJumpTo: (id: number) => void;
@@ -3166,7 +3267,7 @@ function MessageRow({
   // media), so its top edge hides in the content's mid-section.
   const contentWrapRef = useRef<HTMLDivElement>(null);
   const { tuckPx: stageTuck, compact: stageCompact, bubbleWidth: stageBubbleWidth } =
-    useStageTuck(contentWrapRef, true);
+    useStageTuck(contentWrapRef, Boolean(stageEvents?.length), true);
   const touchPressRef = useRef(false);
   const bubbleLongPress = useLongPress((x, y) => {
     const bubble = textBubbleRef.current;
@@ -3177,18 +3278,9 @@ function MessageRow({
       bubble && range ? () => selectMessageWord(bubble, range) : undefined,
     );
   });
-  // The entrance animation is latched at mount: this instance plays it
-  // only when the row identity is genuinely new (animateIn). The latch
-  // keeps the class stable across this instance's re-renders (removing
-  // it mid-animation would snap the row), while a remounted instance
-  // of an already-entered row latches false and renders settled — the
-  // entrance can never replay and flash the row a second time. The
-  // animation itself lives on the row root (.msg-in in theme.css), so
-  // avatar, name line and content rise and fade as one unit.
-  const [animate] = useState(animateIn);
   if (message.kind === "system" || !sender) {
     return (
-      <div className={`${animate ? "fade-in " : ""}px-6 py-1.5 text-center`}>
+      <div className="px-6 py-1.5 text-center">
         <p className="text-xs" style={{ color: "var(--dim)" }}>
           {message.body}
         </p>
@@ -3221,13 +3313,13 @@ function MessageRow({
   return (
     <div
       id={`msg-${message.id}`}
-      className={`${animate ? "msg-in " : ""}flex px-3 ${isCeo ? "justify-end" : "justify-start"} py-[3px] ${flash ? "flash-ring" : ""}`}
+      className={`flex px-3 ${isCeo ? "justify-end" : "justify-start"} py-[3px] ${flash ? "flash-ring" : ""}`}
     >
       {!isCeo && (
         <div className="mr-2 w-9 shrink-0">
           {showAvatar ? (
             assistantNo != null ? (
-              <AssistantAvatar url={assistantAvatarUrl} size={36} />
+              <AssistantAvatar url={assistantAvatarUrl} cacheKey={assistantAvatarKey} size={36} />
             ) : (
               <ChatAvatar member={sender} onOpen={onOpenMember} onMenu={onAvatarMenu} />
             )
@@ -3292,7 +3384,7 @@ function MessageRow({
           }}
         >
           {isTaskCard ? (
-            <TaskCard task={task} members={members} onOpen={onOpenTask} onRework={onReworkTask} />
+            <TaskCard task={task} assignee={taskAssignee} onOpen={onOpenTask} onRework={onReworkTask} />
           ) : (
             <>
               {message.media && (
@@ -3315,7 +3407,7 @@ function MessageRow({
                     borderTopRightRadius: isCeo ? 4 : 20,
                   }}
                 >
-                  <MarkdownBody body={message.body} members={members} onAccentBg={isCeo} />
+                  <MarkdownBody body={message.body} names={mentionNames} onAccentBg={isCeo} deferInitial={deferMarkdown} waitForViewport={lazyStartupMarkdown} />
                 </div>
               )}
             </>
@@ -3343,7 +3435,50 @@ function MessageRow({
       )}
     </div>
   );
-}
+}, (previous, next) => {
+  const { sender: previousSender, ...previousProps } = previous;
+  const { sender: nextSender, ...nextProps } = next;
+  if (previousSender !== nextSender) {
+    if (!previousSender || !nextSender || next.showAvatar || previousSender.role !== nextSender.role) return false;
+    if (next.showName && (previousSender.name !== nextSender.name ||
+      previousSender.department !== nextSender.department || previousSender.title !== nextSender.title)) return false;
+  }
+  // Signed URLs are re-minted every snapshot; the blob key is the
+  // identity. A URL-only change (same key) never re-renders a row —
+  // shareConsoleState already stabilizes the strings, this is the
+  // belt to that braces for rows fed from history pages.
+  if (previous.assistantAvatarKey === next.assistantAvatarKey) {
+    previousProps.assistantAvatarUrl = nextProps.assistantAvatarUrl;
+  }
+  if (
+    previous.taskAssignee?.id === next.taskAssignee?.id &&
+    previous.taskAssignee?.name === next.taskAssignee?.name &&
+    previous.taskAssignee?.department === next.taskAssignee?.department &&
+    previous.taskAssignee?.role === next.taskAssignee?.role
+  ) {
+    previousProps.taskAssignee = nextProps.taskAssignee;
+  }
+  if (
+    previous.message !== next.message &&
+    previous.message.media?.blobKey != null &&
+    previous.message.media.blobKey === next.message.media?.blobKey
+  ) {
+    const { media: _previousMedia, ...previousRest } = previous.message;
+    const { media: _nextMedia, ...nextRest } = next.message;
+    if (
+      (Object.keys(nextRest) as (keyof typeof nextRest)[]).every(
+        (key) => previousRest[key] === nextRest[key],
+      ) &&
+      previous.message.media.kind === next.message.media?.kind &&
+      previous.message.media.name === next.message.media?.name
+    ) {
+      previousProps.message = nextProps.message;
+    }
+  }
+  return (Object.keys(nextProps) as (keyof typeof nextProps)[]).every(
+    (key) => previousProps[key] === nextProps[key],
+  );
+});
 
 /* --------------------------- image grid (task 90) --------------------------- */
 // A run of consecutive image-only messages from one send (the server
@@ -3359,17 +3494,15 @@ function MessageRow({
 // the msg-<id> anchor so quote-jumps and the flash highlight land on
 // the exact image.
 
-function ImageGridCell({
+const ImageGridCell = memo(function ImageGridCell({
   message,
   flash,
-  animateIn,
   onOpenMedia,
   onMessageMenu,
 }: {
   message: Message;
   flash: boolean;
-  animateIn: boolean;
-  onOpenMedia: (media: Media) => void;
+  onOpenMedia: (media: Media, origin?: ExpandOrigin | null) => void;
   onMessageMenu: (
     e: { clientX: number; clientY: number },
     message: Message,
@@ -3377,15 +3510,15 @@ function ImageGridCell({
   ) => void;
 }) {
   const media = message.media!;
+  const { ref, src } = useTimelineImage(media);
   const touchPressRef = useRef(false);
   const cellLongPress = useLongPress((x, y) => {
     onMessageMenu({ clientX: x, clientY: y }, message);
   });
-  const [animate] = useState(animateIn);
   return (
     <div
       id={`msg-${message.id}`}
-      className={`long-press-target relative ${animate ? "msg-in " : ""}${flash ? "flash-ring" : ""}`}
+      className={`long-press-target relative ${flash ? "flash-ring" : ""}`}
       style={{ aspectRatio: "1", borderRadius: 10 }}
       {...cellLongPress.handlers}
       onPointerDown={(e) => {
@@ -3401,6 +3534,7 @@ function ImageGridCell({
       }}
     >
       <button
+        ref={ref}
         type="button"
         aria-label={`查看图片 ${media.name}`}
         className="pressable absolute inset-0 block h-full w-full overflow-hidden"
@@ -3411,13 +3545,13 @@ function ImageGridCell({
           lineHeight: 0,
           padding: 0,
         }}
-        onClick={() => {
-          if (media.url) onOpenMedia(media);
+        onClick={(e) => {
+          if (media.url) onOpenMedia(media, captureExpandOrigin(e.currentTarget));
         }}
       >
         {media.url ? (
           <img
-            src={media.url}
+            src={src ?? undefined}
             alt={media.name}
             loading="lazy"
             draggable={false}
@@ -3434,17 +3568,16 @@ function ImageGridCell({
       </button>
     </div>
   );
-}
+});
 
-function ImageGridRow({
+const ImageGridRow = memo(function ImageGridRow({
   messages,
   sender,
   isCeo,
   showName,
   showAvatar,
   flashId,
-  animateIn,
-  cellAnimateIn,
+  rowKeys,
   onOpenMember,
   onAvatarMenu,
   onMessageMenu,
@@ -3452,15 +3585,15 @@ function ImageGridRow({
   onJumpTo,
   stageEvents,
   assistantAvatarUrl,
+  assistantAvatarKey,
 }: {
   messages: Message[];
+  rowKeys: ReadonlyMap<number, number>;
   sender: Member | undefined;
   isCeo: boolean;
   showName: boolean;
   showAvatar: boolean;
   flashId: number | null;
-  animateIn: boolean;
-  cellAnimateIn: (message: Message) => boolean;
   onOpenMember: (member: Member, origin?: ExpandOrigin | null) => void;
   onAvatarMenu: (e: { clientX: number; clientY: number }, member: Member) => void;
   onMessageMenu: (
@@ -3468,17 +3601,17 @@ function ImageGridRow({
     message: Message,
     selectWord?: () => void,
   ) => void;
-  onOpenMedia: (media: Media) => void;
+  onOpenMedia: (media: Media, origin?: ExpandOrigin | null) => void;
   onJumpTo: (id: number) => void;
   stageEvents?: StageEvent[];
   assistantAvatarUrl: string | null;
+  assistantAvatarKey?: string | null;
 }) {
-  const [animate] = useState(animateIn);
   // Stage-bar tuck (task 96 rework): half the image grid's measured
   // height, same rule as the text-bubble rows.
   const gridWrapRef = useRef<HTMLDivElement>(null);
   const { tuckPx: stageTuck, compact: stageCompact, bubbleWidth: stageBubbleWidth } =
-    useStageTuck(gridWrapRef);
+    useStageTuck(gridWrapRef, Boolean(stageEvents?.length));
   const first = messages[0];
   if (!first || !sender) return null;
   // Same identity chrome as MessageRow: the run's first message heads
@@ -3493,13 +3626,13 @@ function ImageGridRow({
   const cols = messages.length === 2 || messages.length === 4 ? 2 : 3;
   return (
     <div
-      className={`${animate ? "msg-in " : ""}flex px-3 ${isCeo ? "justify-end" : "justify-start"} py-[3px]`}
+      className={`flex px-3 ${isCeo ? "justify-end" : "justify-start"} py-[3px]`}
     >
       {!isCeo && (
         <div className="mr-2 w-9 shrink-0">
           {showAvatar ? (
             assistantNo != null ? (
-              <AssistantAvatar url={assistantAvatarUrl} size={36} />
+              <AssistantAvatar url={assistantAvatarUrl} cacheKey={assistantAvatarKey} size={36} />
             ) : (
               <ChatAvatar member={sender} onOpen={onOpenMember} onMenu={onAvatarMenu} />
             )
@@ -3541,10 +3674,9 @@ function ImageGridRow({
         >
           {messages.map((m) => (
             <ImageGridCell
-              key={m.id}
+              key={rowKeys.get(m.id) ?? m.id}
               message={m}
               flash={flashId === m.id}
-              animateIn={cellAnimateIn(m)}
               onOpenMedia={onOpenMedia}
               onMessageMenu={onMessageMenu}
             />
@@ -3568,7 +3700,28 @@ function ImageGridRow({
       )}
     </div>
   );
-}
+}, (previous, next) =>
+  previous.messages.length === next.messages.length &&
+  previous.messages.every((message, index) => message === next.messages[index]) &&
+  previous.sender?.id === next.sender?.id &&
+  previous.sender?.name === next.sender?.name &&
+  previous.sender?.department === next.sender?.department &&
+  previous.sender?.title === next.sender?.title &&
+  previous.sender?.role === next.sender?.role &&
+  previous.sender?.avatarBlobKey === next.sender?.avatarBlobKey &&
+  previous.isCeo === next.isCeo &&
+  previous.showName === next.showName &&
+  previous.showAvatar === next.showAvatar &&
+  previous.flashId === next.flashId &&
+  previous.rowKeys === next.rowKeys &&
+  previous.stageEvents === next.stageEvents &&
+  previous.assistantAvatarKey === next.assistantAvatarKey &&
+  previous.onOpenMember === next.onOpenMember &&
+  previous.onAvatarMenu === next.onAvatarMenu &&
+  previous.onMessageMenu === next.onMessageMenu &&
+  previous.onOpenMedia === next.onOpenMedia &&
+  previous.onJumpTo === next.onJumpTo,
+);
 
 /* ------------------------------- media viewer ------------------------------ */
 
@@ -3577,16 +3730,29 @@ function MediaViewer({
   onClose,
   onNotify,
   closing = false,
+  expandOrigin = null,
 }: {
   media: Media;
   onClose: () => void;
   onNotify?: (text: string) => void;
   closing?: boolean;
+  // Task 137 (CEO 2026-12-11): rect of the chat image/video that was
+  // tapped. With it, the preview grows out of that thumbnail and
+  // shrinks back into it — the same iOS-icon-open expand the task
+  // cards, sidebar settings button, member rows and sidebar task
+  // cards use (task 114/119) — instead of the plain scale-fade.
+  // Opened from a menu (no tapped element) it keeps viewer-in/out.
+  expandOrigin?: ExpandOrigin | null;
 }) {
   // Prefetch the original as a File the moment the viewer opens an
-  // image, so the 「下载图片」 menu item can hand it to the system
-  // share sheet synchronously inside its click — the gesture chain
-  // the Web Share API requires (see saveOriginalImage).
+  // image, so 「下载原图」 (the button beside 关闭, and the long-press
+  // menu item) can hand it to the system share sheet synchronously
+  // inside its click — the gesture chain the Web Share API
+  // requires on iOS (see saveOriginalImage).
+  const cachedImageSrc = useCachedImageSrc(
+    media.kind === "image" ? media.blobKey : null,
+    media.kind === "image" ? media.url : null,
+  );
   const fileRef = useRef<File | null>(null);
   const filePromiseRef = useRef<Promise<File | null> | null>(null);
   useEffect(() => {
@@ -3602,7 +3768,7 @@ function MediaViewer({
 
   // The viewer's own context menu (the same ContextMenu component and
   // styling as the message/member menus), carrying the single
-  // 「下载图片」 item. It is rendered inside the viewer's stacking
+  // 「下载原图」 item. It is rendered inside the viewer's stacking
   // context so it sits above the viewer's backdrop, and it closes
   // through the same ~200ms fade as every other menu. Desktop
   // right-click keeps the native browser menu — no app menu is forced
@@ -3639,7 +3805,7 @@ function MediaViewer({
         y,
         items: [
           {
-            label: "下载图片",
+            label: "下载原图",
             icon: <Download size={16} />,
             onSelect: () =>
               saveOriginalImage(
@@ -3657,6 +3823,117 @@ function MediaViewer({
   // Long-pressing the image (~500ms) opens that menu at the press
   // point; see useViewerImageLongPress for the gesture rules.
   const imageLongPress = useViewerImageLongPress(openImgMenu);
+
+  // Task 137 expand: the image/video element itself grows out of
+  // the tapped thumbnail's rect (position, non-uniform scale and
+  // corner radius on the one non-linear easing, exactly like
+  // expandFrames for the sheets — minus the panel shadow, which a
+  // bare image does not have) and shrinks back into it on close.
+  // The chrome (download / close buttons, filename) fades in once
+  // the media is mostly grown, like sheet content does. Audio and
+  // file previews keep the plain viewer-in/out entrance.
+  const expandable =
+    expandOrigin != null &&
+    !!media.url &&
+    (media.kind === "image" || media.kind === "video");
+  const panelRef = useRef<HTMLDivElement>(null);
+  const mediaElRef = useRef<HTMLElement | null>(null);
+  const expandAnimations = useRef<Animation[]>([]);
+  // When the chat thumbnail already measured the natural size, pin
+  // the preview's box to that aspect up front: the expand's target
+  // rect is then final on the first frame, instead of depending on
+  // the image/video bytes arriving mid-animation and shifting it.
+  const natural = media.url ? (naturalSizeCache.get(media.url) ?? null) : null;
+  const mediaBoxStyle: React.CSSProperties | undefined = natural
+    ? {
+        // Images never upscale past their natural width (as before);
+        // video filled the panel width (as before). Both stay inside
+        // the panel and under 86dvh tall, on any viewport.
+        width: `min(${media.kind === "image" ? natural.w : 768}px, 100%, calc(86dvh * ${natural.w / natural.h}))`,
+        aspectRatio: `${natural.w} / ${natural.h}`,
+      }
+    : undefined;
+  // Hide the chat thumbnail while the preview is open (placeholder
+  // keeps its box, no collapse): the same image must not show twice.
+  // Restored on unmount — the close shrink has landed exactly on it
+  // by then, so the hand-off is invisible.
+  useLayoutEffect(() => {
+    const src = expandable ? expandOrigin?.el : null;
+    if (!src) return;
+    const prev = src.style.visibility;
+    src.style.visibility = "hidden";
+    return () => {
+      src.style.visibility = prev;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useLayoutEffect(() => {
+    if (!expandable || !expandOrigin) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const el = mediaElRef.current;
+    if (!el) return;
+    const frames = mediaExpandFrames(el, expandOrigin);
+    if (!frames) return;
+    expandAnimations.current = [
+      el.animate(frames, { duration: EXPAND_OPEN_MS, easing: EXPAND_EASING }),
+      ...Array.from(
+        panelRef.current?.querySelectorAll<HTMLElement>("[data-viewer-chrome]") ??
+          [],
+      ).map((chrome) =>
+        chrome.animate([{ opacity: 0 }, { opacity: 1 }], {
+          delay: Math.round(150 / 1.5),
+          duration: Math.round(200 / 1.5),
+          easing: "ease-out",
+          fill: "backwards" as FillMode,
+        }),
+      ),
+    ];
+    return () => expandAnimations.current.forEach((a) => a.cancel());
+    // Mount only: the origin is fixed for this opening.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useLayoutEffect(() => {
+    if (!closing || !expandable || !expandOrigin) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const el = mediaElRef.current;
+    if (!el) return;
+    // Re-measure the thumbnail NOW: chat may have scrolled or
+    // shifted (new messages, typing) while the preview was open;
+    // the stale open-time rect lands beside the thumbnail (jump).
+    const liveOrigin =
+      (expandOrigin.el && captureExpandOrigin(expandOrigin.el)) || expandOrigin;
+    const frames = mediaExpandFrames(el, liveOrigin);
+    if (!frames) return;
+    // Closing mid-open continues from the live transform/radius,
+    // not from the resting frame (same rule as the sheets).
+    const current = getComputedStyle(el);
+    const reverseFrames = [...frames].reverse();
+    reverseFrames[0] = {
+      transform: current.transform,
+      clipPath: current.clipPath,
+      borderRadius: current.borderRadius,
+      opacity: current.opacity,
+    };
+    expandAnimations.current.forEach((a) => a.cancel());
+    expandAnimations.current = [
+      el.animate(reverseFrames, {
+        duration: EXPAND_CLOSE_MS,
+        easing: EXPAND_EASING,
+        fill: "forwards",
+      }),
+      ...Array.from(
+        panelRef.current?.querySelectorAll<HTMLElement>("[data-viewer-chrome]") ??
+          [],
+      ).map((chrome) =>
+        chrome.animate(
+          [{ opacity: getComputedStyle(chrome).opacity }, { opacity: 0 }],
+          { duration: Math.round(120 / 1.5), fill: "forwards" as FillMode },
+        ),
+      ),
+    ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [closing]);
+
   return (
     <div className="fixed inset-0 z-[80] flex items-center justify-center p-4">
       <button
@@ -3667,12 +3944,39 @@ function MediaViewer({
         onClick={onClose}
       />
       <div
-        className={`${closing ? "viewer-out" : "viewer-in"} relative flex max-h-[92dvh] w-full max-w-3xl flex-col items-center`}
+        ref={panelRef}
+        className={`${expandable ? "" : closing ? "viewer-out" : "viewer-in"} relative flex max-h-[92dvh] w-full max-w-3xl flex-col items-center`}
         onClickCapture={imageLongPress.guardClickCapture}
       >
+        {media.kind === "image" && media.url && (
+          <button
+            type="button"
+            aria-label="下载原图"
+            title="下载原图"
+            data-viewer-chrome=""
+            onClick={() =>
+              saveOriginalImage(
+                media,
+                fileRef.current,
+                filePromiseRef.current,
+                onNotify,
+              )
+            }
+            className="absolute -top-1 z-10 flex items-center justify-center rounded-full text-white"
+            style={{
+              right: 44,
+              width: 36,
+              height: 36,
+              background: "rgba(255,255,255,0.18)",
+            }}
+          >
+            <Download size={18} />
+          </button>
+        )}
         <button
           type="button"
           aria-label="关闭"
+          data-viewer-chrome=""
           onClick={onClose}
           className="absolute -top-1 right-0 z-10 flex items-center justify-center rounded-full text-white"
           style={{ width: 36, height: 36, background: "rgba(255,255,255,0.18)" }}
@@ -3681,11 +3985,22 @@ function MediaViewer({
         </button>
         {media.kind === "image" && media.url && (
           <img
-            src={media.url}
+            ref={(el) => {
+              mediaElRef.current = el;
+            }}
+            src={cachedImageSrc ?? undefined}
             alt={media.name}
             draggable={false}
             className="long-press-target max-h-[86dvh] w-auto max-w-full select-none rounded-xl object-contain"
-            style={{ WebkitTouchCallout: "none" }}
+            style={{ WebkitTouchCallout: "none", ...mediaBoxStyle }}
+            onLoad={(e) => {
+              if (media.url) {
+                rememberNaturalSize(media.url, {
+                  w: e.currentTarget.naturalWidth,
+                  h: e.currentTarget.naturalHeight,
+                });
+              }
+            }}
             {...imageLongPress.pressHandlers}
             onContextMenu={(e) => {
               // Touch devices get no system callout/menu here — the
@@ -3700,12 +4015,23 @@ function MediaViewer({
         )}
         {media.kind === "video" && media.url && (
           <video
+            ref={(el) => {
+              mediaElRef.current = el;
+            }}
             src={media.url}
             controls
             autoPlay
             playsInline
-            className="max-h-[86dvh] w-full rounded-xl"
-            style={{ background: "#000" }}
+            className={`max-h-[86dvh] rounded-xl ${natural ? "" : "w-full"}`}
+            style={{ background: "#000", ...mediaBoxStyle }}
+            onLoadedMetadata={(e) => {
+              if (media.url) {
+                rememberNaturalSize(media.url, {
+                  w: e.currentTarget.videoWidth,
+                  h: e.currentTarget.videoHeight,
+                });
+              }
+            }}
           />
         )}
         {media.kind === "audio" && media.url && (
@@ -3738,7 +4064,12 @@ function MediaViewer({
           </div>
         )}
         {media.kind !== "file" && media.url && (
-          <p className="mt-3 max-w-full truncate text-xs text-white/70">{media.name}</p>
+          <p
+            data-viewer-chrome=""
+            className="mt-3 max-w-full truncate text-xs text-white/70"
+          >
+            {media.name}
+          </p>
         )}
       </div>
       {imgMenu && (
@@ -3889,7 +4220,7 @@ function VersionCapsule() {
   );
 }
 
-function Sidebar({
+const Sidebar = memo(function Sidebar({
   state,
   onOpenMember,
   onMemberMenu,
@@ -3900,7 +4231,7 @@ function Sidebar({
   onOpenTask,
   onOpenTaskBoard,
 }: {
-  state: State;
+  state: Pick<State, "members" | "tasks">;
   onOpenMember: (m: Member, origin?: ExpandOrigin | null) => void;
   onMemberMenu: (
     e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
@@ -4383,7 +4714,7 @@ function Sidebar({
       )}
     </div>
   );
-}
+});
 
 /* ------------------------------- task board ------------------------------- */
 // Task management board (task 106, CEO 2026-12-11): every task in
@@ -5405,6 +5736,7 @@ function MemberSheet({
   const quotaStampRef = useRef("");
   const [avatarError, setAvatarError] = useState("");
   const avatarInputRef = useRef<HTMLInputElement>(null);
+  const cachedCover = useCachedImageSrc(member.coverBlobKey, member.coverUrl);
   const [coverError, setCoverError] = useState("");
   const coverInputRef = useRef<HTMLInputElement>(null);
 
@@ -5564,7 +5896,7 @@ function MemberSheet({
       <div className="relative -mx-5" style={{ height: 208 }}>
         {member.coverUrl ? (
           <img
-            src={member.coverUrl}
+            src={cachedCover ?? undefined}
             alt=""
             draggable={false}
             className="absolute inset-0 h-full w-full select-none object-cover"
@@ -6361,8 +6693,27 @@ function SettingsSheet({
   expandOrigin?: ExpandOrigin | null;
 }) {
   const queryClient = useQueryClient();
+  // Compact snapshots no longer carry the discipline/commands text
+  // (0.2.1211-7 payload slimming); fetch it when the sheet opens.
+  // The form stays disabled until it lands so an empty placeholder
+  // can never be saved over the real text. A non-compact snapshot
+  // (older server) seeds the form immediately as before.
   const [discipline, setDiscipline] = useState(state.discipline);
   const [commands, setCommands] = useState<Command[]>(state.commands);
+  const [settingsTextLoaded, setSettingsTextLoaded] = useState(
+    () => state.discipline.trim().length > 0,
+  );
+  const settingsText = useQuery({
+    queryKey: ["consoleSettings"],
+    queryFn: () => api.getConsoleSettings({}),
+    staleTime: 0,
+  });
+  useEffect(() => {
+    if (!settingsText.data) return;
+    setDiscipline(settingsText.data.discipline);
+    setCommands(settingsText.data.commands);
+    setSettingsTextLoaded(true);
+  }, [settingsText.data]);
   const [enterToSend, setEnterToSend] = useState(state.enterToSend);
   const [syncAppTasks, setSyncAppTasks] = useState(state.syncAppTasks);
   // 状态条显示开关 (task 109), default on; a pre-109 cached state has
@@ -6482,7 +6833,7 @@ function SettingsSheet({
               minHeight: 48,
               boxShadow: "0 8px 24px rgba(0, 0, 0, 0.18)",
             }}
-            disabled={save.isPending || !discipline.trim()}
+            disabled={save.isPending || !settingsTextLoaded || !discipline.trim()}
             onClick={() => {
               if (!discipline.trim()) {
                 setError("中转纪律不能为空");
@@ -6498,7 +6849,7 @@ function SettingsSheet({
               });
             }}
           >
-            {save.isPending ? "保存中…" : "保存设置"}
+            {save.isPending ? "保存中…" : settingsTextLoaded ? "保存设置" : "加载纪律与口令…"}
           </button>
         </>
       }
@@ -6649,7 +7000,7 @@ function SettingsSheet({
         style={{ background: "var(--surface-2)" }}
       >
         <div className="flex items-center gap-3">
-          <AssistantAvatar url={state.assistantAvatarUrl} size={44} />
+          <AssistantAvatar url={state.assistantAvatarUrl} cacheKey={state.assistantAvatarBlobKey} size={44} />
           <div className="min-w-0 flex-1">
             <p className="text-sm font-semibold">总经理特助头像</p>
             <p className="mt-0.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
@@ -6693,6 +7044,7 @@ function SettingsSheet({
         className={`${inputCls} mt-2 leading-relaxed`}
         style={inputStyle}
         rows={11}
+        disabled={!settingsTextLoaded}
         value={discipline}
         onChange={(e) => setDiscipline(e.target.value)}
       />
@@ -6800,34 +7152,244 @@ function detectMention(text: string, cursor: number): { start: number; query: st
   return null;
 }
 
+const noStageEvents: StageEvent[] = [];
+// The wrapper fills the stream width. Keep a bubble's intrinsic width
+// and internal layout from remeasuring older rows when a sibling changes.
+const timelineRowStyle = { contain: "layout inline-size" };
+
+const TimelineRows = memo(function TimelineRows({
+  messages, members, tasks, stageEvents, typing, ceoId, rowKeys, flashId,
+  assistantAvatarUrl, assistantAvatarKey, onOpenMember, onAvatarMenu, onMessageMenu, onOpenMedia,
+  onOpenTask, onReworkTask, onJumpTo,
+}: Pick<React.ComponentProps<typeof MessageRow>,
+  "onOpenMember" | "onAvatarMenu" | "onMessageMenu" | "onOpenMedia" |
+  "onOpenTask" | "onReworkTask" | "onJumpTo" | "assistantAvatarUrl" | "assistantAvatarKey"
+> & {
+  messages: Message[];
+  members: Member[];
+  tasks: Task[];
+  stageEvents: StageEvent[];
+  typing: TypingSignal[];
+  ceoId?: number;
+  rowKeys: ReadonlyMap<number, number>;
+  flashId: number | null;
+}) {
+  // The stream opens at the bottom. Keep the newest bubbles formatted
+  // on the first paint. Format older long text as it nears the viewport.
+  // Short messages and attachments keep their normal render path.
+  const initialMarkdown = useRef<ReadonlySet<number> | null>(null);
+  // Only the newest few long bubbles parse synchronously on first
+  // paint (they are the ones on screen at the bottom); older long
+  // text waits for the viewport queue. Eight synchronous heavy
+  // parses were a measurable slice of the cold-load long task.
+  const startupMarkdown = useMemo(() => initialMarkdown.current ?? new Set(
+    messages.slice(0, -4).filter(message => message.body.length >= 1024).map(message => message.id),
+  ), [messages]);
+  useLayoutEffect(() => {
+    if (messages.length) initialMarkdown.current ??= startupMarkdown;
+  }, [messages, startupMarkdown]);
+  const committedNewestId = useRef(0);
+  const catchUpFloor = useMemo(() => {
+    const previous = committedNewestId.current;
+    return previous > 0 && messages.filter(row => row.id > previous && row.body).length > 1
+      ? previous : Infinity;
+  }, [messages]);
+  useLayoutEffect(() => {
+    committedNewestId.current = messages.reduce((latest, row) => Math.max(latest, row.id), 0);
+  }, [messages]);
+  const memberById = useMemo(() => new Map(members.map((member) => [member.id, member])), [members]);
+  const taskById = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
+  const namesKey = members.map((member) => member.name).join("\u0000");
+  const mentionNames = useMemo(() => ["所有人", ...namesKey.split("\u0000")]
+    .filter(Boolean).sort((a, b) => b.length - a.length), [namesKey]);
+  const committedStages = useRef<Record<number, StageEvent[]>>({});
+  const stageEventsByMessage = useMemo(() => {
+    const next: Record<number, StageEvent[]> = {};
+    for (const event of stageEvents) (next[event.messageId] ??= []).push(event);
+    return replaceEqualDeep(committedStages.current, next);
+  }, [stageEvents]);
+  useLayoutEffect(() => { committedStages.current = stageEventsByMessage; }, [stageEventsByMessage]);
+  const items = useMemo(() => {
+    const grouped = messages.map((msg, i) => {
+      const prev = messages[i - 1];
+      // WeChat-style timestamp divider: the first message always gets one,
+      // and a new one appears whenever more than 5 minutes pass between
+      // consecutive messages; bursts within 5 minutes share the previous
+      // timestamp. The divider is a standalone centered line — it belongs
+      // to no member and does not count as part of a sender's run (it only
+      // breaks the run, like a system notice does).
+      const showDivider =
+        !prev ||
+        new Date(msg.createdAt).getTime() - new Date(prev.createdAt).getTime() > 5 * 60 * 1000;
+      // WeChat-style rows: the sender name and avatar head the first
+      // message of a sender's run — the name sits above that message's
+      // bubble and the avatar is pinned beside the name line. Later
+      // messages in the run keep the empty avatar gutter for alignment.
+      // This applies to the CEO too (mirrored on the right side).
+      const firstOfRun =
+        msg.kind !== "system" &&
+        (!prev ||
+          prev.senderId !== msg.senderId ||
+          prev.assistantNo !== msg.assistantNo ||
+          prev.kind === "system" ||
+          showDivider);
+      return { msg, showDivider, showName: firstOfRun, showAvatar: firstOfRun };
+    });
+
+    // Image-grid grouping (task 90): a run of 2+ consecutive image-only
+    // messages from the same sender, sent as one batch (a send's
+    // attachment rows are consecutive in the stream and land within
+    // moments of each other), renders as one square-thumbnail grid row
+    // instead of a stack of large image cards. A divider, a different
+    // sender/assistant, a task-bound media row, or a >10s gap breaks
+    // the run; a lone image stays a single row with the large card.
+    type GroupedRow = (typeof grouped)[number];
+    const isGridImage = (m: Message) =>
+      m.media?.kind === "image" && !m.body && m.taskId == null;
+    const renderItems: { first: GroupedRow; grid?: Message[] }[] = [];
+    for (let i = 0; i < grouped.length; i++) {
+      const g = grouped[i]!;
+      if (isGridImage(g.msg)) {
+        const run: GroupedRow[] = [g];
+        let j = i + 1;
+        while (j < grouped.length) {
+          const n = grouped[j]!;
+          const prevInRun = run[run.length - 1]!;
+          if (
+            !isGridImage(n.msg) ||
+            n.showDivider ||
+            n.msg.senderId !== g.msg.senderId ||
+            n.msg.assistantNo !== g.msg.assistantNo ||
+            new Date(n.msg.createdAt).getTime() - new Date(prevInRun.msg.createdAt).getTime() > 10_000
+          ) {
+            break;
+          }
+          run.push(n);
+          j++;
+        }
+        if (run.length >= 2) {
+          renderItems.push({ first: g, grid: run.map((item) => item.msg) });
+          i = j - 1;
+          continue;
+        }
+      }
+      renderItems.push({ first: g });
+    }
+    return renderItems;
+  }, [messages]);
+
+  return <>
+    {items.map(({ first, grid }) => {
+      const { msg, showDivider, showName, showAvatar } = first;
+      // Rows render under their stable key (the temp id
+      // for a message the CEO sent this session), so the
+      // optimistic → confirmed swap reconciles in place.
+      // A grid row keys off its first message the same
+      // way, and the wrapper spans the whole grid.
+      const rowKey = rowKeys.get(msg.id) ?? msg.id;
+      return (
+        <div
+          key={rowKey}
+          data-row-id={rowKey}
+          style={timelineRowStyle}
+          data-message-id={msg.id}
+          data-message-order={msg.kind === "assignment" ? msg.createdAt : undefined}
+        >
+          {showDivider && (
+            <p className="py-2 text-center text-xs" style={{ color: "var(--dim)" }}>
+              {timeDividerLabel(msg.createdAt)}
+            </p>
+          )}
+          {grid ? (
+            <ImageGridRow
+              messages={grid}
+              rowKeys={rowKeys}
+              sender={msg.senderId != null ? memberById.get(msg.senderId) : undefined}
+              isCeo={msg.senderId != null && msg.senderId === ceoId}
+              showName={showName}
+              showAvatar={showAvatar}
+              flashId={flashId}
+              onOpenMember={onOpenMember}
+              onAvatarMenu={onAvatarMenu}
+              onMessageMenu={onMessageMenu}
+              onOpenMedia={onOpenMedia}
+              onJumpTo={onJumpTo}
+              stageEvents={stageEventsByMessage[msg.id] ?? noStageEvents}
+              assistantAvatarUrl={assistantAvatarUrl}
+              assistantAvatarKey={assistantAvatarKey}
+            />
+          ) : (
+            <MessageRow
+              message={msg}
+              sender={msg.senderId != null ? memberById.get(msg.senderId) : undefined}
+              isCeo={msg.senderId != null && msg.senderId === ceoId}
+              showName={showName}
+              showAvatar={showAvatar}
+              task={msg.taskId != null ? taskById.get(msg.taskId) : undefined}
+              taskAssignee={msg.taskId != null ? memberById.get(taskById.get(msg.taskId)?.assigneeId ?? -1) : undefined}
+              mentionNames={mentionNames}
+              deferMarkdown={msg.id > catchUpFloor}
+              lazyStartupMarkdown={startupMarkdown.has(msg.id)}
+              flash={flashId === msg.id}
+              onOpenMember={onOpenMember}
+              onAvatarMenu={onAvatarMenu}
+              onMessageMenu={onMessageMenu}
+              onOpenMedia={onOpenMedia}
+              onOpenTask={onOpenTask}
+              onReworkTask={onReworkTask}
+              onJumpTo={onJumpTo}
+              stageEvents={stageEventsByMessage[msg.id] ?? noStageEvents}
+              assistantAvatarUrl={assistantAvatarUrl}
+              assistantAvatarKey={assistantAvatarKey}
+            />
+          )}
+        </div>
+      );
+    })}
+    {typing.map((s) => {
+      const m = memberById.get(s.memberId);
+      return m ? (
+        <TypingIndicator
+          key={s.id}
+          signal={s}
+          member={m}
+          assistantAvatarUrl={assistantAvatarUrl}
+          assistantAvatarKey={assistantAvatarKey}
+        />
+      ) : null;
+    })}
+  </>;
+});
+
 export function App() {
   const queryClient = useQueryClient();
-  /* ---------------- change-stamp polling (task 68) ----------------------
-     The full state is heavy, so the client no longer polls it blindly.
-     Instead it polls the cheap getChangeStamp version string — every
-     1.5s while the page is visible, every 12s while hidden — and only
-     refetches getState when the stamp actually moves (a new message, a
-     task change, a quota/member change, or a fresh typing signal). The
-     full query keeps a slow 30s refetch as a safety net for anything
-     the stamp cannot see (e.g. a member profile edit). Becoming
-     visible or regaining window focus checks the stamp immediately
-     instead of waiting for the next tick. The stamp query itself never
-     invalidates anything while a check is in flight or errored, so the
-     two loops cannot double-fetch: a stamp change triggers exactly one
-     state refetch, and React Query dedupes overlapping ones. */
-  const [pageVisible, setPageVisible] = useState(
+  // Keep the snapshot mounted while hidden, but defer bridge-triggered
+  // refetches and both polls until the page has settled after resuming.
+  const [pageActive, setPageActive] = useState(
     () => document.visibilityState === "visible",
   );
   const state = useQuery({
     queryKey: ["state"],
-    queryFn: () => api.getState({}),
-    refetchInterval: 120000,
+    queryFn: ({ signal }) => fetchConsoleState(signal),
+    structuralSharing: (previous: unknown, next: unknown) =>
+      shareConsoleState(previous as State | undefined, next as State),
+    // Never `enabled: pageActive`: a disabled query is inactive, and
+    // the host SDK deletes inactive+invalidated queries on mutation
+    // success — backgrounding during a send deleted ["state"] and
+    // the next foreground rebuilt it into the loading screen.
+    refetchInterval: pageActive ? 120_000 : 120_000,
+    gcTime: Infinity,
+    // A cached seed still refreshes immediately. After the first real
+    // snapshot a brief background switch only needs a change-stamp check
+    // unless a bridge notification marked the snapshot stale.
+    staleTime: (query) => query.state.dataUpdateCount > 0 ? 120_000 : 0,
     // Cache-first open (task 102): seed from the last persisted state
     // so the chat renders on the first frame; the seed is stamped
     // with its real save time, so the query is immediately stale and
     // the background refresh starts at once.
-    initialData: () => readStateCache()?.state,
-    initialDataUpdatedAt: () => readStateCache()?.savedAt,
+    initialData: () => seedState(),
+    initialDataUpdatedAt: () => lastKnownState ? Date.now() - 120_001 : readStateCache()?.savedAt,
+    placeholderData: () => seedState(),
   });
   // Persist every genuinely new state for the next open. React
   // Query's structural sharing keeps the data reference identical
@@ -6835,54 +7397,98 @@ export function App() {
   // real content changes — never per poll tick.
   const stateData = state.data;
   useEffect(() => {
-    if (!stateData) return;
+    if (!stateData || !state.isFetchedAfterMount || !state.isSuccess) return;
     // Debounced + idle: stringify+localStorage is synchronous main-
     // thread work; doing it on every poll update (stage events land
     // every few seconds while members work) competed with typing
     // and scrolling. The cache only seeds the next open, so writing
     // it a beat later loses nothing.
-    const t = window.setTimeout(() => writeStateCache(stateData), 1500);
-    return () => window.clearTimeout(t);
-  }, [stateData]);
+    let idle: number | undefined;
+    const timer = window.setTimeout(() => {
+      if (typeof window.requestIdleCallback === "function") {
+        idle = window.requestIdleCallback(() => writeStateCache(stateData), { timeout: 2000 });
+      } else writeStateCache(stateData);
+    }, 1500);
+    return () => {
+      window.clearTimeout(timer);
+      if (idle != null) window.cancelIdleCallback(idle);
+    };
+  }, [stateData, state.isFetchedAfterMount, state.isSuccess]);
   const changeStamp = useQuery({
     queryKey: ["changeStamp"],
-    queryFn: () => api.getChangeStamp({}),
-    refetchInterval: pageVisible ? 1500 : 12000,
+    queryFn: () => fetchChangeStamp(),
+    refetchInterval: pageActive ? 1500 : 12_000,
   });
   const lastStampRef = useRef<string | null>(null);
   useEffect(() => {
     const stamp = changeStamp.data?.stamp;
     if (stamp == null) return;
-    if (lastStampRef.current == null) {
-      // First successful check only sets the baseline — the state
-      // query is already loading alongside it.
+    noteChangeStamp(stamp);
+    // Double-trigger fix (0.2.1211-7): the host bridge already
+    // refetched state for this change the moment it was written,
+    // and that snapshot carries the stamp it was read at. If the
+    // applied snapshot is already at this stamp, the poll has
+    // nothing new to fetch — previously it invalidated anyway and
+    // every change cost two full getState + two render passes.
+    const appliedStamp = stateData?.changeStamp;
+    if (appliedStamp && stamp === appliedStamp) {
       lastStampRef.current = stamp;
       return;
     }
-    if (stamp !== lastStampRef.current) {
+    if (lastStampRef.current == null && !appliedStamp) {
+      // First successful check before any stamped snapshot only
+      // sets the baseline — the state query is loading alongside.
       lastStampRef.current = stamp;
-      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      return;
     }
-  }, [changeStamp.data, queryClient]);
+    if (stamp === lastStampRef.current) return;
+    lastStampRef.current = stamp;
+    // A state fetch is already in flight: it either includes this
+    // change (its snapshot stamp will match) or the fetcher's
+    // trailing-fetch logic runs exactly one more. Invalidating
+    // here would only queue the duplicate this fix removes.
+    if (queryClient.getQueryState(["state"])?.fetchStatus === "fetching") return;
+    void queryClient.invalidateQueries({ queryKey: ["state"] });
+  }, [changeStamp.data, queryClient, stateData]);
   useEffect(() => {
-    const checkNow = () => {
-      void queryClient.refetchQueries({ queryKey: ["changeStamp"] });
+    let active = document.visibilityState === "visible";
+    let timer: number | undefined;
+    const scheduleCheck = () => {
+      window.clearTimeout(timer);
+      if (document.visibilityState !== "visible") {
+        active = false;
+        setPageActive(false);
+        return;
+      }
+      // WebViews can emit visibilitychange, pageshow and focus together.
+      // Keep the queries disabled until that burst and the first paint pass.
+      timer = window.setTimeout(() => {
+        if (document.visibilityState !== "visible") return;
+        if (!active) {
+          active = true;
+          setPageActive(true);
+          return;
+        }
+        void queryClient.refetchQueries({ queryKey: ["changeStamp"] }, { cancelRefetch: false });
+      }, 500);
     };
-    const onVisibility = () => {
-      const visible = document.visibilityState === "visible";
-      setPageVisible(visible);
-      if (visible) checkNow();
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) scheduleCheck();
     };
-    document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("focus", checkNow);
+    document.addEventListener("visibilitychange", scheduleCheck);
+    window.addEventListener("focus", scheduleCheck);
+    window.addEventListener("pageshow", onPageShow);
     return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("focus", checkNow);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", scheduleCheck);
+      window.removeEventListener("focus", scheduleCheck);
+      window.removeEventListener("pageshow", onPageShow);
     };
   }, [queryClient]);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [draft, setDraft] = useState("");
+  const [draftStore] = useState(createDraft);
+  const setDraft = draftStore.set;
   const [quote, setQuote] = useState<Message | null>(null);
   // Rework quote (task 100): the task whose card the 返工 button
   // quoted into the composer. Mutually exclusive with `quote` — the
@@ -6898,6 +7504,8 @@ export function App() {
   // packages the prompt sheet is showing, by message id.
   const [promptMessageId, setPromptMessageId] = useState<number | null>(null);
   const [flashId, setFlashId] = useState<number | null>(null);
+  const flashTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(flashTimer.current), []);
   const [memberSheet, setMemberSheet] = useState<Member | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -6926,476 +7534,81 @@ export function App() {
   const [atFadeBottom, setAtFadeBottom] = useState(false);
   const atListRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  /* ---------------- follow state & batch positioning (task 69) ------------
-     Auto-follow is a persistent STATE, not an instantaneous distance
-     measurement. followingRef says whether the reader was in follow
-     mode (at / near the bottom) BEFORE a batch of new content arrived;
-     it is moved only by the reader's own scrolling — never by the
-     scroll events a programmatic follow scroll generates while its
-     animation is still catching up with freshly inserted long content
-     (that transient distance was what made the new-message pill pop up
-     spuriously and hid the top of long messages). Programmatic scrolls
-     open a window (programmaticScrollUntilRef) during which scroll
-     events do not move the follow state; any real user gesture on the
-     scroller (touch, wheel, pointer) closes the window at once, so the
-     scrolls that follow a gesture always count as the reader's own.
-     Manually scrolling away from the bottom (≥160px) is the one thing
-     that ends follow mode; scrolling back re-enters it.
-     While following, arrivals are positioned as ONE batch: batchFirstIdRef
-     holds the first message of the batch currently arriving (a reveal
-     wave, a backlog flush, or a task-card re-sort), and the scroll
-     effect positions by the batch's measured cumulative height —
-     bottom-anchored while the batch fits one screen, top-aligned to
-     the batch's first row (and then locked, batchLockedRef, so later
-     items of the same batch never move the view again) once it exceeds
-     one screen. The batch closes when the reveal queue has drained. */
-  const followingRef = useRef(true);
-  const programmaticScrollUntilRef = useRef(0);
-  const batchFirstIdRef = useRef<number | null>(null);
-  const batchLockedRef = useRef(false);
-  // Task 89: true while the stream is anchored to its very bottom
-  // (following arrivals positioned bottom-first); false once a
-  // taller-than-screen batch is top-aligned or the reader scrolls
-  // up into history. The bottom-pin checks below only re-pin while
-  // anchored, so they can finish an interrupted follow scroll
-  // without dragging a top-aligned long batch or a history reader
-  // down to the bottom.
-  const bottomAnchoredRef = useRef(true);
-  // First-open phase UI gate (see the initial-phase refs below):
-  // while true the scroller carries .chat-initial, which kills every
-  // entrance/stage animation inside the stream and forces instant
-  // (non-smooth) scrolling, so opening the app shows the newest
-  // message directly — no entrance motion, no scroll sweep.
-  const [initialPhaseUi, setInitialPhaseUi] = useState(true);
-  const bindMessageScroller = useCallback((scroller: HTMLDivElement | null) => {
-    if (!scroller) return;
-    scrollRef.current = scroller;
-    const content = scroller.querySelector<HTMLElement>("[data-message-scroll-content]");
-    const detach = content && attachChatOverscroll(scroller, content);
-    // A genuine user gesture hands scrolling back to the reader: close
-    // the programmatic window so the scroll events this gesture causes
-    // update the follow state like any other manual scroll.
-    const noteUserGesture = () => {
-      programmaticScrollUntilRef.current = 0;
-      userGesturedRef.current = true;
-      setInitialPhaseUi(false);
-    };
-    scroller.addEventListener("touchstart", noteUserGesture, { passive: true });
-    scroller.addEventListener("wheel", noteUserGesture, { passive: true });
-    scroller.addEventListener("pointerdown", noteUserGesture);
-    return () => {
-      detach?.();
-      scroller.removeEventListener("touchstart", noteUserGesture);
-      scroller.removeEventListener("wheel", noteUserGesture);
-      scroller.removeEventListener("pointerdown", noteUserGesture);
-      scrollRef.current = null;
-    };
-  }, []);
-  const committedMessagesRef = useRef<Message[]>([]);
-  const replacementKeysRef = useRef(new Map<number, string>());
-  const taskGlidesRef = useRef(new WeakMap<HTMLElement, Animation>());
-  // Stable row identity across the optimistic → confirmed swap: when a
-  // send succeeds, each confirmed message id is mapped to the temporary
-  // id its optimistic row was rendered with, and the stream keeps using
-  // that temporary id as the row's key. The row is therefore reconciled
-  // in place — never remounted — so its entrance animation does not
-  // replay and its media keeps the size it already measured. Without
-  // this, every sent message visibly blinked (unmount at the temp id,
-  // remount + bubble-in replay at the real id).
-  const rowKeyByIdRef = useRef(new Map<number, number>());
-  // Monotonic source of optimistic temp ids (negative, never colliding
-  // with real ids or with each other).
-  const tempSeqRef = useRef(0);
-  // Row keys that have already had their one entrance animation. A row
-  // animates in exactly once per identity; any later remount of the
-  // same row (list churn, cap changes) renders it settled.
-  const enteredKeysRef = useRef(new Set<number>());
-  // Row keys whose entrance animation is suppressed by the visibility
-  // rule (task 66): when a new row will land outside the visible
-  // region — the reader has scrolled up into history, so the bottom of
-  // the stream is off screen — the row appears settled, with no
-  // animation and no follow-scroll. Since task 69 the decision reads
-  // the persistent follow state (followingRef) instead of the
-  // instantaneous distance from the bottom, so the animation decision,
-  // the pill count and the follow positioning always agree, even while
-  // a follow scroll is still animating. The row is still really
-  // inserted at the bottom, and the receive sound still plays; when
-  // the reader later scrolls down, the row is simply there. Decided at
-  // the moment the row is revealed, never earlier.
-  const noAnimateKeysRef = useRef(new Set<number>());
-  // While a FLIP glide is running, scroll corrections land instantly so
-  // the viewport settles first and the glide plays inside a stable
-  // viewport, instead of a smooth scroll and the glide fighting.
-  const glideUntilRef = useRef(0);
-  // False until the stream has been positioned at the bottom once
-  // since mount. That first positioning is always instant — a smooth
-  // scroll on mount/recovery starts at scrollTop 0 and visibly sweeps
-  // the whole history down to the newest message.
-  const scrollSettledRef = useRef(false);
-  // First-open positioning: the stream stays invisible until the
-  // first layout pin lands it at the very bottom, and everything
-  // that lands during the initial phase (the cache → fresh-fetch
-  // swap and the messages it brings, late media heights, stage
-  // bars) is applied instantly with no entrance animation, no
-  // stagger and no smooth scroll — opening the app must show the
-  // newest message directly, never a top-to-bottom sweep or a
-  // trickle of rows pushing the view down (CEO, 2026-12-11: the
-  // old fixed 4s-from-mount window expired before a slow first
-  // fetch landed, and cache-seeded opens staggered the fresh
-  // batch in 340ms apart, which read as the stream sliding down).
-  // The phase therefore runs until the first FRESH (non-cache)
-  // state has landed plus a settle window for late heights, with
-  // a generous cap while that fetch is still in flight; any user
-  // gesture on the scroller ends it at once.
-  const mountAtRef = useRef(Date.now());
-  const userGesturedRef = useRef(false);
-  const freshLandedAtRef = useRef<number | null>(null);
-  const [streamReady, setStreamReady] = useState(false);
-  const streamReadyRef = useRef(false);
-  // Last moment anything changed the stream geometry (commit, media
-  // load, typing/stage/task height). The reveal gate below waits for
-  // a quiet window after the fresh data lands, so cache→fresh swaps
-  // and late heights all happen while the stream is still invisible
-  // instead of as visible up/down jumps (v0.1.1211-7, Codex review).
-  const lastGeometryChangeRef = useRef(Date.now());
-  const inInitialPhase = useCallback(() => {
-    if (userGesturedRef.current) return false;
-    if (!streamReadyRef.current) return true;
-    const freshAt = freshLandedAtRef.current;
-    if (freshAt == null) return Date.now() - mountAtRef.current < 20000;
-    // After reveal, keep instant positioning while geometry is still
-    // settling, but never longer than the old 2.5s window.
-    return (
-      Date.now() - freshAt < 2500 &&
-      Date.now() - lastGeometryChangeRef.current < 1200
-    );
-  }, []);
-  // Stamp the first fresh (post-cache) state landing and schedule
-  // the end of the initial-phase UI gate to match inInitialPhase.
-  const stateFetchedAfterMount = state.isFetchedAfterMount;
-  useEffect(() => {
-    if (!stateFetchedAfterMount || freshLandedAtRef.current != null) return;
-    freshLandedAtRef.current = Date.now();
-    lastGeometryChangeRef.current = Date.now();
-  }, [stateFetchedAfterMount]);
-  // Reveal gate (v0.1.1211-7): the stream stays invisible until the
-  // first FRESH state has landed AND geometry has been quiet for
-  // 450ms (media sizes, stage/typing rows, task cards all settled),
-  // capped so a busy group or a dead network cannot blank the chat:
-  // reveal by fresh+2.5s at the latest, or mount+4s on cache-only
-  // (offline) opens. A user gesture reveals immediately. Only then
-  // does the .chat-initial gate lift (after a short settle), so no
-  // held animation is released into a visible jump.
-  useEffect(() => {
-    if (streamReady) {
-      const t = window.setTimeout(() => setInitialPhaseUi(false), 600);
-      return () => window.clearTimeout(t);
-    }
-    let cancelled = false;
-    const startedAt = Date.now();
-    const tick = () => {
-      if (cancelled) return;
-      const now = Date.now();
-      const freshAt = freshLandedAtRef.current;
-      const quietFor = now - lastGeometryChangeRef.current;
-      const ready =
-        userGesturedRef.current ||
-        (freshAt != null && quietFor >= 450) ||
-        (freshAt != null && now - freshAt >= 2500) ||
-        now - startedAt >= 4000;
-      if (ready) {
-        const el = scrollRef.current;
-        if (el && !userGesturedRef.current) el.scrollTop = el.scrollHeight;
-        streamReadyRef.current = true;
-        setStreamReady(true);
-        return;
-      }
-      timer = window.setTimeout(tick, 90);
-    };
-    let timer = window.setTimeout(tick, 90);
-    // Fonts settling late rewrap bubbles; count that as geometry.
-    try {
-      void document.fonts?.ready.then(() => {
-        if (!cancelled && !streamReadyRef.current) {
-          lastGeometryChangeRef.current = Date.now();
-        }
-      });
-    } catch { /* no Font Loading API: ignore */ }
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [streamReady]);
-  const typingKeyRef = useRef("");
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const lastSeenRef = useRef<number | null>(null);
-  /* --------------------- staggered message reveal ---------------------- */
-  // Messages that land in state in the same poll used to render all at
-  // once — a batch posted within the same second visibly "flushed"
-  // into the stream together, which no real group chat does (CEO rule,
-  // 2026-12-10). New arrivals now reveal one at a time: the first
-  // immediately, each next after a 340ms pause — longer than the
-  // 250ms entrance animation, so near-simultaneous arrivals pop in
-  // strictly one after another: the first row's entrance finishes
-  // before the next row appears (CEO, 2026-12-10; at the old
-  // 200ms pause the second row inserted mid-animation and mid
-  // follow-scroll, and the interrupted scroll could stop short,
-  // leaving the new rows cut off below the fold). History present
-  // at first load is never staggered, the CEO's own messages never wait
-  // (their optimistic rows are already on screen), and a large
-  // catch-up backlog flushes at once instead of trickling in.
-  const [revealedIds, setRevealedIds] = useState<ReadonlySet<number>>(new Set());
-  const revealInitRef = useRef(false);
-  const revealQueueRef = useRef<number[]>([]);
-  const revealTimerRef = useRef<number | null>(null);
-  // New-message pill (task 66): how many messages arrived while their
-  // landing spot was outside the visible region — counted at exactly
-  // the moments the visibility rule suppresses an entrance animation
-  // (each queued row judged not-following in drainRevealQueue, and each
-  // row of an off-screen backlog flush). The reveal queue never holds
-  // the CEO's own messages (they reveal immediately), so they are
-  // never counted. A batch that arrives while following NEVER counts
-  // (task 69): follow positioning is state-based, so a long arrival
-  // whose follow scroll is still animating can no longer be misjudged
-  // as "away" mid-flight. Whether the reader is currently away from
-  // the bottom is tracked from the scroller's own scroll events with
-  // the same 160px threshold; returning within it clears the count.
+  const [viewport] = useState(() => new TimelineViewport());
+  const [streamReady, setStreamReady] = useState(() => state.data != null);
+  const [belowFoldCount, setBelowFoldCount] = useState(0);
   const [unreadPillCount, setUnreadPillCount] = useState(0);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
-  /* ----------------- lazy-loaded older history -----------------------
-     getState ships only the newest 50 messages; older pages (50 at a
-     time) load via getMessagesBefore as the reader scrolls toward
-     the top and live here, outside the polled state, so a poll
-     refetch of the newest page never drops history already loaded.
-     hasMoreOlder is null until the first page lands (the server's
-     hasMoreMessages seeds it); oldestLoadedIdRef is the pagination
-     cursor — the smallest real message id currently loaded. */
-  const [olderMessages, setOlderMessages] = useState<Message[]>([]);
-  const [loadingOlder, setLoadingOlder] = useState(false);
-  const hasMoreOlderRef = useRef<boolean | null>(null);
-  const loadingOlderRef = useRef(false);
-  const oldestLoadedIdRef = useRef<number | null>(null);
-  // Scroll anchor for a prepend: captured before the page lands,
-  // applied in a layout effect after it renders, so the reader's
-  // place does not jump when older rows insert above.
-  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
-  const loadOlderMessages = useCallback(async (): Promise<Message[]> => {
-    const beforeId = oldestLoadedIdRef.current;
-    if (beforeId == null || loadingOlderRef.current || hasMoreOlderRef.current === false) {
-      return [];
-    }
-    loadingOlderRef.current = true;
-    setLoadingOlder(true);
-    const el = scrollRef.current;
-    if (el) {
-      prependAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
-    }
-    try {
-      const page = await api.getMessagesBefore({ beforeId, limit: 50 });
-      hasMoreOlderRef.current = page.hasMore;
-      if (page.messages.length > 0) {
-        // Older rows render settled: no entrance animation, no
-        // stagger — they are history the reader scrolled up to.
-        for (const m of page.messages) {
-          enteredKeysRef.current.add(m.id);
-          noAnimateKeysRef.current.add(m.id);
-        }
-        setOlderMessages((prev) => {
-          const known = new Set(prev.map((m) => m.id));
-          return [...page.messages.filter((m) => !known.has(m.id)), ...prev];
-        });
-      } else {
-        prependAnchorRef.current = null;
-      }
-      return page.messages;
-    } catch {
-      prependAnchorRef.current = null;
-      return [];
-    } finally {
-      loadingOlderRef.current = false;
-      setLoadingOlder(false);
-    }
-  }, []);
-  // Apply the prepend anchor before paint: shift scrollTop by the
-  // exact height the older page added above the reader.
-  useLayoutEffect(() => {
-    const anchor = prependAnchorRef.current;
-    const el = scrollRef.current;
-    if (!anchor || !el) return;
-    prependAnchorRef.current = null;
-    el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight);
-  }, [olderMessages]);
-  /* ---------------- own-send hold & confirm matching -------------------
-     Two guards keep a message the CEO just sent from ever being drawn
-     twice (the reported flicker: the bubble showed, vanished, then
-     played its entrance over again):
-     · pendingSendRef lists the optimistic rows of in-flight sends
-       (temp id + body + media name, in send order). When a state
-       refetch lands the confirmed rows BEFORE the send's own response
-       is processed (the change-stamp poll races the send), the reveal
-       effect matches them against this list and pins each real id to
-       its temp row key at once — the row keeps the identity it
-       already entered with, so nothing remounts and the entrance
-       cannot replay.
-     · heldOwnRef holds the temp ids of sends made while the reader
-       was scrolled up into history: those rows stay unrendered while
-       the view first glides back to the bottom, and release — with
-       their one entrance animation — only once the bottom is reached
-       (releaseHeldOwn; a timer is the fallback). A release that finds
-       the reader has taken the view back over lands them settled,
-       under the same no-animation rule as any off-screen arrival. */
-  const pendingSendRef = useRef<{ tempId: number; body: string; mediaName: string }[]>([]);
-  const heldOwnRef = useRef(new Set<number>());
-  const heldTimerRef = useRef<number | null>(null);
-  const releaseHeldOwn = useCallback(() => {
-    if (heldTimerRef.current != null) {
-      window.clearTimeout(heldTimerRef.current);
-      heldTimerRef.current = null;
-    }
-    if (heldOwnRef.current.size === 0) return;
-    const ids = [...heldOwnRef.current];
-    heldOwnRef.current.clear();
-    // Released while following (the normal case: the glide back to
-    // the bottom completed) the rows play their entrance as they
-    // land; released into a view the reader has taken back over, they
-    // land settled like any off-screen arrival (task 66).
-    if (!followingRef.current) {
-      for (const id of ids) noAnimateKeysRef.current.add(id);
-    }
-    setRevealedIds((prev) => {
-      const copy = new Set(prev);
-      for (const id of ids) copy.add(id);
-      return copy;
-    });
-  }, []);
-  // Every programmatic scroll goes through here: it opens the window
-  // during which scroll events must not move the follow state (the
-  // animation is still travelling; its transient distances say nothing
-  // about the reader's intent). A user gesture closes the window early
-  // (see bindMessageScroller), so taking over mid-animation still
-  // counts as manual scrolling immediately.
-  const programmaticScroll = useCallback(
-    (el: HTMLDivElement, top: number, behavior: ScrollBehavior) => {
-      programmaticScrollUntilRef.current = Date.now() + 2000;
-      // Initial phase: NO smooth scrolling for any reason — every
-      // positioning write lands instantly, so the opening view can
-      // never sweep. This one guard covers the follow scroll, the
-      // bottom-pin finisher and the pill jump alike.
-      el.scrollTo({ top, behavior: inInitialPhase() ? "auto" : behavior });
-    },
-    [inInitialPhase],
-  );
-  // 「最新消息」 pill (task 104): how many message rows sit entirely
-  // below the visible area. Scrolling up past more than 10 of them
-  // raises the same bottom-right pill the new-message count uses
-  // (same element, style and spot — see the render below), labelled
-  // 最新消息； gliding back to within 10 hides it again. Measured
-  // from the rows' own rects against the scroller's viewport, in the
-  // scroll handler and again whenever the rendered stream changes
-  // (arrivals below an up-scrolled reader grow the count without a
-  // scroll event). Only whole rows below the fold count; the typing
-  // indicators and spacers carry no data-message-id and never do.
-  const [belowFoldCount, setBelowFoldCount] = useState(0);
   const measureRafRef = useRef(0);
   const measureBelowFold = useCallback(() => {
-    // Coalesce to one measurement per frame: the scroll handler calls
-    // this per scroll event, and each call reads layout for every
-    // rendered row — uncoalesced, a fast scroll (or a burst of state
-    // updates) forced repeated synchronous layouts, a freeze source.
     if (measureRafRef.current) return;
     measureRafRef.current = requestAnimationFrame(() => {
       measureRafRef.current = 0;
-      const el = scrollRef.current;
-      if (!el) return;
-    const viewportBottom =
-      el.getBoundingClientRect().top + el.clientTop + el.clientHeight;
-      let count = 0;
-      for (const row of Array.from(el.querySelectorAll<HTMLElement>("[data-message-id]"))) {
-        if (row.getBoundingClientRect().top >= viewportBottom) count += 1;
-      }
-      setBelowFoldCount((prev) => (prev === count ? prev : count));
+      setBelowFoldCount(viewport.belowFoldCount());
+      setAwayFromBottom(viewport.gap >= 160);
     });
+  }, [viewport]);
+  useEffect(() => () => cancelAnimationFrame(measureRafRef.current), []);
+  const bindMessageScroller = useCallback((element: HTMLDivElement | null) => {
+    if (!element) return;
+    scrollRef.current = element;
+    const detach = viewport.attach(element, () => setStreamReady(true), measureBelowFold);
+    return () => {
+      detach();
+      scrollRef.current = null;
+    };
+  }, [viewport, measureBelowFold]);
+  // An uncached view becomes visible as soon as the first snapshot commits.
+  useLayoutEffect(() => {
+    if (state.isFetchedAfterMount || state.isError) setStreamReady(true);
+  }, [state.isFetchedAfterMount, state.isError]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setStreamReady(true), 4000);
+    return () => window.clearTimeout(timer);
+  }, []);
+  // Optimistic rows use negative keys until their server IDs arrive.
+  const tempSeqRef = useRef(0);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const lastSeenRef = useRef<number | null>(null);
+  const [olderMessages, setOlderMessages] = useState<Message[]>([]);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const hasMoreOlderRef = useRef<boolean | null>(null);
+  const olderRequest = useRef<Promise<Message[]> | null>(null);
+  const oldestLoadedIdRef = useRef<number | null>(null);
+  const loadOlderMessages = useCallback((): Promise<Message[]> => {
+    if (olderRequest.current) return olderRequest.current;
+    const beforeId = oldestLoadedIdRef.current;
+    if (beforeId == null || hasMoreOlderRef.current === false) return Promise.resolve([]);
+    setLoadingOlder(true);
+    const request = api.getMessagesBefore({ beforeId, limit: 50 }).then((page) => {
+      hasMoreOlderRef.current = page.hasMore;
+      if (page.messages.length) {
+        oldestLoadedIdRef.current = page.messages.reduce((min, row) => Math.min(min, row.id), beforeId);
+        setOlderMessages((previous) => [...page.messages, ...previous]);
+      }
+      return page.messages;
+    }).catch(() => []).finally(() => {
+      olderRequest.current = null;
+      setLoadingOlder(false);
+    });
+    olderRequest.current = request;
+    return request;
   }, []);
   const onMessageScroll = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const away = el.scrollHeight - el.scrollTop - el.clientHeight >= 160;
-    setAwayFromBottom((prev) => (prev === away ? prev : away));
-    if (!away) setUnreadPillCount((prev) => (prev === 0 ? prev : 0));
+    viewport.onScroll();
+    const away = viewport.gap >= 160;
+    if (!away) setUnreadPillCount(0);
     measureBelowFold();
-    // Follow state (task 69): moved only by the reader's own scrolls.
-    // Scroll events raised by a programmatic follow scroll still
-    // inside its window leave the state untouched; a manual scroll
-    // away from the bottom is what ends follow mode.
-    if (Date.now() >= programmaticScrollUntilRef.current) {
-      followingRef.current = !away;
-      if (away) bottomAnchoredRef.current = false;
-      else if (el.scrollHeight - el.scrollTop - el.clientHeight <= 24) {
-        bottomAnchoredRef.current = true;
-      }
-    }
-    // A held own-send releases the moment the glide back to the
-    // bottom lands: the rows then enter with their animation inside
-    // the follow positioning, exactly like a followed arrival.
-    if (
-      heldOwnRef.current.size > 0 &&
-      el.scrollHeight - el.scrollTop - el.clientHeight <= 24
-    ) {
-      releaseHeldOwn();
-    }
-    // Lazy history: approaching the top loads the next older page
-    // (50 at a time) before the reader reaches the very top.
-    if (
-      streamReadyRef.current &&
-      userGesturedRef.current &&
-      el.scrollTop < 600 &&
-      el.scrollHeight - el.scrollTop - el.clientHeight > 160
-    ) {
+    if (streamReady && viewport.mode === "reading" && away &&
+        (scrollRef.current?.scrollTop ?? Infinity) < 600) {
       void loadOlderMessages();
     }
-  }, [releaseHeldOwn, measureBelowFold, loadOlderMessages]);
+  }, [viewport, streamReady, measureBelowFold, loadOlderMessages]);
   const jumpToLatest = useCallback(() => {
-    const el = scrollRef.current;
-    if (el) {
-      followingRef.current = true;
-      bottomAnchoredRef.current = true;
-      programmaticScroll(el, el.scrollHeight, "smooth");
-    }
+    viewport.latest();
     setUnreadPillCount(0);
-  }, [programmaticScroll]);
-  const drainRevealQueue = useCallback(() => {
-    if (revealTimerRef.current != null) return;
-    const next = revealQueueRef.current.shift();
-    if (next == null) return;
-    // Visibility rule (task 66), judged at the moment this row
-    // appears, by the persistent follow state (task 69): if the reader
-    // is not following — they scrolled up into history, so this row
-    // lands off screen — suppress the entrance animation for this row
-    // (see noAnimateKeysRef) and count the row on the new-message
-    // pill. While following, the row animates in as usual and never
-    // counts, however tall it is.
-    if (!followingRef.current) {
-      noAnimateKeysRef.current.add(rowKeyByIdRef.current.get(next) ?? next);
-      setUnreadPillCount((c) => c + 1);
-      // The reader took over mid-batch: the follow batch is over, its
-      // remaining rows take the plain not-following path.
-      batchFirstIdRef.current = null;
-      batchLockedRef.current = false;
-    }
-    setRevealedIds((prev) => {
-      if (prev.has(next)) return prev;
-      const copy = new Set(prev);
-      copy.add(next);
-      return copy;
-    });
-    if (revealQueueRef.current.length > 0) {
-      revealTimerRef.current = window.setTimeout(() => {
-        revealTimerRef.current = null;
-        drainRevealQueue();
-      }, 340);
-    }
-  }, []);
+  }, [viewport]);
   /* ---------------------- overlay close-with-fade ---------------------- */
   // Every popup (context menu, sheets, media viewer) closes through
   // beginClose: the overlay enters the closing set — its backdrop and
@@ -7506,13 +7719,6 @@ export function App() {
     },
     [bumpOverlay],
   );
-  const showViewer = useCallback(
-    (media: Media) => {
-      bumpOverlay("viewer");
-      setViewer(media);
-    },
-    [bumpOverlay],
-  );
   // Task 119: rect of the element each expand-animated sheet grows
   // out of, captured at its opening click (null = plain entrance).
   const [expandOrigins, setExpandOrigins] = useState<
@@ -7522,6 +7728,16 @@ export function App() {
     (key: string, origin?: ExpandOrigin | null) =>
       setExpandOrigins((prev) => ({ ...prev, [key]: origin ?? null })),
     [],
+  );
+  const showViewer = useCallback(
+    (media: Media, origin?: ExpandOrigin | null) => {
+      bumpOverlay("viewer");
+      // Task 137: the tapped chat image/video's rect, so the
+      // preview grows out of it (null = no thumbnail, plain entrance).
+      rememberExpandOrigin("viewer", origin);
+      setViewer(media);
+    },
+    [bumpOverlay, rememberExpandOrigin],
   );
   const showMemberSheet = useCallback(
     (m: Member, origin?: ExpandOrigin | null) => {
@@ -7670,89 +7886,18 @@ export function App() {
   };
 
 
-  const data = state.data;
+  if (state.data) lastKnownState = state.data;
+  const data = state.data ?? lastKnownState ?? readStateCache()?.state;
   const ceo = data?.members.find((m) => m.role === "ceo");
-  // The stream renders only revealed messages (see the staggered
-  // reveal refs above); everything downstream — grouping, dividers,
-  // the scroll trigger, the receive sound, typing presence — keys off
-  // this visible list, so a queued message behaves exactly as if it
-  // had not arrived yet. Until the reveal state is initialized (the
-  // first data render), the full list shows, so first paint and the
-  // initial scroll-to-bottom see the real history.
-  // Visibility follows the row's stable identity, not the raw message
-  // id: a confirmed own message counts as revealed when its temp row
-  // key is revealed (and vice versa), so the optimistic → confirmed
-  // swap can never drop the row out of the stream for a frame — the
-  // gap that made a sent bubble vanish and then re-enter.
-  // Merge lazy-loaded older pages with the polled newest page:
-  // dedupe by id (the newest page's copy wins — card display times
-  // and media URLs stay fresh), then stream order (display time,
-  // then id), matching the server's ordering on every page.
-  // Memoized (2026-12-11 freeze fix): these lists used to be rebuilt
-  // as fresh arrays on EVERY App render (each keystroke, each stage
-  // tick), which re-fired every effect keyed on them — notably the
-  // below-fold recount with its per-row getBoundingClientRect layout
-  // reads. Stable references mean those effects run only when the
-  // stream actually changes.
-  const allMessages = useMemo(() => {
-    if (!data) return olderMessages;
-    if (olderMessages.length === 0) return data.messages;
-    const byId = new Map<number, Message>();
-    for (const m of olderMessages) byId.set(m.id, m);
-    for (const m of data.messages) byId.set(m.id, m);
-    return [...byId.values()].sort(
-      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() || a.id - b.id,
-    );
-  }, [data, olderMessages]);
-  // Pagination cursor + hasMore seed, kept in refs for the scroll
-  // handler (which is bound before `data` exists in scope order).
-  {
-    const realIds = allMessages.filter((m) => m.id > 0).map((m) => m.id);
-    oldestLoadedIdRef.current = realIds.length > 0 ? Math.min(...realIds) : null;
-    if (hasMoreOlderRef.current === null && data) {
-      hasMoreOlderRef.current = data.hasMoreMessages;
-    }
-  }
-  const visibleMessages = useMemo(() => {
-    if (!data) return [];
-    if (!revealInitRef.current) return allMessages;
-    const olderIdSet = new Set(olderMessages.map((m) => m.id));
-    return allMessages.filter(
-      (m) =>
-        olderIdSet.has(m.id) ||
-        revealedIds.has(m.id) ||
-        revealedIds.has(rowKeyByIdRef.current.get(m.id) ?? m.id),
-    );
-  }, [data, allMessages, olderMessages, revealedIds]);
-
-  // Continuity: as new messages arrive, the newest-50 window slides
-  // and its oldest rows fall out of getState. Move those rows into
-  // olderMessages so a reader who already paged up never sees a gap
-  // between the loaded history and the live page.
-  const prevLatestRef = useRef<Message[]>([]);
-  useEffect(() => {
-    if (!data) return;
-    const currentIds = new Set(data.messages.map((m) => m.id));
-    const slidOut = prevLatestRef.current.filter((m) => m.id > 0 && !currentIds.has(m.id));
-    prevLatestRef.current = data.messages;
-    if (slidOut.length > 0) {
-      setOlderMessages((prev) => {
-        const known = new Set(prev.map((m) => m.id));
-        const add = slidOut.filter((m) => !known.has(m.id));
-        return add.length > 0 ? [...prev, ...add] : prev;
-      });
-    }
-  }, [data]);
-
-  // 最新消息 pill recount (task 104): the stream changing under an
-  // up-scrolled reader (arrivals, reveals, card moves) changes how
-  // many rows sit below the fold without any scroll event — recount
-  // after each such render. At the bottom this settles back to 0 and
-  // the pill hides itself.
-  useEffect(() => {
-    measureBelowFold();
-  }, [visibleMessages, measureBelowFold]);
-
+  const { rows: allMessages, keys: rowKeys, setLocal, setSendFloor } =
+    useMessages(data, olderMessages, ceo?.id);
+  const visibleMessages = allMessages;
+  useLayoutEffect(() => {
+    let oldest = Infinity;
+    for (const message of allMessages) if (message.id > 0) oldest = Math.min(oldest, message.id);
+    if (Number.isFinite(oldest)) oldestLoadedIdRef.current = Math.min(oldest, oldestLoadedIdRef.current ?? Infinity);
+    if (hasMoreOlderRef.current === null && data) hasMoreOlderRef.current = data.hasMoreMessages;
+  }, [allMessages, data?.hasMoreMessages]);
   /* ---------------------------- @ mention picker ---------------------------- */
 
   const atCandidates: AtCandidate[] = (() => {
@@ -7820,12 +7965,13 @@ export function App() {
       return;
     }
     const found = detectMention(text, cursor);
-    setAtPopup(found);
+    setAtPopup((previous) => previous?.start === found?.start && previous?.query === found?.query ? previous : found);
     if (found) setAtIndex(0);
   };
 
   const selectAtCandidate = (c: AtCandidate) => {
     if (!atPopup) return;
+    const draft = draftStore.get();
     const cursor = textareaRef.current?.selectionStart ?? draft.length;
     const token = `@${c.name} `;
     const next = draft.slice(0, atPopup.start) + token + draft.slice(cursor);
@@ -7834,11 +7980,11 @@ export function App() {
     setAtPicks((prev) => [...prev, { id: c.id, token }]);
     setAtPopup(null);
     setAtIndex(0);
-    textareaRef.current?.focus();
+    textareaRef.current?.focus({ preventScroll: true });
     requestAnimationFrame(() => {
       const ta = textareaRef.current;
       if (!ta) return;
-      ta.focus();
+      ta.focus({ preventScroll: true });
       ta.setSelectionRange(pos, pos);
       autosizeComposer();
     });
@@ -7865,9 +8011,8 @@ export function App() {
         ...(vars.mentions ? { mentions: vars.mentions } : {}),
       });
     },
-    onMutate: async (vars) => {
+    onMutate: (vars) => {
       setSendError("");
-      await queryClient.cancelQueries({ queryKey: ["state"] });
       const prev = queryClient.getQueryData<State>(["state"]);
       if (prev && ceo) {
         const files = vars.files ?? [];
@@ -7914,15 +8059,6 @@ export function App() {
         const pushTemp = (row: Omit<Message, "id" | "createdAt">) => {
           tempSeqRef.current -= 1;
           tempIds.push(tempSeqRef.current);
-          // Remember what this optimistic row carries (in send order)
-          // so a state refetch that lands its confirmed row before
-          // this send's response is processed can be matched back to
-          // the temp id — see the reveal effect's confirm matching.
-          pendingSendRef.current.push({
-            tempId: tempSeqRef.current,
-            body: row.body,
-            mediaName: row.media?.name ?? "",
-          });
           optimistic.push({
             ...row,
             id: tempSeqRef.current,
@@ -7937,7 +8073,7 @@ export function App() {
             body: "",
             mentions: { all: false, ids: [] },
             taskId: null,
-            media: { kind: p.kind, name: p.file.name, mime: p.file.type, url: p.previewUrl },
+            media: { kind: p.kind, name: p.file.name, mime: p.file.type, url: URL.createObjectURL(p.file) },
             replyTo: i === 0 ? replyTo : null,
           });
         });
@@ -7953,13 +8089,11 @@ export function App() {
             replyTo: files.length === 0 ? replyTo : null,
           });
         }
-        queryClient.setQueryData<State>(["state"], {
-          ...prev,
-          messages: [...prev.messages, ...optimistic],
-        });
-        return { prev, tempIds };
+        setSendFloor(prev.messages.reduce((max, row) => Math.max(max, row.id), 0));
+        setLocal((rows) => [...rows, ...optimistic.map((row) => ({ row }))]);
+        return { tempIds };
       }
-      return { prev, tempIds: [] as number[] };
+      return { tempIds: [] as number[] };
     },
     onSuccess: (result, vars, context) => {
       // Composer clears only once the send is confirmed — a failed
@@ -7973,48 +8107,21 @@ export function App() {
       if (vars.files?.length) {
         const sent = new Set(vars.files);
         setPendings((prev) => prev.filter((p) => !sent.has(p)));
+        for (const file of sent) URL.revokeObjectURL(file.previewUrl);
       }
       if (textareaRef.current) textareaRef.current.style.height = "auto";
-      // Map each confirmed id onto the temp id its optimistic row used,
-      // so the stream keeps rendering those rows under the temp key and
-      // React reconciles them in place (see rowKeyByIdRef).
-      if (context?.tempIds) {
-        result.messageIds.forEach((realId, i) => {
-          const tempId = context.tempIds[i];
-          if (tempId != null) rowKeyByIdRef.current.set(realId, tempId);
-        });
-        // Pre-reveal the confirmed ids in the same breath: the
-        // refetch that onSettled triggers then renders them already
-        // revealed under their temp keys, so a sent row never leaves
-        // the stream for a frame between the optimistic and confirmed
-        // data — the vanish half of the flicker. A held send (the
-        // reader was up in history) is the exception: its rows stay
-        // unrevealed until the hold releases, and its descriptors stay
-        // in pendingSendRef so a racing refetch can still match them.
-        const revealNow: number[] = [];
-        result.messageIds.forEach((realId, i) => {
-          const tempId = context.tempIds[i];
-          if (tempId == null || heldOwnRef.current.has(tempId)) return;
-          pendingSendRef.current = pendingSendRef.current.filter((d) => d.tempId !== tempId);
-          revealNow.push(realId);
-        });
-        if (revealNow.length > 0) {
-          setRevealedIds((prev) => {
-            const copy = new Set(prev);
-            for (const id of revealNow) copy.add(id);
-            return copy;
-          });
-        }
+      if (context?.tempIds.length) {
+        const ids = new Map(context.tempIds.map((tempId, i) => [tempId, result.messageIds[i]]));
+        setLocal((rows) => rows.map((entry) => {
+          const confirmedId = ids.get(entry.row.id);
+          return confirmedId == null ? entry : { ...entry, confirmedId };
+        }));
       }
     },
-    onError: (e, _vars, context) => {
-      if (context?.tempIds) {
-        for (const t of context.tempIds) heldOwnRef.current.delete(t);
-        pendingSendRef.current = pendingSendRef.current.filter(
-          (d) => !context.tempIds.includes(d.tempId),
-        );
-      }
-      if (context?.prev) queryClient.setQueryData(["state"], context.prev);
+    onError: (e, vars, context) => {
+      // Restore the optimistically cleared draft for retry.
+      setDraft((d) => (d.trim() ? d : vars.body));
+      setLocal((rows) => rows.filter(({ row }) => !context?.tempIds.includes(row.id)));
       const raw = e instanceof Error ? e.message : "";
       setSendError(
         /exceeds 12 MiB|could not confirm/i.test(raw)
@@ -8022,15 +8129,14 @@ export function App() {
           : raw || "发送失败，请重试（文字和附件都还在输入框里）",
       );
     },
-    onSettled: (_res, _err, vars) => {
-      for (const p of vars.files ?? []) URL.revokeObjectURL(p.previewUrl);
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["state"] });
     },
   });
 
   const submit = (e?: FormEvent) => {
     e?.preventDefault();
-    const body = draft.trim();
+    const body = draftStore.get().trim();
     if ((!body && pendings.length === 0) || send.isPending) return;
     const attachTotal = pendings.reduce((n, p) => n + p.file.size, 0);
     if (attachTotal > MAX_ATTACH_TOTAL_BYTES) {
@@ -8042,6 +8148,7 @@ export function App() {
       );
       return;
     }
+    jumpToLatest();
     playSendSound();
     // Mentions go out as data, not just "@名称" text: picker selections
     // whose token survived editing, merged with a plain body scan (which
@@ -8068,8 +8175,14 @@ export function App() {
       ...(pendings.length > 0 ? { files: pendings } : {}),
       ...(mentions.all || mentions.ids.length > 0 ? { mentions } : {}),
     };
-    // Draft/pendings stay until onSuccess confirms (see send flow):
-    // a failed send keeps the text and files for retry.
+    // Clear the composer optimistically: sendMessage returns only
+    // after context packing + assistant spawn (~2s), and holding the
+    // text that long reads as a freeze. onError restores the draft.
+    setDraft("");
+    if (textareaRef.current) textareaRef.current.style.height = "auto";
+    // The mention picker shields the timeline while open. Dismiss it
+    // now, including when Ctrl+Enter sends from inside a mention token.
+    setAtPopup(null);
     send.mutate(vars);
   };
 
@@ -8094,7 +8207,7 @@ export function App() {
       if (accepted.length === files.length) setSendError("");
       setPendings((prev) => [...prev, ...accepted].slice(0, 9));
     }
-    textareaRef.current?.focus();
+    textareaRef.current?.focus({ preventScroll: true });
   };
 
   const removePending = (index: number) => {
@@ -8114,155 +8227,18 @@ export function App() {
     return () => window.removeEventListener("pointerdown", unlock);
   }, []);
 
-  // Staggered reveal scheduling: on each state refresh, brand-new
-  // message ids either reveal at once (first load, the CEO's own
-  // messages, a large catch-up backlog) or join the reveal queue.
-  useEffect(() => {
+  // Count arrivals once per latest window. History pages never change this count.
+  const lastArrivalId = useRef<number | null>(null);
+  useLayoutEffect(() => {
     if (!data) return;
-    if (!revealInitRef.current) {
-      revealInitRef.current = true;
-      // The first batch (the newest 50) renders settled: no
-      // entrance animation on any of it, ever.
-      for (const m of data.messages) {
-        enteredKeysRef.current.add(m.id);
-        noAnimateKeysRef.current.add(m.id);
-      }
-      setRevealedIds(new Set(data.messages.map((m) => m.id)));
-      return;
+    const latest = data.messages.reduce((max, message) => Math.max(max, message.id), 0);
+    const previous = lastArrivalId.current;
+    lastArrivalId.current = Math.max(previous ?? 0, latest);
+    if (streamReady && previous != null && viewport.mode !== "following") {
+      const count = data.messages.filter((m) => m.id > previous && m.senderId !== ceo?.id).length;
+      if (count) setUnreadPillCount((value) => value + count);
     }
-    const queuedIds = new Set(revealQueueRef.current);
-    // "Fresh" is judged by the row's stable identity too: a confirmed
-    // own message whose temp row key is already revealed (or held) is
-    // not a new arrival and must never be processed a second time.
-    const fresh = data.messages.filter(
-      (m) =>
-        !revealedIds.has(m.id) &&
-        !revealedIds.has(rowKeyByIdRef.current.get(m.id) ?? m.id) &&
-        !queuedIds.has(m.id),
-    );
-    if (fresh.length === 0) return;
-    // Initial phase: the cache → fresh swap (and anything landing
-    // in the settle window) appears all at once, settled — never
-    // staggered 340ms apart, which pushed the opening view down
-    // row by row like a slow slide to the bottom.
-    if (inInitialPhase()) {
-      for (const m of fresh) {
-        enteredKeysRef.current.add(m.id);
-        noAnimateKeysRef.current.add(m.id);
-      }
-      setRevealedIds((prev) => {
-        const copy = new Set(prev);
-        for (const m of fresh) copy.add(m.id);
-        return copy;
-      });
-      return;
-    }
-    // Confirm matching: a refetch can land the confirmed rows of a
-    // send whose own response this client has not processed yet (the
-    // change-stamp poll races the send POST). Those rows are not new
-    // arrivals — match them against the in-flight sends' optimistic
-    // descriptors (same body / media name, first match in send order)
-    // and pin each real id to its temp row key right away, so the row
-    // renders under the identity that already entered (or is held)
-    // instead of mounting as a stranger and replaying its entrance.
-    if (ceo != null && pendingSendRef.current.length > 0) {
-      for (const m of fresh) {
-        if (m.id < 0 || m.senderId !== ceo.id) continue;
-        const idx = pendingSendRef.current.findIndex(
-          (d) => d.body === m.body && d.mediaName === (m.media?.name ?? ""),
-        );
-        if (idx < 0) continue;
-        const [matched] = pendingSendRef.current.splice(idx, 1);
-        if (matched) rowKeyByIdRef.current.set(m.id, matched.tempId);
-      }
-    }
-    const freshRest = fresh.filter((m) => {
-      const key = rowKeyByIdRef.current.get(m.id) ?? m.id;
-      if (key === m.id) return true;
-      // Matched above: already revealed under its temp key — done.
-      // Held under its temp key — stays unrendered until the release.
-      if (heldOwnRef.current.has(key)) return false;
-      return !revealedIds.has(key);
-    });
-    const heldNow: number[] = [];
-    const immediateIds = new Set<number>();
-    for (const m of freshRest) {
-      const isCeoMsg = ceo != null && m.senderId === ceo.id;
-      if (!isCeoMsg && !rowKeyByIdRef.current.has(m.id)) continue;
-      // A send made while the reader was up in history does not pop
-      // in off screen: its optimistic rows are held back (below)
-      // while the view glides to the bottom, then released with
-      // their entrance. Sending re-enters follow mode, as it always
-      // has — the glide below is that re-entry, sequenced BEFORE the
-      // rows instead of together with them.
-      if (isCeoMsg && m.id < 0 && !followingRef.current) heldNow.push(m.id);
-      else immediateIds.add(m.id);
-    }
-    const queued = freshRest.filter((m) => !immediateIds.has(m.id) && !heldNow.includes(m.id));
-    if (immediateIds.size > 0) {
-      setRevealedIds((prev) => {
-        const copy = new Set(prev);
-        for (const id of immediateIds) copy.add(id);
-        return copy;
-      });
-    }
-    if (heldNow.length > 0) {
-      for (const id of heldNow) heldOwnRef.current.add(id);
-      followingRef.current = true;
-      bottomAnchoredRef.current = true;
-      const el = scrollRef.current;
-      if (el) programmaticScroll(el, el.scrollHeight, "smooth");
-      // Fallback: if the glide never reports a bottom landing (a
-      // gesture took the view over mid-flight), release anyway — the
-      // release itself decides animate vs. settled by the follow
-      // state it finds.
-      if (heldTimerRef.current == null) {
-        heldTimerRef.current = window.setTimeout(() => {
-          heldTimerRef.current = null;
-          releaseHeldOwn();
-        }, 1200);
-      }
-    }
-    if (queued.length === 0) return;
-    // Follow batch (task 69): a wave that arrives while the reader is
-    // following opens a batch (or joins the one still arriving); the
-    // scroll effect positions the whole batch by its measured height.
-    // The first id is the earliest message of the wave — `queued` is
-    // in stream order.
-    if (followingRef.current && batchFirstIdRef.current == null) {
-      batchFirstIdRef.current = queued[0]?.id ?? null;
-    }
-    if (revealQueueRef.current.length + queued.length > 10) {
-      // Catch-up backlog (the app was left open, or a long absence):
-      // flush at once rather than trickling in one message at a time.
-      // The visibility rule applies to the whole flush: judged once,
-      // now, by the follow state — if the reader is not following,
-      // none of them animate, and every flushed row counts on the
-      // new-message pill; while following, the flush is one batch and
-      // the scroll effect positions it as a whole.
-      if (!followingRef.current) {
-        for (const m of queued) {
-          noAnimateKeysRef.current.add(rowKeyByIdRef.current.get(m.id) ?? m.id);
-        }
-        setUnreadPillCount((c) => c + queued.length);
-      }
-      setRevealedIds((prev) => {
-        const copy = new Set(prev);
-        for (const m of queued) copy.add(m.id);
-        return copy;
-      });
-      return;
-    }
-    for (const m of queued) revealQueueRef.current.push(m.id);
-    drainRevealQueue();
-  }, [data, ceo, revealedIds, drainRevealQueue, programmaticScroll, releaseHeldOwn, inInitialPhase]);
-
-  // Stop pending reveal / hold timers with the component.
-  useEffect(() => () => {
-    if (revealTimerRef.current != null) window.clearTimeout(revealTimerRef.current);
-    if (heldTimerRef.current != null) window.clearTimeout(heldTimerRef.current);
-  }, []);
-
+  }, [data?.messages, ceo?.id, streamReady, viewport]);
   // Receive sound: a genuinely new latest message from someone else.
   useEffect(() => {
     if (!data) return;
@@ -8278,317 +8254,11 @@ export function App() {
     }
   }, [data, ceo, visibleMessages]);
 
-  // The scroll-to-bottom trigger is the last row's STABLE key: the
-  // optimistic → confirmed swap keeps the key, so confirming a sent
-  // message does not restart a smooth scroll that is already under way
-  // (the old id-based trigger fired twice per send — once for the temp
-  // id, once for the real id — and the second scroll visibly stuttered
-  // the stream mid-animation).
-  const lastMessage = visibleMessages[visibleMessages.length - 1];
-  const lastRowKey = lastMessage
-    ? (rowKeyByIdRef.current.get(lastMessage.id) ?? lastMessage.id)
-    : undefined;
-  // Layout effect, not passive: positioning starts before the new
-  // row paints, so a fresh arrival is never first drawn cut off
-  // below the fold and only then scrolled into view.
   useLayoutEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    if (!scrollSettledRef.current) {
-      // First positioning after mount (or after any remount of the
-      // stream): land on the newest message instantly, before the
-      // stream becomes visible (streamReady), so the first thing
-      // painted is already the bottom — no sweep, ever.
-      scrollSettledRef.current = true;
-      followingRef.current = true;
-      bottomAnchoredRef.current = true;
-      el.scrollTop = el.scrollHeight;
-      // Reveal is the gate effect's job (fresh data + quiet geometry);
-      // revealing after two frames showed the cache snapshot and let
-      // every later height change land as a visible jump.
-      return;
-    }
-    // Initial phase (cache → fresh swap, late media heights): keep
-    // re-pinning instantly while following; a smooth scroll here is
-    // the visible top-to-bottom sweep on open.
-    if (inInitialPhase() && followingRef.current) {
-      bottomAnchoredRef.current = true;
-      el.scrollTop = el.scrollHeight;
-      return;
-    }
-    // The CEO's own just-sent message keeps the original stick-to-
-    // bottom behavior (task 69, rule 5) and re-enters follow mode.
-    const ownLast = lastMessage != null && ceo != null && lastMessage.senderId === ceo.id;
-    const gliding = Date.now() < glideUntilRef.current;
-    if (ownLast) {
-      followingRef.current = true;
-      bottomAnchoredRef.current = true;
-      batchFirstIdRef.current = null;
-      batchLockedRef.current = false;
-      programmaticScroll(el, el.scrollHeight, gliding ? "auto" : "smooth");
-      return;
-    }
-    // Not following: a background arrival (poll refresh, a member's
-    // post, a card re-sort) never yanks a reader who scrolled up into
-    // history; the rows land quietly at the bottom and count on the
-    // pill (task 66). Any half-open follow batch is over.
-    if (!followingRef.current) {
-      bottomAnchoredRef.current = false;
-      batchFirstIdRef.current = null;
-      batchLockedRef.current = false;
-      return;
-    }
-    // Following: position the arriving batch as a whole (task 69). A
-    // tail change with no reveal batch open — a task-card re-sort on
-    // its own — is a batch of that one row.
-    if (batchFirstIdRef.current == null && lastMessage) {
-      batchFirstIdRef.current = lastMessage.id;
-    }
-    const firstId = batchFirstIdRef.current;
-    if (firstId != null && !batchLockedRef.current) {
-      // Measure the batch as rendered NOW: from the top of its first
-      // row (the avatar / name line) to the bottom of the stream's
-      // last row. The measured elements are the row wrappers, which
-      // the entrance animation never transforms (it plays on the inner
-      // row root), so the measurement is the settled layout height of
-      // everything revealed so far. Media that loads later and grows a
-      // row does not retrigger this effect, so a positioned batch is
-      // never dragged again by late height changes.
-      const firstRow = el.querySelector<HTMLElement>(`[data-message-id="${firstId}"]`);
-      const rows = el.querySelectorAll<HTMLElement>("[data-message-id]");
-      const lastRow = rows[rows.length - 1];
-      if (!firstRow || !lastRow) {
-        batchFirstIdRef.current = null;
-      } else {
-        const containerTop = el.getBoundingClientRect().top + el.clientTop;
-        const firstTop =
-          firstRow.getBoundingClientRect().top - containerTop + el.scrollTop;
-        const lastBottom =
-          lastRow.getBoundingClientRect().bottom - containerTop + el.scrollTop;
-        if (lastBottom - firstTop <= el.clientHeight) {
-          // The whole batch fits one screen: shift up by the batch's
-          // height so it shows in full, its bottom edge on the
-          // window's bottom edge.
-          bottomAnchoredRef.current = true;
-          programmaticScroll(el, el.scrollHeight, gliding ? "auto" : "smooth");
-        } else {
-          // Taller than one screen: align the first row's very top
-          // (avatar and name line) with the window's top and lock the
-          // batch — the rest of the batch flows in below without ever
-          // moving the view again, and the reader reads downward.
-          bottomAnchoredRef.current = false;
-          programmaticScroll(el, firstTop, gliding ? "auto" : "smooth");
-          batchLockedRef.current = true;
-        }
-      }
-    }
-    // The batch closes once the reveal queue has fully drained; the
-    // next wave then starts a fresh batch with its own first row.
-    if (revealQueueRef.current.length === 0 && revealTimerRef.current == null) {
-      batchFirstIdRef.current = null;
-      batchLockedRef.current = false;
-    }
-    // Bottom-pin guarantee (task 89): a smooth follow scroll can be
-    // interrupted — the next row of a near-simultaneous pair
-    // inserting mid-flight, a late height change — and stop short
-    // of the bottom, leaving the newest rows cut off below the
-    // fold until the reader scrolls by hand. Once the motion has
-    // had time to land, verify: still following, still anchored,
-    // yet not actually at the bottom means the scroll fell short,
-    // so finish it. A newer arrival re-runs this effect and
-    // replaces the check (cleanup); a reader who took the view
-    // over meanwhile has cleared following/anchored via their own
-    // scroll, so this never yanks history reading.
-    if (!bottomAnchoredRef.current) return;
-    const settleTimer = window.setTimeout(() => {
-      const scroller = scrollRef.current;
-      if (!scroller || !followingRef.current || !bottomAnchoredRef.current) return;
-      // Task 91: a stage-bar toggle moments ago owns the view — the
-      // fold must land in place, not be finished off with a pin.
-      if (Date.now() < stageToggleHoldUntil) return;
-      if (batchLockedRef.current) return;
-      const distance =
-        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      if (distance > 2) {
-        programmaticScroll(scroller, scroller.scrollHeight, "smooth");
-      }
-    }, 520);
-    return () => window.clearTimeout(settleTimer);
-  }, [lastRowKey, inInitialPhase]);
-
-  // Initial phase, every commit: pin to the bottom in the layout
-  // pass, before paint, whatever just changed (cache → fresh swap,
-  // typing indicator, stage bar, task card height). The main
-  // scroll effect above only re-runs when the last row changes;
-  // this one leaves no commit in which the opening view can sit
-  // above the bottom and then visibly travel down to it.
-  useLayoutEffect(() => {
-    if (!streamReadyRef.current) lastGeometryChangeRef.current = Date.now();
-    if (!inInitialPhase() || !followingRef.current) return;
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  });
-
-  // Height growth that brings no new last row — media finishing
-  // loading, the stage bar extending, a task card changing height,
-  // the typing indicator appearing — never re-runs the scroll
-  // effect, so while anchored it used to push the newest content
-  // below the fold (task 89). Watch the content height; once it
-  // has been stable for a beat, re-pin if following and anchored.
-  // The debounce keeps this from fighting an arrival's smooth
-  // follow scroll (it only finishes one that fell short), and the
-  // guards keep it away from top-aligned batches and history.
-  const hasData = data != null;
-  useEffect(() => {
-    if (!hasData) return;
-    const el = scrollRef.current;
-    const content = el?.querySelector<HTMLElement>("[data-message-scroll-content]");
-    if (!el || !content || typeof ResizeObserver === "undefined") return;
-    let timer: number | null = null;
-    let first = true;
-    let lastWidth = el.clientWidth;
-    const observer = new ResizeObserver(() => {
-      if (!streamReadyRef.current) lastGeometryChangeRef.current = Date.now();
-      // Initial phase: compensate synchronously — ResizeObserver
-      // callbacks run before paint, so pinning here means a late
-      // image/stage-bar height change never shows as movement.
-      // The debounced path below waited 360ms and then jumped.
-      if (inInitialPhase()) {
-        if (followingRef.current && !userGesturedRef.current) {
-          el.scrollTop = el.scrollHeight;
-        }
-        lastWidth = el.clientWidth;
-        first = false;
-        return;
-      }
-      // Width change (sidebar collapse/expand, window resize,
-      // drawer): the stream reflows to new heights; re-pin
-      // instantly in the same pre-paint callback instead of
-      // smooth-scrolling to catch up with the reflow.
-      if (el.clientWidth !== lastWidth) {
-        lastWidth = el.clientWidth;
-        if (followingRef.current && bottomAnchoredRef.current && !batchLockedRef.current) {
-          el.scrollTop = el.scrollHeight;
-        }
-        first = false;
-        return;
-      }
-      if (first) { first = false; return; } // mount height, not growth
-      if (timer != null) window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        timer = null;
-        if (!followingRef.current || !bottomAnchoredRef.current) return;
-        if (batchLockedRef.current || !scrollSettledRef.current) return;
-        // Task 91: a stage-bar unfold/fold is height growth too, and
-        // this re-pin used to drag the view to the bottom ~a second
-        // after the reader tapped a bar near the bottom. A toggle
-        // holds re-pins off until its animation has fully settled.
-        if (Date.now() < stageToggleHoldUntil) return;
-        const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-        if (distance > 2) {
-          // Instant, always: a delayed smooth catch-up after a height
-          // change reads as the stream jumping then sliding.
-          el.scrollTop = el.scrollHeight;
-        }
-      }, 360);
-    });
-    observer.observe(content);
-    // The scroller itself too: composer/keyboard growth shrinks
-    // the visible height without changing content height, which
-    // likewise leaves the newest rows below the fold.
-    observer.observe(el);
-    return () => {
-      observer.disconnect();
-      if (timer != null) window.clearTimeout(timer);
-    };
-  }, [hasData, programmaticScroll, inInitialPhase]);
-
-  // Record every rendered row key as "entered" after the commit, so its
-  // entrance animation can never replay on a later remount.
-  useEffect(() => {
-    if (!data) return;
-    for (const m of visibleMessages) {
-      enteredKeysRef.current.add(rowKeyByIdRef.current.get(m.id) ?? m.id);
-    }
-  }, [data, revealedIds]);
-
-  const messages = data?.messages;
+    viewport.commit();
+    measureBelowFold();
+  }, [viewport, visibleMessages, rowKeys, measureBelowFold]);
   const detailTask = data?.tasks.find((task) => task.id === detailTaskId);
-  // Measure the old rows before React replaces or reorders them.
-  const taskMoves = useMemo(() => {
-    const container = scrollRef.current;
-    const nextById = new Map(messages?.map((message) => [message.id, message]));
-    const moved = new Map<number, string>();
-    for (const message of committedMessagesRef.current.slice(0, -1)) {
-      const next = nextById.get(message.id);
-      if (message.kind === "assignment" && message.taskId != null &&
-          next && next.createdAt > message.createdAt) {
-        moved.set(message.id, next.createdAt);
-      }
-    }
-    const glide = new Map<number, number>();
-    const replace = new Map<number, string>();
-    let anchor: { id: number; top: number } | undefined;
-    if (container && moved.size > 0) {
-      const viewportTop = container.getBoundingClientRect().top + container.clientTop;
-      const viewportBottom = viewportTop + container.clientHeight;
-      for (const row of Array.from(container.querySelectorAll<HTMLElement>("[data-message-id]"))) {
-        const id = Number(row.dataset.messageId);
-        const rect = row.getBoundingClientRect();
-        const visible = rect.bottom > viewportTop && rect.top < viewportBottom;
-        const moveTime = moved.get(id);
-        if (moveTime) {
-          if (visible) glide.set(id, rect.top - viewportTop);
-          else replace.set(id, moveTime);
-        } else if (visible && !anchor && nextById.has(id)) {
-          anchor = { id, top: rect.top - viewportTop };
-        }
-      }
-    }
-    return { glide, replace, anchor };
-  }, [messages]);
-
-  useLayoutEffect(() => {
-    committedMessagesRef.current = messages ?? [];
-    for (const [id, key] of taskMoves.replace) {
-      replacementKeysRef.current.set(id, key);
-    }
-
-    const container = scrollRef.current;
-    if (!container) return;
-    const { anchor, glide, replace } = taskMoves;
-    const rowFor = (id: number) =>
-      container.querySelector<HTMLElement>(`[data-message-id="${id}"]`);
-    const relativeTop = (row: HTMLElement) =>
-      row.getBoundingClientRect().top - container.getBoundingClientRect().top - container.clientTop;
-    if (!streamReadyRef.current) return;
-    if (replace.size > 0 && anchor) {
-      const row = rowFor(anchor.id);
-      if (row) {
-        // Compensate only for displacement still present after native
-        // scroll anchoring, before the browser paints the new order.
-        const delta = relativeTop(row) - anchor.top;
-        if (Math.abs(delta) >= 1) {
-          container.scrollTo({ top: container.scrollTop + delta, behavior: "instant" });
-        }
-      }
-    }
-
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    for (const [id, previousTop] of glide) {
-      const row = rowFor(id);
-      if (!row) continue;
-      taskGlidesRef.current.get(row)?.cancel();
-      const dy = previousTop - relativeTop(row);
-      if (Math.abs(dy) < 2) continue;
-      glideUntilRef.current = Date.now() + 620;
-      const animation = row.animate(
-        [{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }],
-        { duration: 600, easing: "cubic-bezier(0.22, 0.9, 0.26, 1)" },
-      );
-      taskGlidesRef.current.set(row, animation);
-    }
-  }, [messages, taskMoves]);
 
   /* --------------------------- typing presence --------------------------- */
   // A typing signal is displayable only when it arrived within 15s of
@@ -8620,61 +8290,40 @@ export function App() {
   // not render a corpse as 正在输入中）. A signal is dead when a
   // no_response stage event names its assistant number, or when the
   // event's message is the signal's own triggering message.
-  const noResponseAssistantNos = new Set<number>();
-  const noResponseTriggerTimes = new Set<number>();
-  if (data) {
-    const msgById = new Map(data.messages.map((m) => [m.id, m]));
-    for (const ev of data.stageEvents ?? []) {
-      if (ev.stage !== "no_response") continue;
-      if (ev.assistantNo != null) noResponseAssistantNos.add(ev.assistantNo);
-      const trigger = msgById.get(ev.messageId);
-      if (trigger) noResponseTriggerTimes.add(new Date(trigger.createdAt).getTime());
-    }
-  }
-  const typingDead = (s: TypingSignal): boolean =>
-    (s.assistantNo != null && noResponseAssistantNos.has(s.assistantNo)) ||
-    noResponseTriggerTimes.has(new Date(s.triggerAt).getTime());
-
-  // One indicator per identity (task 82): however many signals a
-  // member has in flight, the stream shows them typing once — and
-  // each numbered assistant is its own identity alongside the GM.
-  // Filter to active first, then keep the first active signal per
-  // identity — deduping before the active check could keep a stale
-  // signal and hide a live one behind it.
-  const activeTypingSignals = data
-    ? data.typingSignals
-        .filter((s) => !typingDead(s))
-        .filter((s) => typingActive(s, visibleMessages))
-        .filter(
-          (s, i, rows) =>
-            rows.findIndex(
-              (r) => r.memberId === s.memberId && r.assistantNo === s.assistantNo,
-            ) === i,
-        )
-    : [];
-
-  // Typing row height compensation (2026-12-11 jump fix): the
-  // indicator adds ~58px at the stream's end. This used to run in a
-  // passive effect AFTER paint and smooth-scroll to catch up, so a
-  // reader sitting at the bottom (the just-sent case) saw the stream
-  // sit still, then visibly glide/jump down when typing appeared —
-  // and the reverse when it vanished. Mature IMs (WeChat/Telegram)
-  // compensate in the same frame the row's height lands. Layout
-  // effect + instant pin: the row appears and the stream shifts up
-  // in one paint, no travel. Only while following AND bottom-
-  // anchored; a reader up in history is never moved.
-  useLayoutEffect(() => {
-    if (!data) return;
-    const key = activeTypingSignals.map((s) => s.id).join(",");
-    if (key !== typingKeyRef.current && streamReadyRef.current) {
-      const el = scrollRef.current;
-      if (el && followingRef.current && bottomAnchoredRef.current) {
-        programmaticScrollUntilRef.current = Date.now() + 2000;
-        el.scrollTop = el.scrollHeight;
+  const activeTypingSignals = useMemo(() => {
+    const noResponseAssistantNos = new Set<number>();
+    const noResponseTriggerTimes = new Set<number>();
+    if (data) {
+      const msgById = new Map(data.messages.map((m) => [m.id, m]));
+      for (const ev of data.stageEvents ?? []) {
+        if (ev.stage !== "no_response") continue;
+        if (ev.assistantNo != null) noResponseAssistantNos.add(ev.assistantNo);
+        const trigger = msgById.get(ev.messageId);
+        if (trigger) noResponseTriggerTimes.add(new Date(trigger.createdAt).getTime());
       }
     }
-    typingKeyRef.current = key;
-  }, [data, typingActive, visibleMessages]);
+    const typingDead = (s: TypingSignal): boolean =>
+      (s.assistantNo != null && noResponseAssistantNos.has(s.assistantNo)) ||
+      noResponseTriggerTimes.has(new Date(s.triggerAt).getTime());
+
+    // One indicator per identity (task 82): however many signals a
+    // member has in flight, the stream shows them typing once — and
+    // each numbered assistant is its own identity alongside the GM.
+    // Filter to active first, then keep the first active signal per
+    // identity — deduping before the active check could keep a stale
+    // signal and hide a live one behind it.
+    return data
+      ? data.typingSignals
+          .filter((s) => !typingDead(s))
+          .filter((s) => typingActive(s, visibleMessages))
+          .filter(
+            (s, i, rows) =>
+              rows.findIndex(
+                (r) => r.memberId === s.memberId && r.assistantNo === s.assistantNo,
+              ) === i,
+          )
+      : [];
+  }, [data?.messages, data?.stageEvents, data?.typingSignals, typingActive, visibleMessages]);
 
   // ESC closes whatever is open, innermost first — popups go through
   // their fade-out close so ESC looks the same as every other close path.
@@ -8728,7 +8377,7 @@ export function App() {
   /* ------------------------------ menu builders ---------------------------- */
 
   const focusComposer = useCallback(() => {
-    requestAnimationFrame(() => textareaRef.current?.focus());
+    requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
   }, []);
 
   const mention = useCallback(
@@ -8758,23 +8407,22 @@ export function App() {
 
   const jumpTo = useCallback(
     async (id: number) => {
-      // The target may sit in history not yet lazy-loaded: page
-      // older history in (50 at a time) until it renders, then jump.
+      const intent = viewport.beginJump();
       for (let i = 0; i < 40 && !document.getElementById(`msg-${id}`); i++) {
         const page = await loadOlderMessages();
+        if (viewport.revision !== intent) return;
         if (page.length === 0) break;
-        await new Promise((r) => requestAnimationFrame(r));
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        if (viewport.revision !== intent) return;
       }
-      const el = document.getElementById(`msg-${id}`);
-      if (el) {
-        followingRef.current = false;
-        bottomAnchoredRef.current = false;
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      const target = document.getElementById(`msg-${id}`) ?? undefined;
+      if (viewport.finishJump(intent, target)) {
+        window.clearTimeout(flashTimer.current);
         setFlashId(id);
-        window.setTimeout(() => setFlashId((f) => (f === id ? null : f)), 1500);
+        flashTimer.current = window.setTimeout(() => setFlashId(null), 1500);
       }
     },
-    [loadOlderMessages],
+    [loadOlderMessages, viewport],
   );
 
   const openAvatarMenu = useCallback(
@@ -8839,6 +8487,22 @@ export function App() {
       const media = message.media;
       if (media) {
         if (media.kind === "image" && media.url) {
+          // Task 137: 「下载原图」 back in the chat image menu, with
+          // a real save behind it (saveOriginalImage branches per
+          // platform). The original File is prefetched now, at
+          // menu-open, so by the time the item is tapped the iOS
+          // share-sheet call can fire synchronously in the tap.
+          const pendingFile = fetchImageFile(media);
+          let readyFile: File | null = null;
+          void pendingFile.then((file) => {
+            readyFile = file;
+          });
+          items.push({
+            label: "下载原图",
+            icon: <Download size={16} />,
+            onSelect: () =>
+              saveOriginalImage(media, readyFile, pendingFile, showToast),
+          });
           items.push({
             label: "复制图片",
             icon: <Copy size={16} />,
@@ -8852,7 +8516,16 @@ export function App() {
         items.push({
           label: media.kind === "video" ? "播放" : "打开",
           icon: <Maximize2 size={16} />,
-          onSelect: () => showViewer(media),
+          onSelect: () => {
+            // Task 137: even menu-opened, the preview grows out of
+            // the chat thumbnail when it is on screen (the media
+            // element inside this message's row / grid cell).
+            const el = document.querySelector(
+              `#msg-${message.id} img, #msg-${message.id} video`,
+            );
+            const host = el?.closest("button") ?? el?.parentElement ?? el;
+            showViewer(media, captureExpandOrigin(host));
+          },
         });
       }
       // 查看输入提示词 (task 98): member and assistant messages only —
@@ -8861,7 +8534,7 @@ export function App() {
       // assistant/member messages it produced).
       const senderMember =
         message.senderId != null
-          ? data?.members.find((m) => m.id === message.senderId)
+          ? queryClient.getQueryData<State>(["state"])?.members.find((m) => m.id === message.senderId)
           : undefined;
       if (senderMember && senderMember.role !== "ceo") {
         items.push({
@@ -8872,7 +8545,7 @@ export function App() {
       }
       showMenu({ x: e.clientX, y: e.clientY, items });
     },
-    [focusComposer, showMenu, showViewer, showToast, showPromptArchive, data],
+    [focusComposer, showMenu, showViewer, showToast, showPromptArchive, queryClient],
   );
 
   const openMemberMenu = useCallback(
@@ -8912,11 +8585,30 @@ export function App() {
   /* --------------------------------- render -------------------------------- */
 
   // First-open only (task 102): with a persisted last state the query
+  const sidebarState = useMemo(() => data && { members: data.members, tasks: data.tasks },
+    [data?.members, data?.tasks]);
+  const onAddMember = useCallback((origin?: ExpandOrigin | null) => {
+    bumpOverlay("add");
+    rememberExpandOrigin("add", origin);
+    setAddOpen(true);
+  }, [bumpOverlay, rememberExpandOrigin]);
+  const onOpenSettings = useCallback((origin?: ExpandOrigin | null) => {
+    bumpOverlay("settings");
+    rememberExpandOrigin("settings", origin);
+    setSettingsOpen(true);
+  }, [bumpOverlay, rememberExpandOrigin]);
+  const onOpenTaskBoard = useCallback((origin?: ExpandOrigin | null) => {
+    bumpOverlay("taskboard");
+    rememberExpandOrigin("taskboard", origin);
+    setTaskBoardOpen(true);
+  }, [bumpOverlay, rememberExpandOrigin]);
+  const collapseSidebar = useCallback(() => setSidebarCollapsed(true), []);
+
   // is seeded synchronously and this screen never shows — the chat
   // paints from cache while the refresh runs. It remains for the very
   // first open of an install (no cache yet), where one real fetch is
   // unavoidable.
-  if (state.isPending) {
+  if (!data && !state.isError) {
     return (
       <div className="flex h-dvh items-center justify-center" style={{ background: "var(--bg)" }}>
         <p className="text-sm" style={{ color: "var(--dim)" }}>
@@ -8952,111 +8644,25 @@ export function App() {
     );
   }
 
-  const memberById = new Map(data.members.map((m) => [m.id, m]));
-  const taskById = new Map(data.tasks.map((t) => [t.id, t]));
-  const stageEventsByMessage = new Map<number, StageEvent[]>();
-  for (const ev of data.stageEvents ?? []) {
-    const list = stageEventsByMessage.get(ev.messageId) ?? [];
-    list.push(ev);
-    stageEventsByMessage.set(ev.messageId, list);
-  }
   const liveMember = memberSheet
     ? (data.members.find((m) => m.id === memberSheet.id) ?? null)
     : null;
-  const quoteSender = quote ? memberById.get(quote.senderId ?? -1) : undefined;
+  const quoteSender = quote ? data.members.find((member) => member.id === quote.senderId) : undefined;
   // A quoted task card (task 100) names the task in the quote strip —
   // the card message's own body is empty.
-  const quotedTask = quote?.taskId != null ? taskById.get(quote.taskId) : undefined;
+  const quotedTask = quote?.taskId != null ? data.tasks.find((task) => task.id === quote.taskId) : undefined;
 
-  const grouped = visibleMessages.map((msg, i) => {
-    const prev = visibleMessages[i - 1];
-    // WeChat-style timestamp divider: the first message always gets one,
-    // and a new one appears whenever more than 5 minutes pass between
-    // consecutive messages; bursts within 5 minutes share the previous
-    // timestamp. The divider is a standalone centered line — it belongs
-    // to no member and does not count as part of a sender's run (it only
-    // breaks the run, like a system notice does).
-    const showDivider =
-      !prev ||
-      new Date(msg.createdAt).getTime() - new Date(prev.createdAt).getTime() > 5 * 60 * 1000;
-    // WeChat-style rows: the sender name and avatar head the first
-    // message of a sender's run — the name sits above that message's
-    // bubble and the avatar is pinned beside the name line. Later
-    // messages in the run keep the empty avatar gutter for alignment.
-    // This applies to the CEO too (mirrored on the right side).
-    const firstOfRun =
-      msg.kind !== "system" &&
-      (!prev ||
-        prev.senderId !== msg.senderId ||
-        prev.assistantNo !== msg.assistantNo ||
-        prev.kind === "system" ||
-        showDivider);
-    return { msg, showDivider, showName: firstOfRun, showAvatar: firstOfRun };
-  });
-
-  // Image-grid grouping (task 90): a run of 2+ consecutive image-only
-  // messages from the same sender, sent as one batch (a send's
-  // attachment rows are consecutive in the stream and land within
-  // moments of each other), renders as one square-thumbnail grid row
-  // instead of a stack of large image cards. A divider, a different
-  // sender/assistant, a task-bound media row, or a >10s gap breaks
-  // the run; a lone image stays a single row with the large card.
-  type GroupedRow = (typeof grouped)[number];
-  const isGridImage = (m: Message) =>
-    m.media?.kind === "image" && !m.body && m.taskId == null;
-  const renderItems: { first: GroupedRow; grid?: GroupedRow[] }[] = [];
-  for (let i = 0; i < grouped.length; i++) {
-    const g = grouped[i]!;
-    if (isGridImage(g.msg)) {
-      const run: GroupedRow[] = [g];
-      let j = i + 1;
-      while (j < grouped.length) {
-        const n = grouped[j]!;
-        const prevInRun = run[run.length - 1]!;
-        if (
-          !isGridImage(n.msg) ||
-          n.showDivider ||
-          n.msg.senderId !== g.msg.senderId ||
-          n.msg.assistantNo !== g.msg.assistantNo ||
-          new Date(n.msg.createdAt).getTime() - new Date(prevInRun.msg.createdAt).getTime() > 10_000
-        ) {
-          break;
-        }
-        run.push(n);
-        j++;
-      }
-      if (run.length >= 2) {
-        renderItems.push({ first: g, grid: run });
-        i = j - 1;
-        continue;
-      }
-    }
-    renderItems.push({ first: g });
-  }
-
-  const sidebar = (
+  const sidebar = sidebarState && (
     <Sidebar
-      state={data}
+      state={sidebarState}
       onOpenMember={showMemberSheet}
       onMemberMenu={openMemberMenu}
-      onAddMember={(origin) => {
-        bumpOverlay("add");
-        rememberExpandOrigin("add", origin);
-        setAddOpen(true);
-      }}
-      onOpenSettings={(origin) => {
-        bumpOverlay("settings");
-        rememberExpandOrigin("settings", origin);
-        setSettingsOpen(true);
-      }}
-      onCollapse={() => setSidebarCollapsed(true)}
+      onAddMember={onAddMember}
+      onOpenSettings={onOpenSettings}
+      onCollapse={collapseSidebar}
       onReworkTask={startRework}
       onOpenTask={openTaskDetails}
-      onOpenTaskBoard={(origin) => {
-        bumpOverlay("taskboard");
-        rememberExpandOrigin("taskboard", origin);
-        setTaskBoardOpen(true);
-      }}
+      onOpenTaskBoard={onOpenTaskBoard}
     />
   );
 
@@ -9118,29 +8724,17 @@ export function App() {
                     <PanelLeft size={17} />
                   </button>
                 )}
-                {/* The message scroller: the app's single vertical
-                    scroll container. overflow-y: auto + touch-action:
-                    pan-y keep vertical panning (with momentum) fully
-                    native; overflow-x: hidden on the container itself
-                    is the horizontal lock for the list. Stop boundary
-                    chaining on the scroller and translate only its
-                    content for the visual rebound. */}
+                {/* Native panning and scrollbar dragging share the timeline viewport. */}
                 <div
                   ref={bindMessageScroller}
-                  className={`chat-scrollbar h-full overflow-x-hidden overflow-y-auto py-2 pt-safe${initialPhaseUi ? " chat-initial" : ""}`}
+                  className={`chat-scrollbar h-full overflow-x-hidden overflow-y-auto py-2 pt-safe${!streamReady ? " chat-initial" : ""}`}
                   style={{
                     touchAction: "pan-y",
                     overscrollBehavior: "none",
-                    // Programmatic positioning is always instant
-                    // unless a caller explicitly asks for smooth
-                    // (scrollTo behavior overrides this); a global
-                    // smooth default would animate scrollTop writes.
                     scrollBehavior: "auto",
-                    // Invisible until the first layout pin lands at
-                    // the bottom (see streamReady) — opening the app
-                    // never shows a top-to-bottom sweep.
                     visibility: streamReady ? "visible" : "hidden",
                   }}
+                  tabIndex={0}
                   inert={atOpen}
                   onScroll={onMessageScroll}
                   onTouchStart={onSwipeStart}
@@ -9148,91 +8742,27 @@ export function App() {
                   onTouchEnd={onSwipeEnd}
                   onTouchCancel={onSwipeCancel}
                 >
-                  {/* Clip translated overflow to keep scrollHeight stable. The
-                      relative layer keeps row offsetTop stable during rebound. */}
                   <div className="overflow-clip">
                     <div className="relative" data-message-scroll-content>
-                      {renderItems.map(({ first, grid }) => {
-                        const { msg, showDivider, showName, showAvatar } = first;
-                        // Rows render under their stable key (the temp id
-                        // for a message the CEO sent this session), so the
-                        // optimistic → confirmed swap reconciles in place.
-                        // A grid row keys off its first message the same
-                        // way — the wrapper spans the whole grid, which is
-                        // what the batch measurement reads.
-                        const rowKey = rowKeyByIdRef.current.get(msg.id) ?? msg.id;
-                        const replacementKey = taskMoves.replace.get(msg.id) ?? replacementKeysRef.current.get(msg.id);
-                        const rowAnimateIn =
-                          !initialPhaseUi &&
-                          !enteredKeysRef.current.has(rowKey) && !noAnimateKeysRef.current.has(rowKey);
-                        return (
-                          <div
-                            key={replacementKey ? `${rowKey}:${replacementKey}` : rowKey}
-                            data-row-id={rowKey}
-                            data-message-id={msg.id}
-                          >
-                            {showDivider && (
-                              <p className="py-2 text-center text-xs" style={{ color: "var(--dim)" }}>
-                                {timeDividerLabel(msg.createdAt)}
-                              </p>
-                            )}
-                            {grid ? (
-                              <ImageGridRow
-                                messages={grid.map((g) => g.msg)}
-                                sender={msg.senderId != null ? memberById.get(msg.senderId) : undefined}
-                                isCeo={msg.senderId != null && msg.senderId === ceo?.id}
-                                showName={showName}
-                                showAvatar={showAvatar}
-                                flashId={flashId}
-                                animateIn={rowAnimateIn}
-                                cellAnimateIn={(m) => {
-                                  const k = rowKeyByIdRef.current.get(m.id) ?? m.id;
-                                  return !initialPhaseUi && !enteredKeysRef.current.has(k) && !noAnimateKeysRef.current.has(k);
-                                }}
-                                onOpenMember={showMemberSheet}
-                                onAvatarMenu={openAvatarMenu}
-                                onMessageMenu={openMessageMenu}
-                                onOpenMedia={showViewer}
-                                onJumpTo={jumpTo}
-                                stageEvents={data.showStageBar === false ? [] : (stageEventsByMessage.get(msg.id) ?? [])}
-                                assistantAvatarUrl={data.assistantAvatarUrl}
-                              />
-                            ) : (
-                              <MessageRow
-                                message={msg}
-                                sender={msg.senderId != null ? memberById.get(msg.senderId) : undefined}
-                                isCeo={msg.senderId != null && msg.senderId === ceo?.id}
-                                showName={showName}
-                                showAvatar={showAvatar}
-                                task={msg.taskId != null ? taskById.get(msg.taskId) : undefined}
-                                members={data.members}
-                                flash={flashId === msg.id}
-                                animateIn={rowAnimateIn}
-                                onOpenMember={showMemberSheet}
-                                onAvatarMenu={openAvatarMenu}
-                                onMessageMenu={openMessageMenu}
-                                onOpenMedia={showViewer}
-                                onOpenTask={openTaskDetails}
-                                onReworkTask={startRework}
-                                onJumpTo={jumpTo}
-                                stageEvents={data.showStageBar === false ? [] : (stageEventsByMessage.get(msg.id) ?? [])}
-                                assistantAvatarUrl={data.assistantAvatarUrl}
-                              />
-                            )}
-                          </div>
-                        );
-                      })}
-                      {activeTypingSignals.map((s) => {
-                        const m = memberById.get(s.memberId);
-                        return m ? (
-                          <TypingIndicator
-                            key={s.id}
-                            signal={s}
-                            member={m}
-                            assistantAvatarUrl={data.assistantAvatarUrl}
-                          />
-                        ) : null;
-                      })}
+                      <TimelineRows
+                        messages={visibleMessages}
+                        members={data.members}
+                        tasks={data.tasks}
+                        stageEvents={data.showStageBar === false ? noStageEvents : data.stageEvents}
+                        typing={activeTypingSignals}
+                        ceoId={ceo?.id}
+                        rowKeys={rowKeys}
+                        flashId={flashId}
+                        assistantAvatarUrl={data.assistantAvatarUrl}
+                        assistantAvatarKey={data.assistantAvatarBlobKey}
+                        onOpenMember={showMemberSheet}
+                        onAvatarMenu={openAvatarMenu}
+                        onMessageMenu={openMessageMenu}
+                        onOpenMedia={showViewer}
+                        onOpenTask={openTaskDetails}
+                        onReworkTask={startRework}
+                        onJumpTo={jumpTo}
+                      />
                       <div className="h-2" />
                     </div>
                   </div>
@@ -9241,7 +8771,7 @@ export function App() {
                     area's lower right, above the composer, below every
                     popup and the drawer. Shown while the reader is
                     away from the bottom and off-screen arrivals were
-                    counted; tapping glides to the newest message and
+                    counted; tapping jumps to the newest message and
                     clears the count. A quiet fade-in only.
                     Task 104: the same pill, same style and spot, also
                     serves as the way back from history — once the
@@ -9436,13 +8966,16 @@ export function App() {
                             type="button"
                             aria-label={`查看大图 ${p.file.name}`}
                             className="pressable block rounded-xl"
-                            onClick={() =>
-                              showViewer({
-                                kind: "image",
-                                name: p.file.name,
-                                mime: p.file.type,
-                                url: p.previewUrl,
-                              })
+                            onClick={(e) =>
+                              showViewer(
+                                {
+                                  kind: "image",
+                                  name: p.file.name,
+                                  mime: p.file.type,
+                                  url: p.previewUrl,
+                                },
+                                captureExpandOrigin(e.currentTarget),
+                              )
                             }
                           >
                             <img
@@ -9487,6 +9020,7 @@ export function App() {
                     {sendError}
                   </p>
                 )}
+                <DraftFields store={draftStore}>{(draft) => (
                 <form onSubmit={submit} className="flex items-end gap-2 px-3 pb-2 pt-2">
                   <input
                     ref={fileInputRef}
@@ -9589,7 +9123,7 @@ export function App() {
                           requestAnimationFrame(() => {
                             const ta = textareaRef.current;
                             if (!ta) return;
-                            ta.focus();
+                            ta.focus({ preventScroll: true });
                             ta.setSelectionRange(start + 1, start + 1);
                             autosizeComposer();
                           });
@@ -9644,6 +9178,7 @@ export function App() {
                     <ArrowUp size={19} strokeWidth={2.6} />
                   </button>
                 </form>
+                )}</DraftFields>
               </div>
             </>
         </div>
@@ -9724,6 +9259,7 @@ export function App() {
           onClose={closeViewer}
           onNotify={showToast}
           closing={closingOverlays.has("viewer")}
+          expandOrigin={expandOrigins.viewer ?? null}
         />
       )}
       {promptMessageId != null && (

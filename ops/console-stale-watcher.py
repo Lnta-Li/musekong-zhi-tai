@@ -38,7 +38,6 @@ def delay_secs():
 
 libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
 IN_MODIFY = 0x00000002
-IN_CLOSE_WRITE = 0x00000008
 
 
 def log(msg):
@@ -135,7 +134,10 @@ def main():
         raise OSError(ctypes.get_errno(), "inotify_init1 failed")
     for path in (DB_PATH + "-wal", DB_PATH):
         if os.path.exists(path):
-            libc.inotify_add_watch(fd, path.encode(), IN_MODIFY | IN_CLOSE_WRITE)
+            # SQLite may open WAL/SHM files with write-capable descriptors
+            # even for scans. Closing those descriptors can wake our own
+            # watch again without any database changes.
+            libc.inotify_add_watch(fd, path.encode(), IN_MODIFY)
 
     pending = set()
     while True:

@@ -12,7 +12,7 @@
 // `createTask` / `memberPost` / `updateTaskProgress`.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gt, inArray, isNotNull, lt, lte, max, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, lt, lte, max, ne, or, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { ASSISTANT_AVATAR_BASE64, ASSISTANT_AVATAR_MIME } from "./assistantAvatar";
 import {
@@ -191,6 +191,12 @@ color: z.string(),
 avatarKey: z.string().nullable(),
 avatarUrl: z.string().nullable(),
 coverUrl: z.string().nullable(),
+// Stable blob keys beside the re-signed URLs: the client image
+// cache files bytes under these (signed URLs change every
+// getState, so the HTTP cache can never hit). Replacing an
+// image mints a new timestamped key, so invalidation is free.
+avatarBlobKey: z.string().nullable(),
+coverBlobKey: z.string().nullable(),
 profileNote: z.string(),
 platformKind: z.string().nullable(),
 platformUrl: z.string().nullable(),
@@ -210,6 +216,9 @@ kind: z.enum(["image", "video", "audio", "file"]),
 name: z.string(),
 mime: z.string(),
 url: z.string(),
+// Stable blob key for the client image cache (see memberOut).
+// Optional because optimistic client-side rows have no blob yet.
+blobKey: z.string().optional(),
 });
 
 const mentionsOut = z.object({
@@ -462,6 +471,13 @@ stageEvents: z.array(stageEventOut),
 // assistant_avatar_blob_key setting; null until seeded/uploaded, in
 // which case the client falls back to its bundled default.
 assistantAvatarUrl: z.string().nullable(),
+assistantAvatarBlobKey: z.string().nullable(),
+// The change stamp this snapshot was read at (same composition as
+// getChangeStamp). The client compares the 1.5s stamp poll against
+// the stamp of the snapshot it already applied, so a change the
+// host bridge already delivered is never refetched a second time
+// when the poll notices it (0.2.1211-7 double-trigger fix).
+changeStamp: z.string(),
 // Escalations still waiting for the GM himself.
 escalations: z.array(escalationOut),
 });
@@ -900,6 +916,55 @@ eq(schema.typingSignals.triggerAt, m.createdAt),
 }
 
 
+// Sweep coalescing (0.2.1211-7): getState and getChangeStamp both run
+// the two lazy sweeps at their head, and in production they arrive
+// back to back for the same change (host bridge invalidation refetches
+// both queries; the stamp poll then re-checks). Concurrent callers
+// share one sweep run, and a run that finished <1s ago is not
+// repeated: the auto-accept deadline and the 3-minute unresponsive
+// verdict both tolerate a sub-second delay, and the stamp composed
+// after the sweep still reports any flip the sweep made.
+let sweepInFlight: Promise<void> | null = null;
+let lastSweepFinishedAt = 0;
+async function runSweeps(db: Db): Promise<void> {
+  if (sweepInFlight) return sweepInFlight;
+  if (Date.now() - lastSweepFinishedAt < 1000) return;
+  sweepInFlight = (async () => {
+    try {
+      await Promise.all([sweepAutoAccept(db), sweepUnresponsiveAssistants(db)]);
+    } finally {
+      lastSweepFinishedAt = Date.now();
+      sweepInFlight = null;
+    }
+  })();
+  return sweepInFlight;
+}
+
+// The change stamp composition, shared by getChangeStamp and the
+// snapshot getState returns (see stateResponse.changeStamp). Every
+// component is a single indexed MAX aggregate; they run in parallel.
+async function computeChangeStamp(db: Db): Promise<string> {
+  const [msg, task, member, quota, signal, stage, esc] = await Promise.all([
+    db.select({ v: max(schema.messages.id) }).from(schema.messages),
+    db.select({ id: max(schema.tasks.id), updated: max(schema.tasks.updatedAt) }).from(schema.tasks),
+    db.select({ v: max(schema.members.id) }).from(schema.members),
+    db.select({ v: max(schema.quotas.updatedAt) }).from(schema.quotas),
+    db.select({ v: max(schema.typingSignals.id) }).from(schema.typingSignals),
+    db.select({ v: max(schema.stageEvents.id) }).from(schema.stageEvents),
+    db.select({ v: max(schema.escalations.id) }).from(schema.escalations),
+  ]);
+  return [
+    msg[0]?.v ?? 0,
+    task[0]?.id ?? 0,
+    task[0]?.updated ? task[0].updated.getTime() : 0,
+    member[0]?.v ?? 0,
+    quota[0]?.v ? quota[0].v.getTime() : 0,
+    signal[0]?.v ?? 0,
+    stage[0]?.v ?? 0,
+    esc[0]?.v ?? 0,
+  ].join(":");
+}
+
 // Chat history page size (lazy loading): getState ships only the
 // newest page; older pages come from getMessagesBefore, 50 at a
 // time, as the reader scrolls up. Before this, getState shipped the
@@ -912,6 +977,26 @@ type MessageRow = typeof schema.messages.$inferSelect;
 type MemberRow = typeof schema.members.$inferSelect;
 type TaskRow = typeof schema.tasks.$inferSelect;
 
+// Blob URLs require metadata lookups. Keep concurrency bounded and reuse
+// duplicate keys within this response, including across media and avatars.
+async function resolveBlobUrls(ctx: Ctx, keys: (string | null)[]) {
+  const unique = [...new Set(keys.filter((key): key is string => Boolean(key)))];
+  const urls = new Map<string, string>();
+  const concurrency = 8;
+  for (let offset = 0; offset < unique.length; offset += concurrency) {
+    await Promise.all(unique.slice(offset, offset + concurrency).map(async (key) => {
+      try {
+        urls.set(key, await ctx.blobs.getUrl(key));
+      } catch {
+        // A missing blob keeps its existing placeholder.
+      }
+    }));
+  }
+  return urls;
+}
+
+const messageBlobKeys = (rows: MessageRow[]) => rows.map(row => row.mediaKind ? row.mediaBlobKey : null);
+
 /**
  * Composes raw message rows into the wire shape (media URLs, quote
  * links, task-card display times, stream order). Shared by loadState
@@ -923,7 +1008,8 @@ ctx: Ctx,
 db: Db,
 messageRows: MessageRow[],
 memberRows: MemberRow[],
-taskRows: TaskRow[],
+taskRows: Pick<TaskRow, "id" | "title" | "cardUpdatedAt">[],
+blobUrls?: ReadonlyMap<string, string>,
 ): Promise<StateResponse["messages"]> {
 const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
 const roleById = new Map(memberRows.map((m) => [m.id, m.role]));
@@ -994,18 +1080,12 @@ const orderedRows = streamRows
 .slice()
 .sort((a, b) => displayTimeOf(a) - displayTimeOf(b) || a.id - b.id);
 
+const urls = blobUrls ?? await resolveBlobUrls(ctx, messageBlobKeys(orderedRows));
 const messages: StateResponse["messages"] = [];
 for (const r of orderedRows) {
-let media: z.infer<typeof mediaOut> | null = null;
-if (r.mediaBlobKey && r.mediaKind) {
-let url = "";
-try {
-url = await ctx.blobs.getUrl(r.mediaBlobKey);
-} catch {
-url = "";
-}
-media = { kind: r.mediaKind, name: r.mediaName, mime: r.mediaMime, url};
-}
+const media: z.infer<typeof mediaOut> | null = r.mediaBlobKey && r.mediaKind
+  ? { kind: r.mediaKind, name: r.mediaName, mime: r.mediaMime, url: urls.get(r.mediaBlobKey) ?? "", blobKey: r.mediaBlobKey }
+  : null;
 let replyTo: StateResponse["messages"][number]["replyTo"] = null;
 if (r.replyToId!= null) {
 const target = byId.get(r.replyToId);
@@ -1047,49 +1127,99 @@ createdAt: new Date(displayTimeOf(r)).toISOString(),
 return messages;
 }
 
-async function loadState(ctx: Ctx, db: Db): Promise<StateResponse> {
-const memberRows = await db
-.select()
-.from(schema.members)
-.orderBy(asc(schema.members.sortOrder), asc(schema.members.id));
-const quotaRows = await db
-.select()
-.from(schema.quotas)
-.orderBy(asc(schema.quotas.sortOrder), asc(schema.quotas.id));
-const taskRows = await db
-.select()
-.from(schema.tasks)
-.orderBy(desc(schema.tasks.id))
-.limit(60);
-const messageRows = await db
-.select()
-.from(schema.messages)
-.orderBy(desc(schema.messages.id))
-.limit(MESSAGE_PAGE_SIZE + 1);
+async function loadState(ctx: Ctx, db: Db, compact: boolean): Promise<StateResponse> {
+// Phase 1 (0.2.1211-7): every independent read in parallel — this
+// used to be eight serial round trips before blob signing even
+// started. The stamp is composed in the same phase so the snapshot
+// can carry it (see stateResponse.changeStamp); a write landing
+// mid-load may make the stamp one step behind the rows, which only
+// costs the client one extra fetch, never a missed change.
+const [memberRows, quotaRows, messageRows, typingRows, escalationRows, settings, changeStamp] =
+  await Promise.all([
+    db.select().from(schema.members)
+      .orderBy(asc(schema.members.sortOrder), asc(schema.members.id)),
+    db.select().from(schema.quotas)
+      .orderBy(asc(schema.quotas.sortOrder), asc(schema.quotas.id)),
+    db.select().from(schema.messages)
+      .orderBy(desc(schema.messages.id))
+      .limit(MESSAGE_PAGE_SIZE + 1),
+    // Live "正在输入中" signals from the last 10 minutes — a signal
+    // stays displayable until the member's reply lands, so this window
+    // matches the client's 10-minute safety cap.
+    db.select().from(schema.typingSignals)
+      .where(gt(schema.typingSignals.createdAt, new Date(Date.now() - 600_000)))
+      .orderBy(asc(schema.typingSignals.id)),
+    db.select().from(schema.escalations)
+      .where(eq(schema.escalations.status, "pending"))
+      .orderBy(asc(schema.escalations.id)),
+    loadSettings(db),
+    computeChangeStamp(db),
+  ]);
 const hasMoreMessages = messageRows.length > MESSAGE_PAGE_SIZE;
 if (hasMoreMessages) messageRows.length = MESSAGE_PAGE_SIZE;
-// Live "正在输入中" signals from the last 10 minutes — a signal
-// stays displayable until the member's reply lands, so this window
-// matches the client's 10-minute safety cap.
-const typingRows = await db
-.select()
-.from(schema.typingSignals)
-.where(gt(schema.typingSignals.createdAt, new Date(Date.now() - 600_000)))
-.orderBy(asc(schema.typingSignals.id));
-const stageRows = await db
-.select()
-.from(schema.stageEvents)
-.orderBy(desc(schema.stageEvents.id))
-.limit(300);
-const escalationRows = await db
-.select()
-.from(schema.escalations)
-.where(eq(schema.escalations.status, "pending"))
-.orderBy(asc(schema.escalations.id));
-const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey } =
-await loadSettings(db);
+const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey } = settings;
 
-const messages = await composeMessages(ctx, db, messageRows, memberRows, taskRows);
+// Phase 2: the two reads that depend on the message window.
+// Tasks (compact): only what the client can actually show — the
+// newest 12 (sidebar recent list), every task the visible window's
+// cards/quotes reference, and every still-open task (active-task
+// line, 待验收 countdown). The old flat 60 shipped ~45 tasks nobody
+// rendered on every poll. Non-compact keeps the legacy 60.
+const { detail, dispatchContext, ...taskSummaryColumns } = getTableColumns(schema.tasks);
+const taskSelect = {
+  ...taskSummaryColumns,
+  detail: compact ? sql<string>`''` : detail,
+  dispatchContext: compact ? sql<null>`null` : dispatchContext,
+};
+const referencedTaskIds = [...new Set(
+  messageRows.map((r) => r.taskId).filter((id): id is number => id != null),
+)];
+const loadTasks = async () => {
+  if (!compact) {
+    return db.select(taskSelect).from(schema.tasks)
+      .orderBy(desc(schema.tasks.id)).limit(60);
+  }
+  const [recent, needed] = await Promise.all([
+    db.select(taskSelect).from(schema.tasks)
+      .orderBy(desc(schema.tasks.id)).limit(12),
+    db.select(taskSelect).from(schema.tasks).where(or(
+      inArray(schema.tasks.status, [...OPEN_TASK_STATUSES]),
+      ...(referencedTaskIds.length
+        ? [inArray(schema.tasks.id, referencedTaskIds)]
+        : []),
+    )),
+  ]);
+  const byId = new Map([...needed, ...recent].map((t) => [t.id, t]));
+  return [...byId.values()].sort((a, b) => b.id - a.id);
+};
+// Stage events: only the visible window's. The old "latest 300"
+// shipped ~82% rows for messages no longer on screen (58KB of a
+// ~130KB snapshot in production); the stage bar only ever renders
+// under a visible message. The 300 cap stays as a safety bound for
+// a window whose triggers collected hundreds of events.
+const { detail: stageDetail, ...stageColumns } = getTableColumns(schema.stageEvents);
+const loadStageRows = async () => {
+  if (compact && messageRows.length === 0) return [];
+  const query = db.select({
+    ...stageColumns,
+    // Status summaries still show the explanation for a terminal outcome.
+    detail: compact ? sql<string>`case when ${stageColumns.stage}
+      in ('no_action', 'blocked', 'spawn_failed', 'attached', 'escalated', 'no_response')
+      then ${stageDetail} else '' end` : stageDetail,
+  }).from(schema.stageEvents);
+  return (compact
+    ? query.where(inArray(schema.stageEvents.messageId, messageRows.map((r) => r.id)))
+    : query
+  ).orderBy(desc(schema.stageEvents.id)).limit(300);
+};
+const [taskRows, stageRows] = await Promise.all([loadTasks(), loadStageRows()]);
+
+const blobUrls = await resolveBlobUrls(ctx, [
+  ...messageBlobKeys(messageRows),
+  ...memberRows.flatMap(member => [member.avatarBlobKey, member.coverBlobKey]),
+  assistantAvatarBlobKey,
+]);
+const messages = await composeMessages(ctx, db, messageRows, memberRows, taskRows, blobUrls);
 
 const activeByMember = new Map<number, { id: number; title: string; progress: number}>();
 for (const t of taskRows) {
@@ -1102,28 +1232,14 @@ activeByMember.set(t.assigneeId, { id: t.id, title: t.title, progress: t.progres
 }
 }
 
-const avatarUrlById = new Map<number, string | null>();
-const coverUrlById = new Map<number, string | null>();
-for (const m of memberRows) {
-if (m.avatarBlobKey) {
-try {
-avatarUrlById.set(m.id, await ctx.blobs.getUrl(m.avatarBlobKey));
-} catch {
-avatarUrlById.set(m.id, null);
-}
-}
-if (m.coverBlobKey) {
-try {
-coverUrlById.set(m.id, await ctx.blobs.getUrl(m.coverBlobKey));
-} catch {
-coverUrlById.set(m.id, null);
-}
-}
-}
-
 return {
-commands,
-discipline,
+// Compact snapshots omit the standing discipline/commands text
+// (~13KB re-sent on every poll): the settings sheet fetches it on
+// open via getConsoleSettings. Non-compact keeps the full legacy
+// response for older clients and tooling.
+commands: compact ? [] : commands,
+discipline: compact ? "" : discipline,
+changeStamp,
 relayContextCount,
 autoAcceptHours,
 staleCheckSecs,
@@ -1142,8 +1258,9 @@ detail: s.detail,
 createdAt: s.createdAt.toISOString(),
 })),
 assistantAvatarUrl: assistantAvatarBlobKey
-? await ctx.blobs.getUrl(assistantAvatarBlobKey).catch(() => null)
+? blobUrls.get(assistantAvatarBlobKey) ?? null
 : null,
+assistantAvatarBlobKey,
 escalations: escalationRows.map((e) => ({
 id: e.id,
 taskId: e.taskId,
@@ -1182,8 +1299,10 @@ capabilities: m.capabilities,
 initials: m.initials,
 color: m.color,
 avatarKey: m.avatarKey,
-avatarUrl: avatarUrlById.get(m.id)?? null,
-coverUrl: coverUrlById.get(m.id)?? null,
+avatarUrl: m.avatarBlobKey ? blobUrls.get(m.avatarBlobKey) ?? null : null,
+coverUrl: m.coverBlobKey ? blobUrls.get(m.coverBlobKey) ?? null : null,
+avatarBlobKey: m.avatarBlobKey,
+coverBlobKey: m.coverBlobKey,
 profileNote: m.profileNote,
 platformKind: m.platformKind,
 platformUrl: m.platformUrl,
@@ -1567,30 +1686,42 @@ async function buildContextPackage(
   const roster = memberRows
     .map((m) => `- id=${m.id} 名字=${m.name} 部门=${m.department} 职称=${m.title}`)
     .join("\n") || "无";
+  const { tasks, messages } = schema;
   const openTaskRows = await db
-    .select()
-    .from(schema.tasks)
-    .where(inArray(schema.tasks.status, [...OPEN_TASK_STATUSES]))
-    .orderBy(desc(schema.tasks.id))
+    .select({
+      id: tasks.id,
+      title: tasks.title,
+      assigneeId: tasks.assigneeId,
+      assistantNo: tasks.assistantNo,
+      status: tasks.status,
+      detail: tasks.detail,
+      result: tasks.result,
+    })
+    .from(tasks)
+    .where(inArray(tasks.status, [...OPEN_TASK_STATUSES]))
+    .orderBy(desc(tasks.id))
     .limit(50);
   let openTasks = "无";
   if (openTaskRows.length > 0) {
-    const lines: string[] = [];
-    for (const t of openTaskRows) {
-      const latest = await db
-        .select()
-        .from(schema.messages)
-        .where(eq(schema.messages.taskId, t.id))
-        .orderBy(desc(schema.messages.id))
-        .limit(1);
-      const summary = latest[0]?.body?.trim()
-        ? truncateText(latest[0].body.trim(), 200)
+    // The latest row is selected by ID even when it has an empty body,
+    // in which case the summary falls back to the task's detail/result.
+    const latestIds = db
+      .select({ id: sql<number>`max(${messages.id})` })
+      .from(messages)
+      .where(inArray(messages.taskId, openTaskRows.map((task) => task.id)))
+      .groupBy(messages.taskId);
+    const latestRows = await db
+      .select({ taskId: messages.taskId, body: messages.body })
+      .from(messages)
+      .where(inArray(messages.id, latestIds));
+    const latestByTask = new Map(latestRows.map((row) => [row.taskId, row.body]));
+    openTasks = openTaskRows.map((t) => {
+      const body = latestByTask.get(t.id)?.trim();
+      const summary = body
+        ? truncateText(body, 200)
         : truncateText(t.detail || t.result || "", 200) || "无";
-      lines.push(
-        `- id=${t.id} 标题=${t.title} 承接人=${t.assigneeId != null ? (nameById.get(t.assigneeId) ?? `#${t.assigneeId}`) : "未指派"} 状态=${TASK_STATUS_LABEL[t.status] ?? t.status}(${t.status}) 特助内部编号=${t.assistantNo ?? "无"} 最近进度摘要=${summary}`,
-      );
-    }
-    openTasks = lines.join("\n");
+      return `- id=${t.id} 标题=${t.title} 承接人=${t.assigneeId != null ? (nameById.get(t.assigneeId) ?? `#${t.assigneeId}`) : "未指派"} 状态=${TASK_STATUS_LABEL[t.status] ?? t.status}(${t.status}) 特助内部编号=${t.assistantNo ?? "无"} 最近进度摘要=${summary}`;
+    }).join("\n");
   }
   const recentRows = await db
     .select()
@@ -1925,25 +2056,59 @@ function quotaRefreshPlan(member: {
 export const Actions = {
 getState: defineAction({
 description:
-"Returns the full console state: member roster with quotas and live status, the newest 50 group-chat messages (older history lazy-loads via getMessagesBefore; hasMoreMessages says whether any remains) with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a 待验收 task also carries reviewingSince — when its countdown started — and autoAcceptAt, the auto-acceptance deadline computed from the current 自动验收时长 setting) — the member command set, the relay discipline text, the 自动验收时长 setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the 子进程无响应判定 setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any 待验收 task past its deadline is flipped to 已完成 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows 特助无响应 instead of silence.",
-request: z.object({}),
+"Returns the full console state: member roster with quotas and live status, the newest 50 group-chat messages (older history lazy-loads via getMessagesBefore; hasMoreMessages says whether any remains) with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a 待验收 task also carries reviewingSince — when its countdown started — and autoAcceptAt, the auto-acceptance deadline computed from the current 自动验收时长 setting) — the member command set, the relay discipline text, the 自动验收时长 setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the 子进程无响应判定 setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any 待验收 task past its deadline is flipped to 已完成 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows 特助无响应 instead of silence. With compact=true (the client's poll snapshot), task input/context and expanded stage descriptions load separately, stage events cover only the visible 50-message window, tasks cover only the newest 12 plus window-referenced and still-open ones, and discipline/commands are omitted (fetch them via getConsoleSettings); omitted or false preserves the full legacy response. The response also carries changeStamp — the stamp this snapshot was read at, identical in composition to getChangeStamp — so the client can tell a bridge-delivered change from a new one and never fetch the same change twice.",
+request: z.object({ compact: z.boolean().optional() }),
 response: stateResponse,
-async handler(ctx) {
+async handler(ctx, { compact = false }) {
 const db = ctx.db<typeof schema>();
 // First run on a fresh install: seed the placeholder roster and
 // default settings (a no-op on any database that already has
 // members, so existing installs are never re-seeded).
 await ensureSeeded(ctx, db);
-// Auto-acceptance (task 99): flip any 待验收 task whose deadline
-// has passed before the state is read, so the response never shows
-// an overdue card as still waiting.
-await sweepAutoAccept(db);
-// Unresponsive-assistant guard (task 100): surface a no_response
-// stage on any recent CEO message whose spawned assistant never
-// reported a single stage.
-await sweepUnresponsiveAssistants(db);
-return loadState(ctx, db);
+// Lazy sweeps (auto-acceptance task 99, unresponsive-assistant
+// guard task 100), coalesced with getChangeStamp's — see runSweeps.
+await runSweeps(db);
+return loadState(ctx, db, compact);
 },
+}),
+
+getConsoleSettings: defineAction({
+  description: "Returns the standing relay discipline text and member command set for the settings sheet. Compact getState snapshots omit both (~13KB that used to ride every poll); the sheet fetches them when it opens. Non-compact getState still carries them inline for older clients.",
+  request: z.object({}),
+  response: z.object({ discipline: z.string(), commands: z.array(commandOut) }),
+  async handler(ctx) {
+    const db = ctx.db<typeof schema>();
+    const { discipline, commands } = await loadSettings(db);
+    return { discipline, commands };
+  },
+}),
+
+getTaskDetails: defineAction({
+  description: "Returns the original input and dispatch context for one task.",
+  request: z.object({ taskId: z.number().int().positive() }),
+  response: z.object({ detail: z.string(), dispatchContext: dispatchContextSchema.nullable() }).nullable(),
+  async handler(ctx, { taskId }) {
+    const db = ctx.db<typeof schema>();
+    const { id, detail, dispatchContext } = schema.tasks;
+    const [task] = await db.select({ detail, dispatchContext })
+      .from(schema.tasks).where(eq(id, taskId)).limit(1);
+    return task ?? null;
+  },
+}),
+
+getStageDetails: defineAction({
+  description: "Returns the expanded stage descriptions for one chat message.",
+  request: z.object({
+    messageId: z.number().int().positive(),
+    eventIds: z.array(z.number().int().positive()).min(1).max(300),
+  }),
+  response: z.array(z.object({ id: z.number(), detail: z.string() })),
+  async handler(ctx, { messageId, eventIds }) {
+    const db = ctx.db<typeof schema>();
+    const { id, detail, messageId: trigger } = schema.stageEvents;
+    return db.select({ id, detail }).from(schema.stageEvents)
+      .where(and(eq(trigger, messageId), inArray(id, eventIds)));
+  },
 }),
 
 getMessagesBefore: defineAction({
@@ -1984,47 +2149,12 @@ request: z.object({}),
 response: changeStampResponse,
 handler: async (ctx): Promise<z.infer<typeof changeStampResponse>> => {
 const db = ctx.db<typeof schema>();
-// Auto-acceptance (task 99): the sweep runs before the stamp is
-// composed — a flip bumps tasks.updatedAt, so the stamp itself
-// reports the change and polling clients refetch the full state.
-await sweepAutoAccept(db);
-// Unresponsive-assistant guard (task 100): a no_response insert
-// bumps the stage-event max id inside this same stamp, so polling
-// clients learn about it within one tick.
-await sweepUnresponsiveAssistants(db);
-const [msg] = await db
-.select({ v: max(schema.messages.id)})
-.from(schema.messages);
-const [task] = await db
-.select({ id: max(schema.tasks.id), updated: max(schema.tasks.updatedAt)})
-.from(schema.tasks);
-const [member] = await db
-.select({ v: max(schema.members.id)})
-.from(schema.members);
-const [quota] = await db
-.select({ v: max(schema.quotas.updatedAt)})
-.from(schema.quotas);
-const [signal] = await db
-.select({ v: max(schema.typingSignals.id)})
-.from(schema.typingSignals);
-const [stage] = await db
-.select({ v: max(schema.stageEvents.id)})
-.from(schema.stageEvents);
-const [esc] = await db
-.select({ v: max(schema.escalations.id)})
-.from(schema.escalations);
-const stamp = [
-msg?.v?? 0,
-task?.id?? 0,
-task?.updated? task.updated.getTime(): 0,
-member?.v?? 0,
-quota?.v? quota.v.getTime(): 0,
-signal?.v?? 0,
-stage?.v?? 0,
-esc?.v?? 0,
-].join(":");
-return { stamp};
-},
+// The lazy sweeps run before the stamp is composed — a flip/insert
+// bumps a stamp component, so the stamp itself reports the change
+// and polling clients refetch. Coalesced with getState's sweeps.
+await runSweeps(db);
+return { stamp: await computeChangeStamp(db) };
+}
 }),
 
 typingSignal: defineAction({
@@ -2158,7 +2288,8 @@ content: args.prompt,
 .returning({ id: schema.promptArchives.id });
 const id = inserted[0]?.id;
 if (!id) throw new Error("recordDispatchPrompt: insert returned no rows");
-ctx.invalidateQueries();
+// Prompt-only data is fetched on demand in the archive sheet.
+ctx.invalidateQueries({ queryKey: ["message-prompt"] });
 return { id };
 },
 }),
@@ -2654,7 +2785,12 @@ anchorId = rowId;
 firstRow = false;
 }
 if (anchorId == null) anchorId = messageIds[0] ?? null;
-ctx.invalidateQueries();
+// No invalidation here (0.2.1211-7): the old mid-action invalidate
+// made every open client fetch a snapshot that predated the typing
+// signal and spawn outcome, then fetch again when the stamp poll
+// noticed them. One invalidate at the end (below) delivers message
+// + typing + spawn outcome together; the stamp poll still surfaces
+// the typing signal within ~1.5s while a slow spawn is in flight.
 // Single-hop dispatch: the message rows are stored, so neither step
 // below may fail this action. 1) Typing signal — exactly one mentioned
 // member gets it; @所有人 / nobody / multiple mentions fall back to
@@ -2881,6 +3017,7 @@ if (firstId != null && dispatchId != null) {
     } catch { /* stage write is best-effort here */ }
   }
 }
+ctx.invalidateQueries();
 return { ok: true as const, messageIds };
 },
 }),
