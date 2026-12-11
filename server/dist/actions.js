@@ -6487,7 +6487,7 @@ function validateMemberImage(kind, bytes, mimeType) {
 }
 
 // src/version.ts
-var APP_VERSION = "0.1.1211-11";
+var APP_VERSION = "0.1.1211-13";
 var APP_REPO = "Lnta-Li/musekong-zhi-tai";
 var APP_VERSION_FILE = "server/src/version.ts";
 var VERSION_RE = /^(\d+)\.(\d+)\.(\d{3,4})-(\d+)$/;
@@ -8100,6 +8100,10 @@ var Actions = {
       const files = args.attachments ?? [];
       if (!args.body && files.length === 0)
         throw new Error("\u6D88\u606F\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A");
+      const attachBase64Total = files.reduce((n, f) => n + f.dataBase64.length, 0);
+      if (attachBase64Total > 11200000) {
+        throw new Error("\u9644\u4EF6\u592A\u5927\u4E86\uFF1A\u5355\u6B21\u53D1\u9001\u6240\u6709\u9644\u4EF6\u5408\u8BA1\u4E0D\u80FD\u8D85\u8FC7 8MB\uFF0C\u8BF7\u538B\u7F29\u6216\u62C6\u5206\u540E\u518D\u53D1\uFF1B\u6587\u5B57\u53EF\u4EE5\u5148\u5355\u72EC\u53D1\u9001\u3002");
+      }
       const ceo = (await db.select().from(members).where(eq(members.role, "ceo")).limit(1))[0];
       if (!ceo)
         throw new Error("\u7FA4\u6210\u5458\u6570\u636E\u4E0D\u5B8C\u6574\uFF1A\u7F3A\u5C11 CEO");

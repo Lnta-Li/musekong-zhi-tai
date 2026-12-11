@@ -2558,6 +2558,14 @@ handler: async (ctx, args): Promise<z.infer<typeof sendMessageResponse>> => {
 const db = ctx.db<typeof schema>();
 const files = args.attachments?? [];
 if (!args.body && files.length === 0) throw new Error("消息内容不能为空");
+// Host hard limit: one action request body ≤12 MiB, attachments are
+// base64-in-JSON (+33%), so a send's attachments total ≤8 MiB binary
+// (≈11.2M base64 chars). Enforced here too so no caller can撞 the
+// generic English host error; the client checks before sending.
+const attachBase64Total = files.reduce((n, f) => n + f.dataBase64.length, 0);
+if (attachBase64Total > 11_200_000) {
+throw new Error("附件太大了：单次发送所有附件合计不能超过 8MB，请压缩或拆分后再发；文字可以先单独发送。");
+}
 const ceo = (
 await db.select().from(schema.members).where(eq(schema.members.role, "ceo")).limit(1)
 )[0];

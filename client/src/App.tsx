@@ -5,6 +5,7 @@
 // GM through the member-post actions.
 
 import {
+memo,
 useCallback,
 useEffect, useLayoutEffect, useMemo, useRef,
 useState,
@@ -1081,7 +1082,7 @@ function buildMarkdownHtml(body: string, names: string[]): string {
   return tpl.innerHTML;
 }
 
-function MarkdownBody({
+const MarkdownBody = memo(function MarkdownBody({
   body,
   members,
   onAccentBg,
@@ -1090,15 +1091,19 @@ function MarkdownBody({
   members: Member[];
   onAccentBg: boolean;
 }): ReactNode {
+  // Depend on the member NAMES only, never the members array identity:
+  // every getState that changes any member field (status, active task)
+  // ships a fresh array, and keying the parse on it re-ran
+  // marked+DOMPurify for every visible bubble on every poll update —
+  // a main-thread stall that read as the app freezing, then suddenly
+  // refreshing (2026-12-11). Names change only when the roster does.
+  const namesKey = members.map((m) => m.name).join("\u0000");
   const html = useMemo(() => {
-    const names = [
-      "所有人",
-      ...members.map((m) => m.name),
-    ]
+    const names = ["所有人", ...namesKey.split("\u0000")]
       .filter(Boolean)
       .sort((a, b) => b.length - a.length);
     return buildMarkdownHtml(body, names);
-  }, [body, members]);
+  }, [body, namesKey]);
   // Preserve the text nodes while the menu opens and closes, so stored
   // ranges and active selections survive those renders.
   const markup = useMemo(() => ({ __html: html }), [html]);
@@ -1108,7 +1113,12 @@ function MarkdownBody({
       dangerouslySetInnerHTML={markup}
     />
   );
-}
+}, (prev, next) =>
+  prev.body === next.body &&
+  prev.onAccentBg === next.onAccentBg &&
+  prev.members.map((m) => m.name).join("\u0000") ===
+    next.members.map((m) => m.name).join("\u0000"),
+);
 
 function messageWordAtPoint(bubble: HTMLElement, x: number, y: number): Range | undefined {
   const doc = document as Document & {
@@ -6742,6 +6752,16 @@ function SettingsSheet({
 
 type PendingFile = { file: File; previewUrl: string; kind: Media["kind"] };
 
+// Host hard limit (2026-12-11): one action request body is capped at
+// 12 MiB by the space runtime; attachments travel base64-in-JSON
+// (+33%), so a send's attachments must total at most 8 MiB binary.
+// The old 30MB/file client cap let a 24.7MB zip through to a generic
+// English host error ("The app could not confirm the result...").
+const MAX_ATTACH_TOTAL_BYTES = 8 * 1024 * 1024;
+const fmtMB = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+const attachTooBigMsg = (name: string, size: number) =>
+  `「${name}」${fmtMB(size)}，超过附件上限 8MB（单次发送所有附件合计），暂时无法发送。请压缩或拆分到 8MB 以内再发；文字可以先单独发送。`;
+
 type SendVars = {
   body: string;
   replyToId?: number;
@@ -6801,7 +6821,7 @@ export function App() {
   const state = useQuery({
     queryKey: ["state"],
     queryFn: () => api.getState({}),
-    refetchInterval: 30000,
+    refetchInterval: 120000,
     // Cache-first open (task 102): seed from the last persisted state
     // so the chat renders on the first frame; the seed is stamped
     // with its real save time, so the query is immediately stale and
@@ -6815,7 +6835,14 @@ export function App() {
   // real content changes — never per poll tick.
   const stateData = state.data;
   useEffect(() => {
-    if (stateData) writeStateCache(stateData);
+    if (!stateData) return;
+    // Debounced + idle: stringify+localStorage is synchronous main-
+    // thread work; doing it on every poll update (stage events land
+    // every few seconds while members work) competed with typing
+    // and scrolling. The cache only seeds the next open, so writing
+    // it a beat later loses nothing.
+    const t = window.setTimeout(() => writeStateCache(stateData), 1500);
+    return () => window.clearTimeout(t);
   }, [stateData]);
   const changeStamp = useQuery({
     queryKey: ["changeStamp"],
@@ -7270,16 +7297,25 @@ export function App() {
   // scroll event). Only whole rows below the fold count; the typing
   // indicators and spacers carry no data-message-id and never do.
   const [belowFoldCount, setBelowFoldCount] = useState(0);
+  const measureRafRef = useRef(0);
   const measureBelowFold = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
+    // Coalesce to one measurement per frame: the scroll handler calls
+    // this per scroll event, and each call reads layout for every
+    // rendered row — uncoalesced, a fast scroll (or a burst of state
+    // updates) forced repeated synchronous layouts, a freeze source.
+    if (measureRafRef.current) return;
+    measureRafRef.current = requestAnimationFrame(() => {
+      measureRafRef.current = 0;
+      const el = scrollRef.current;
+      if (!el) return;
     const viewportBottom =
       el.getBoundingClientRect().top + el.clientTop + el.clientHeight;
-    let count = 0;
-    for (const row of Array.from(el.querySelectorAll<HTMLElement>("[data-message-id]"))) {
-      if (row.getBoundingClientRect().top >= viewportBottom) count += 1;
-    }
-    setBelowFoldCount((prev) => (prev === count ? prev : count));
+      let count = 0;
+      for (const row of Array.from(el.querySelectorAll<HTMLElement>("[data-message-id]"))) {
+        if (row.getBoundingClientRect().top >= viewportBottom) count += 1;
+      }
+      setBelowFoldCount((prev) => (prev === count ? prev : count));
+    });
   }, []);
   const onMessageScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -7652,7 +7688,13 @@ export function App() {
   // dedupe by id (the newest page's copy wins — card display times
   // and media URLs stay fresh), then stream order (display time,
   // then id), matching the server's ordering on every page.
-  const allMessages = (() => {
+  // Memoized (2026-12-11 freeze fix): these lists used to be rebuilt
+  // as fresh arrays on EVERY App render (each keystroke, each stage
+  // tick), which re-fired every effect keyed on them — notably the
+  // below-fold recount with its per-row getBoundingClientRect layout
+  // reads. Stable references mean those effects run only when the
+  // stream actually changes.
+  const allMessages = useMemo(() => {
     if (!data) return olderMessages;
     if (olderMessages.length === 0) return data.messages;
     const byId = new Map<number, Message>();
@@ -7661,7 +7703,7 @@ export function App() {
     return [...byId.values()].sort(
       (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() || a.id - b.id,
     );
-  })();
+  }, [data, olderMessages]);
   // Pagination cursor + hasMore seed, kept in refs for the scroll
   // handler (which is bound before `data` exists in scope order).
   {
@@ -7671,17 +7713,17 @@ export function App() {
       hasMoreOlderRef.current = data.hasMoreMessages;
     }
   }
-  const olderIdSet = new Set(olderMessages.map((m) => m.id));
-  const visibleMessages = data
-    ? (revealInitRef.current
-        ? allMessages.filter(
-            (m) =>
-              olderIdSet.has(m.id) ||
-              revealedIds.has(m.id) ||
-              revealedIds.has(rowKeyByIdRef.current.get(m.id) ?? m.id),
-          )
-        : allMessages)
-    : [];
+  const visibleMessages = useMemo(() => {
+    if (!data) return [];
+    if (!revealInitRef.current) return allMessages;
+    const olderIdSet = new Set(olderMessages.map((m) => m.id));
+    return allMessages.filter(
+      (m) =>
+        olderIdSet.has(m.id) ||
+        revealedIds.has(m.id) ||
+        revealedIds.has(rowKeyByIdRef.current.get(m.id) ?? m.id),
+    );
+  }, [data, allMessages, olderMessages, revealedIds]);
 
   // Continuity: as new messages arrive, the newest-50 window slides
   // and its oldest rows fall out of getState. Move those rows into
@@ -7919,7 +7961,20 @@ export function App() {
       }
       return { prev, tempIds: [] as number[] };
     },
-    onSuccess: (result, _vars, context) => {
+    onSuccess: (result, vars, context) => {
+      // Composer clears only once the send is confirmed — a failed
+      // send (oversized attachment, network) must not eat the text
+      // or the picked files.
+      setDraft((d) => (d.trim() === vars.body ? "" : d));
+      setQuote(null);
+      setQuoteTask(null);
+      setAtPicks([]);
+      setAtPopup(null);
+      if (vars.files?.length) {
+        const sent = new Set(vars.files);
+        setPendings((prev) => prev.filter((p) => !sent.has(p)));
+      }
+      if (textareaRef.current) textareaRef.current.style.height = "auto";
       // Map each confirmed id onto the temp id its optimistic row used,
       // so the stream keeps rendering those rows under the temp key and
       // React reconciles them in place (see rowKeyByIdRef).
@@ -7960,7 +8015,12 @@ export function App() {
         );
       }
       if (context?.prev) queryClient.setQueryData(["state"], context.prev);
-      setSendError(e instanceof Error ? e.message : "发送失败，请重试");
+      const raw = e instanceof Error ? e.message : "";
+      setSendError(
+        /exceeds 12 MiB|could not confirm/i.test(raw)
+          ? "附件太大了：单次发送所有附件合计不能超过 8MB。请压缩或拆分后再发；输入框里的文字还在，可以先单独发送。"
+          : raw || "发送失败，请重试（文字和附件都还在输入框里）",
+      );
     },
     onSettled: (_res, _err, vars) => {
       for (const p of vars.files ?? []) URL.revokeObjectURL(p.previewUrl);
@@ -7972,6 +8032,16 @@ export function App() {
     e?.preventDefault();
     const body = draft.trim();
     if ((!body && pendings.length === 0) || send.isPending) return;
+    const attachTotal = pendings.reduce((n, p) => n + p.file.size, 0);
+    if (attachTotal > MAX_ATTACH_TOTAL_BYTES) {
+      const biggest = [...pendings].sort((a, b) => b.file.size - a.file.size)[0];
+      setSendError(
+        biggest && biggest.file.size > MAX_ATTACH_TOTAL_BYTES
+          ? attachTooBigMsg(biggest.file.name, biggest.file.size)
+          : `附件合计 ${fmtMB(attachTotal)}，超过上限 8MB（单次发送所有附件合计）。请删减、压缩或分几次发送；文字可以先单独发送。`,
+      );
+      return;
+    }
     playSendSound();
     // Mentions go out as data, not just "@名称" text: picker selections
     // whose token survived editing, merged with a plain body scan (which
@@ -7998,27 +8068,30 @@ export function App() {
       ...(pendings.length > 0 ? { files: pendings } : {}),
       ...(mentions.all || mentions.ids.length > 0 ? { mentions } : {}),
     };
-    setDraft("");
-    setQuote(null);
-    setQuoteTask(null);
-    setPendings([]);
-    setAtPicks([]);
-    setAtPopup(null);
-    if (textareaRef.current) textareaRef.current.style.height = "auto";
+    // Draft/pendings stay until onSuccess confirms (see send flow):
+    // a failed send keeps the text and files for retry.
     send.mutate(vars);
   };
 
   const pickFiles = (files: File[]) => {
     const accepted: PendingFile[] = [];
+    let total = pendings.reduce((n, p) => n + p.file.size, 0);
     for (const file of files) {
-      if (file.size > 30 * 1024 * 1024) {
-        setSendError(`「${file.name}」超过 30MB，暂时无法发送`);
+      if (file.size > MAX_ATTACH_TOTAL_BYTES) {
+        setSendError(attachTooBigMsg(file.name, file.size));
         continue;
       }
+      if (total + file.size > MAX_ATTACH_TOTAL_BYTES) {
+        setSendError(
+          `附件合计将超过上限 8MB（单次发送所有附件合计），「${file.name}」未添加。请删减、压缩或分几次发送。`,
+        );
+        continue;
+      }
+      total += file.size;
       accepted.push({ file, previewUrl: URL.createObjectURL(file), kind: mediaKindOf(file) });
     }
     if (accepted.length > 0) {
-      setSendError("");
+      if (accepted.length === files.length) setSendError("");
       setPendings((prev) => [...prev, ...accepted].slice(0, 9));
     }
     textareaRef.current?.focus();
@@ -8580,19 +8653,24 @@ export function App() {
         )
     : [];
 
-  // Keep the typing indicator in view when a new one appears.
-  useEffect(() => {
+  // Typing row height compensation (2026-12-11 jump fix): the
+  // indicator adds ~58px at the stream's end. This used to run in a
+  // passive effect AFTER paint and smooth-scroll to catch up, so a
+  // reader sitting at the bottom (the just-sent case) saw the stream
+  // sit still, then visibly glide/jump down when typing appeared —
+  // and the reverse when it vanished. Mature IMs (WeChat/Telegram)
+  // compensate in the same frame the row's height lands. Layout
+  // effect + instant pin: the row appears and the stream shifts up
+  // in one paint, no travel. Only while following AND bottom-
+  // anchored; a reader up in history is never moved.
+  useLayoutEffect(() => {
     if (!data) return;
     const key = activeTypingSignals.map((s) => s.id).join(",");
-    if (key && key !== typingKeyRef.current && streamReadyRef.current) {
+    if (key !== typingKeyRef.current && streamReadyRef.current) {
       const el = scrollRef.current;
-      // Same anchor rule as the message scroll: follow the typing
-      // indicator only while the reader is in follow mode (task 69's
-      // persistent state, not an instantaneous distance).
-      if (el && followingRef.current) {
-        bottomAnchoredRef.current = true;
-        const gliding = Date.now() < glideUntilRef.current;
-        programmaticScroll(el, el.scrollHeight, gliding ? "auto" : "smooth");
+      if (el && followingRef.current && bottomAnchoredRef.current) {
+        programmaticScrollUntilRef.current = Date.now() + 2000;
+        el.scrollTop = el.scrollHeight;
       }
     }
     typingKeyRef.current = key;
