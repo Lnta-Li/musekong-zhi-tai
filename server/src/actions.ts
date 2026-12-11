@@ -1321,7 +1321,44 @@ type NewMessageInfo = {
   mentions: z.infer<typeof mentionsOut>;
   createdAt: Date;
   mediaNote: string;
+  replyToId?: number | null;
 };
+
+/**
+ * One-line rendering of a quoted message for context packages and
+ * escalation details (task 112): a quote must travel WITH the message
+ * that carries it — assistant spawn package, member relay package,
+ * and every GM wake detail — or nobody downstream can tell what
+ * 「这条」 refers to. Returns null when there is no quote target.
+ */
+async function quoteContextLine(
+  db: Db,
+  replyToId: number | null | undefined,
+  nameById?: Map<number, string>,
+): Promise<string | null> {
+  if (replyToId == null) return null;
+  const quoted = (
+    await db.select().from(schema.messages).where(eq(schema.messages.id, replyToId)).limit(1)
+  )[0];
+  if (!quoted) return `引用消息 id=${replyToId}（原消息已不存在）`;
+  let sender = "系统";
+  if (quoted.senderId != null) {
+    sender = nameById?.get(quoted.senderId) ?? "";
+    if (!sender) {
+      const m = (
+        await db.select().from(schema.members).where(eq(schema.members.id, quoted.senderId)).limit(1)
+      )[0];
+      sender = m?.name ?? `成员#${quoted.senderId}`;
+    }
+  }
+  const body = quoted.body.trim()
+    ? truncateText(quoted.body.trim(), 1500)
+    : quoted.mediaKind
+      ? `[附件 ${quoted.mediaKind} ${quoted.mediaName || ""}]`
+      : "（任务卡）";
+  const taskNote = quoted.taskId != null ? `，关联任务 #${quoted.taskId}` : "";
+  return `引用消息 id=${quoted.id}，发送人=${sender}${taskNote}，原文=「${body}」`;
+}
 
 type MemberRouteRow = {
   id: number;
@@ -1420,7 +1457,8 @@ async function buildContextPackage(
         : r.mediaKind
           ? `[附件 ${r.mediaKind} ${r.mediaName || ""}]`
           : "";
-      return `[${r.createdAt.toISOString()}] ${sender}：${bodyText}`;
+      const quoteMark = r.replyToId != null ? `（引用 #${r.replyToId}）` : "";
+      return `[${r.createdAt.toISOString()}] #${r.id} ${sender}${quoteMark}：${bodyText}`;
     })
     .join("\n") || "无";
   const ceoTitle = ceoTitleOf(memberRows);
@@ -1435,9 +1473,11 @@ async function buildContextPackage(
   const routeLines = memberRows
     .filter((m) => m.role !== "ceo")
     .map((m) => platformRouteLine(m, ceoTitle, gmId));
+  const quoteLine = await quoteContextLine(db, info.replyToId, nameById).catch(() => null);
   const newMessageText = [
     `id=${info.id}`,
     `原文=${info.body || "（无文字）"}`,
+    quoteLine ? `本条引用了：${quoteLine}` : "",
     `mentions=${JSON.stringify(info.mentions)}`,
     info.mediaNote ? `附件=${info.mediaNote}` : "",
   ]
@@ -1452,6 +1492,7 @@ async function buildContextPackage(
     `A. 不需要回应（纯确认、闲聊余波、已处理完的回声）→ reportStage(stage="no_action", detail=一句理由)，立即结束，什么都不要发。`,
     `B. 属于已有任务（未完成清单中某任务的补充/追问/确认，如「我验证好了」回应登录阻塞）→ 先 reportStage(stage="attached", detail=归入的任务id与理由)；沿用该任务的 assistant_no 作为你的内部编号发帖（未完成清单里有），保证同一任务进程同一个内部编号；清单里该任务无编号时用你自己的号。补充内容需要推进该任务的，就沿原任务以承接人身份继续推进（回复单独发消息，不写进卡内），不要新建重复任务卡、不要重复派发已在进行的工作；原任务已有人处理且无需你介入的，报告后结束。`,
     `C. 新任务或新对话 → reportStage(stage="triaged", detail="新任务＋一句理由") 后进入执行。`,
+    "引用规则（最重要）：【本次新消息】带「本条引用了」时，被引消息就是这条消息的首要上下文——「这条」「这个」指的都是被引内容，先读被引原文再分诊。被引的是任务指令、进度/成果汇报或与某任务相关的消息时，这条是任务追问（问是否已执行/进展如何/确认结果），按 B 归入相关任务处理：核查该任务当前状态后如实回复，绝不按未指名聊天群发全体成员。被引的是某成员的发言且明显在问/答那位成员时，按对话型只中转给那位成员。派发或中转给任何成员时，必须把引用关系（被引发送人＋原文）随消息一起发进平台，成员看不到引用就答非所问。",
     "分诊代号（A/B/C、「X类」）只是你内部分类，绝不写进任何群里可见文案：reportStage 的 detail 只写事情本身（如「新任务：…」「归入任务 88：…」「纯确认，无需回应」），任务标题与消息正文同样不带代号。",
     "",
     "【执行规则】",
@@ -2058,13 +2099,21 @@ await db.select().from(schema.tasks).where(eq(schema.tasks.id, args.taskId)).lim
 )[0];
 if (!task) throw new Error("任务不存在");
 }
+let detail = args.detail;
+try {
+const trigger = (
+await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId)).limit(1)
+)[0];
+const q = await quoteContextLine(db, trigger?.replyToId);
+if (q && !detail.includes(q)) detail = `${detail}\n【本条引用】${q}`;
+} catch { /* quote enrichment is best-effort */ }
 const inserted = await db
 .insert(schema.escalations)
 .values({
 taskId: args.taskId ?? null,
 messageId: args.messageId,
 assistantNo: args.assistantNo,
-detail: args.detail,
+detail,
 status: "pending",
 })
 .returning({ id: schema.escalations.id });
@@ -2334,12 +2383,14 @@ if (firstId != null && dispatchId != null) {
         .values({ memberId: gmId, triggerAt: firstCreatedAt, assistantNo: null })
         .onConflictDoNothing();
       const bodyText = args.body ? truncateText(args.body, 1500) : "（无文字）";
+      const wakeQuote = await quoteContextLine(db, replyToId).catch(() => null);
       const detail =
         "CEO 在群里 @Muse（总经理本人），请总经理本人回复/处理这条消息，不要经特助中转。" +
         (hasOtherMention
           ? "这条消息同时 @ 了其他成员，其他成员的部分由当班特助照常处理，总经理只需处理点名自己的部分。"
           : "这条消息只 @ 了总经理本人，服务端未派生特助子进程，总经理部分由你本人处理。") +
         `消息原文：${bodyText}` +
+        (wakeQuote ? `\n【本条引用】${wakeQuote}` : "") +
         (mediaNote ? `（附件：${mediaNote}）` : "");
       await db.insert(schema.escalations).values({
         taskId: null,
@@ -2419,6 +2470,7 @@ if (firstId != null && dispatchId != null) {
       mentions: firstMentions,
       createdAt: firstCreatedAt,
       mediaNote,
+      replyToId,
     }, assistantNo ?? 1, extraSection);
     // Prompt archive (task 98): the assembled package is stored
     // verbatim BEFORE the spawn, so the CEO can later open any
@@ -2634,10 +2686,12 @@ await db.select().from(members).where(eq(members.role, "ceo")).limit(1)
 const ceoTitle = ceoRow ? `${ceoRow.name}总` : "CEO";
 const recent = await db
 .select({
+id: messages.id,
 body: messages.body,
 createdAt: messages.createdAt,
 senderId: messages.senderId,
 senderName: members.name,
+replyToId: messages.replyToId,
 })
 .from(messages)
 .leftJoin(members, eq(messages.senderId, members.id))
@@ -2646,10 +2700,23 @@ senderName: members.name,
 .orderBy(desc(messages.createdAt), desc(messages.id))
 .limit(relayContextCount);
 
+const quotedIds = [...new Set(recent.map((r) => r.replyToId).filter((v): v is number => v != null))];
+const quotedRows = quotedIds.length
+? await db.select().from(messages).where(inArray(messages.id, quotedIds))
+: [];
+const memberRows = await db.select({ id: members.id, name: members.name }).from(members);
+const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
+const quoteById = new Map<number, string>();
+for (const q of quotedRows) {
+const qs = q.senderId != null ? (nameById.get(q.senderId) ?? `成员 #${q.senderId}`) : "系统";
+const qb = q.body.trim() ? truncateText(q.body.trim(), 500) : q.mediaKind ? `[附件 ${q.mediaKind}]` : "（任务卡）";
+quoteById.set(q.id, `（引用 ${qs} 的消息：「${qb}」）`);
+}
 return {
-context: recent.reverse().map(({ body, createdAt, senderId, senderName }) => {
+context: recent.reverse().map(({ body, createdAt, senderId, senderName, replyToId }) => {
 const sender = senderName ?? (senderId == null ? "系统" : `成员 #${senderId}`);
-return `[${createdAt.toISOString()}] ${sender}\n${body}`;
+const quote = replyToId != null ? (quoteById.get(replyToId) ?? `（引用消息 #${replyToId}）`) : "";
+return `[${createdAt.toISOString()}] ${sender}${quote}\n${body}`;
 }).join("\n\n"),
 employeeCard: [
 `名称：${member.name}`,

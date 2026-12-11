@@ -60,13 +60,21 @@ def check_message(msg_id):
             "SELECT count(*) FROM messages WHERE id>? AND sender_id!=1", (msg_id,)
         ).fetchone()[0]
         row = con.execute(
-            "SELECT body, created_at FROM messages WHERE id=?", (msg_id,)
+            "SELECT body, created_at, reply_to_id FROM messages WHERE id=?", (msg_id,)
         ).fetchone()
+        quote_note = ""
+        if row and row[2]:
+            q = con.execute(
+                "SELECT m.body, mb.name FROM messages m "
+                "LEFT JOIN members mb ON mb.id=m.sender_id WHERE m.id=?", (row[2],)
+            ).fetchone()
+            if q:
+                quote_note = f"本条引用了 {q[1] or '系统'} 的消息：「{(q[0] or '')[:500]}」。"
         con.close()
         if row is None or stage > 0 or reply > 0:
             log(f"msg {msg_id}: ok (stage={stage} reply={reply})")
             return
-        body, created_at = row
+        body, created_at, _reply_to = row
         # assistant number from prompt archive if present
         con = connect()
         arch = con.execute(
@@ -77,7 +85,7 @@ def check_message(msg_id):
         assistant_no = arch[0] if arch else 0
         detail = (
             f"群消息超过30秒无人回复（脚本判定）：消息 id={msg_id}，"
-            f"原文「{body[:200]}」。派生特助无任何阶段事件、无后续回复，"
+            f"原文「{body[:200]}」。{quote_note}派生特助无任何阶段事件、无后续回复，"
             f"疑似无声消失。请总经理本人检查：正常则静默退出，不正常则介入接手原任务（不创建新任务；无原任务卡时才为原请求建卡）。"
         )
         wcon = sqlite3.connect(DB_PATH, timeout=10)

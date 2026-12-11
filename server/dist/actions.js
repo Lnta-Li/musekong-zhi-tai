@@ -7212,6 +7212,24 @@ async function peekAssistantNo(db) {
 function truncateText(s, max) {
   return s.length > max ? `${s.slice(0, max)}\u2026` : s;
 }
+async function quoteContextLine(db, replyToId, nameById) {
+  if (replyToId == null)
+    return null;
+  const quoted = (await db.select().from(messages).where(eq(messages.id, replyToId)).limit(1))[0];
+  if (!quoted)
+    return `\u5F15\u7528\u6D88\u606F id=${replyToId}\uFF08\u539F\u6D88\u606F\u5DF2\u4E0D\u5B58\u5728\uFF09`;
+  let sender = "\u7CFB\u7EDF";
+  if (quoted.senderId != null) {
+    sender = nameById?.get(quoted.senderId) ?? "";
+    if (!sender) {
+      const m = (await db.select().from(members).where(eq(members.id, quoted.senderId)).limit(1))[0];
+      sender = m?.name ?? `\u6210\u5458#${quoted.senderId}`;
+    }
+  }
+  const body = quoted.body.trim() ? truncateText(quoted.body.trim(), 1500) : quoted.mediaKind ? `[\u9644\u4EF6 ${quoted.mediaKind} ${quoted.mediaName || ""}]` : "\uFF08\u4EFB\u52A1\u5361\uFF09";
+  const taskNote = quoted.taskId != null ? `\uFF0C\u5173\u8054\u4EFB\u52A1 #${quoted.taskId}` : "";
+  return `\u5F15\u7528\u6D88\u606F id=${quoted.id}\uFF0C\u53D1\u9001\u4EBA=${sender}${taskNote}\uFF0C\u539F\u6587=\u300C${body}\u300D`;
+}
 function platformRouteLine(m, ceoTitle, gmId) {
   const head = `- ${m.name}(id${m.id})\uFF1A`;
   if (m.role === "gm" || m.id === gmId) {
@@ -7257,7 +7275,8 @@ async function buildContextPackage(db, info, assistantNo, extraInstruction) {
   const recent = recentRows.slice().reverse().map((r) => {
     const sender = r.senderId != null ? nameById.get(r.senderId) ?? `\u6210\u5458#${r.senderId}` : "\u7CFB\u7EDF";
     const bodyText = r.body.trim() ? truncateText(r.body, 800) : r.mediaKind ? `[\u9644\u4EF6 ${r.mediaKind} ${r.mediaName || ""}]` : "";
-    return `[${r.createdAt.toISOString()}] ${sender}\uFF1A${bodyText}`;
+    const quoteMark = r.replyToId != null ? `\uFF08\u5F15\u7528 #${r.replyToId}\uFF09` : "";
+    return `[${r.createdAt.toISOString()}] #${r.id} ${sender}${quoteMark}\uFF1A${bodyText}`;
   }).join(`
 `) || "\u65E0";
   const ceoTitle = ceoTitleOf(memberRows);
@@ -7266,9 +7285,11 @@ async function buildContextPackage(db, info, assistantNo, extraInstruction) {
   const gmName = gmRow?.name ?? "Muse";
   const commandsText = renderCommandsText(commands, ceoTitle);
   const routeLines = memberRows.filter((m) => m.role !== "ceo").map((m) => platformRouteLine(m, ceoTitle, gmId));
+  const quoteLine = await quoteContextLine(db, info.replyToId, nameById).catch(() => null);
   const newMessageText = [
     `id=${info.id}`,
     `\u539F\u6587=${info.body || "\uFF08\u65E0\u6587\u5B57\uFF09"}`,
+    quoteLine ? `\u672C\u6761\u5F15\u7528\u4E86\uFF1A${quoteLine}` : "",
     `mentions=${JSON.stringify(info.mentions)}`,
     info.mediaNote ? `\u9644\u4EF6=${info.mediaNote}` : ""
   ].filter(Boolean).join(`
@@ -7282,6 +7303,7 @@ async function buildContextPackage(db, info, assistantNo, extraInstruction) {
     `A. \u4E0D\u9700\u8981\u56DE\u5E94\uFF08\u7EAF\u786E\u8BA4\u3001\u95F2\u804A\u4F59\u6CE2\u3001\u5DF2\u5904\u7406\u5B8C\u7684\u56DE\u58F0\uFF09\u2192 reportStage(stage="no_action", detail=\u4E00\u53E5\u7406\u7531)\uFF0C\u7ACB\u5373\u7ED3\u675F\uFF0C\u4EC0\u4E48\u90FD\u4E0D\u8981\u53D1\u3002`,
     `B. \u5C5E\u4E8E\u5DF2\u6709\u4EFB\u52A1\uFF08\u672A\u5B8C\u6210\u6E05\u5355\u4E2D\u67D0\u4EFB\u52A1\u7684\u8865\u5145/\u8FFD\u95EE/\u786E\u8BA4\uFF0C\u5982\u300C\u6211\u9A8C\u8BC1\u597D\u4E86\u300D\u56DE\u5E94\u767B\u5F55\u963B\u585E\uFF09\u2192 \u5148 reportStage(stage="attached", detail=\u5F52\u5165\u7684\u4EFB\u52A1id\u4E0E\u7406\u7531)\uFF1B\u6CBF\u7528\u8BE5\u4EFB\u52A1\u7684 assistant_no \u4F5C\u4E3A\u4F60\u7684\u5185\u90E8\u7F16\u53F7\u53D1\u5E16\uFF08\u672A\u5B8C\u6210\u6E05\u5355\u91CC\u6709\uFF09\uFF0C\u4FDD\u8BC1\u540C\u4E00\u4EFB\u52A1\u8FDB\u7A0B\u540C\u4E00\u4E2A\u5185\u90E8\u7F16\u53F7\uFF1B\u6E05\u5355\u91CC\u8BE5\u4EFB\u52A1\u65E0\u7F16\u53F7\u65F6\u7528\u4F60\u81EA\u5DF1\u7684\u53F7\u3002\u8865\u5145\u5185\u5BB9\u9700\u8981\u63A8\u8FDB\u8BE5\u4EFB\u52A1\u7684\uFF0C\u5C31\u6CBF\u539F\u4EFB\u52A1\u4EE5\u627F\u63A5\u4EBA\u8EAB\u4EFD\u7EE7\u7EED\u63A8\u8FDB\uFF08\u56DE\u590D\u5355\u72EC\u53D1\u6D88\u606F\uFF0C\u4E0D\u5199\u8FDB\u5361\u5185\uFF09\uFF0C\u4E0D\u8981\u65B0\u5EFA\u91CD\u590D\u4EFB\u52A1\u5361\u3001\u4E0D\u8981\u91CD\u590D\u6D3E\u53D1\u5DF2\u5728\u8FDB\u884C\u7684\u5DE5\u4F5C\uFF1B\u539F\u4EFB\u52A1\u5DF2\u6709\u4EBA\u5904\u7406\u4E14\u65E0\u9700\u4F60\u4ECB\u5165\u7684\uFF0C\u62A5\u544A\u540E\u7ED3\u675F\u3002`,
     `C. \u65B0\u4EFB\u52A1\u6216\u65B0\u5BF9\u8BDD \u2192 reportStage(stage="triaged", detail="\u65B0\u4EFB\u52A1\uFF0B\u4E00\u53E5\u7406\u7531") \u540E\u8FDB\u5165\u6267\u884C\u3002`,
+    "\u5F15\u7528\u89C4\u5219\uFF08\u6700\u91CD\u8981\uFF09\uFF1A\u3010\u672C\u6B21\u65B0\u6D88\u606F\u3011\u5E26\u300C\u672C\u6761\u5F15\u7528\u4E86\u300D\u65F6\uFF0C\u88AB\u5F15\u6D88\u606F\u5C31\u662F\u8FD9\u6761\u6D88\u606F\u7684\u9996\u8981\u4E0A\u4E0B\u6587\u2014\u2014\u300C\u8FD9\u6761\u300D\u300C\u8FD9\u4E2A\u300D\u6307\u7684\u90FD\u662F\u88AB\u5F15\u5185\u5BB9\uFF0C\u5148\u8BFB\u88AB\u5F15\u539F\u6587\u518D\u5206\u8BCA\u3002\u88AB\u5F15\u7684\u662F\u4EFB\u52A1\u6307\u4EE4\u3001\u8FDB\u5EA6/\u6210\u679C\u6C47\u62A5\u6216\u4E0E\u67D0\u4EFB\u52A1\u76F8\u5173\u7684\u6D88\u606F\u65F6\uFF0C\u8FD9\u6761\u662F\u4EFB\u52A1\u8FFD\u95EE\uFF08\u95EE\u662F\u5426\u5DF2\u6267\u884C/\u8FDB\u5C55\u5982\u4F55/\u786E\u8BA4\u7ED3\u679C\uFF09\uFF0C\u6309 B \u5F52\u5165\u76F8\u5173\u4EFB\u52A1\u5904\u7406\uFF1A\u6838\u67E5\u8BE5\u4EFB\u52A1\u5F53\u524D\u72B6\u6001\u540E\u5982\u5B9E\u56DE\u590D\uFF0C\u7EDD\u4E0D\u6309\u672A\u6307\u540D\u804A\u5929\u7FA4\u53D1\u5168\u4F53\u6210\u5458\u3002\u88AB\u5F15\u7684\u662F\u67D0\u6210\u5458\u7684\u53D1\u8A00\u4E14\u660E\u663E\u5728\u95EE/\u7B54\u90A3\u4F4D\u6210\u5458\u65F6\uFF0C\u6309\u5BF9\u8BDD\u578B\u53EA\u4E2D\u8F6C\u7ED9\u90A3\u4F4D\u6210\u5458\u3002\u6D3E\u53D1\u6216\u4E2D\u8F6C\u7ED9\u4EFB\u4F55\u6210\u5458\u65F6\uFF0C\u5FC5\u987B\u628A\u5F15\u7528\u5173\u7CFB\uFF08\u88AB\u5F15\u53D1\u9001\u4EBA\uFF0B\u539F\u6587\uFF09\u968F\u6D88\u606F\u4E00\u8D77\u53D1\u8FDB\u5E73\u53F0\uFF0C\u6210\u5458\u770B\u4E0D\u5230\u5F15\u7528\u5C31\u7B54\u975E\u6240\u95EE\u3002",
     "\u5206\u8BCA\u4EE3\u53F7\uFF08A/B/C\u3001\u300CX\u7C7B\u300D\uFF09\u53EA\u662F\u4F60\u5185\u90E8\u5206\u7C7B\uFF0C\u7EDD\u4E0D\u5199\u8FDB\u4EFB\u4F55\u7FA4\u91CC\u53EF\u89C1\u6587\u6848\uFF1AreportStage \u7684 detail \u53EA\u5199\u4E8B\u60C5\u672C\u8EAB\uFF08\u5982\u300C\u65B0\u4EFB\u52A1\uFF1A\u2026\u300D\u300C\u5F52\u5165\u4EFB\u52A1 88\uFF1A\u2026\u300D\u300C\u7EAF\u786E\u8BA4\uFF0C\u65E0\u9700\u56DE\u5E94\u300D\uFF09\uFF0C\u4EFB\u52A1\u6807\u9898\u4E0E\u6D88\u606F\u6B63\u6587\u540C\u6837\u4E0D\u5E26\u4EE3\u53F7\u3002",
     "",
     "\u3010\u6267\u884C\u89C4\u5219\u3011",
@@ -7640,11 +7662,19 @@ var Actions = {
         if (!task)
           throw new Error("\u4EFB\u52A1\u4E0D\u5B58\u5728");
       }
+      let detail = args.detail;
+      try {
+        const trigger = (await db.select().from(messages).where(eq(messages.id, args.messageId)).limit(1))[0];
+        const q = await quoteContextLine(db, trigger?.replyToId);
+        if (q && !detail.includes(q))
+          detail = `${detail}
+\u3010\u672C\u6761\u5F15\u7528\u3011${q}`;
+      } catch {}
       const inserted = await db.insert(escalations).values({
         taskId: args.taskId ?? null,
         messageId: args.messageId,
         assistantNo: args.assistantNo,
-        detail: args.detail,
+        detail,
         status: "pending"
       }).returning({ id: escalations.id });
       const id = inserted[0]?.id;
@@ -7822,7 +7852,9 @@ var Actions = {
           try {
             await db.insert(typingSignals).values({ memberId: gmId, triggerAt: firstCreatedAt, assistantNo: null }).onConflictDoNothing();
             const bodyText = args.body ? truncateText(args.body, 1500) : "\uFF08\u65E0\u6587\u5B57\uFF09";
-            const detail = "CEO \u5728\u7FA4\u91CC @Muse\uFF08\u603B\u7ECF\u7406\u672C\u4EBA\uFF09\uFF0C\u8BF7\u603B\u7ECF\u7406\u672C\u4EBA\u56DE\u590D/\u5904\u7406\u8FD9\u6761\u6D88\u606F\uFF0C\u4E0D\u8981\u7ECF\u7279\u52A9\u4E2D\u8F6C\u3002" + (hasOtherMention ? "\u8FD9\u6761\u6D88\u606F\u540C\u65F6 @ \u4E86\u5176\u4ED6\u6210\u5458\uFF0C\u5176\u4ED6\u6210\u5458\u7684\u90E8\u5206\u7531\u5F53\u73ED\u7279\u52A9\u7167\u5E38\u5904\u7406\uFF0C\u603B\u7ECF\u7406\u53EA\u9700\u5904\u7406\u70B9\u540D\u81EA\u5DF1\u7684\u90E8\u5206\u3002" : "\u8FD9\u6761\u6D88\u606F\u53EA @ \u4E86\u603B\u7ECF\u7406\u672C\u4EBA\uFF0C\u670D\u52A1\u7AEF\u672A\u6D3E\u751F\u7279\u52A9\u5B50\u8FDB\u7A0B\uFF0C\u603B\u7ECF\u7406\u90E8\u5206\u7531\u4F60\u672C\u4EBA\u5904\u7406\u3002") + `\u6D88\u606F\u539F\u6587\uFF1A${bodyText}` + (mediaNote ? `\uFF08\u9644\u4EF6\uFF1A${mediaNote}\uFF09` : "");
+            const wakeQuote = await quoteContextLine(db, replyToId).catch(() => null);
+            const detail = "CEO \u5728\u7FA4\u91CC @Muse\uFF08\u603B\u7ECF\u7406\u672C\u4EBA\uFF09\uFF0C\u8BF7\u603B\u7ECF\u7406\u672C\u4EBA\u56DE\u590D/\u5904\u7406\u8FD9\u6761\u6D88\u606F\uFF0C\u4E0D\u8981\u7ECF\u7279\u52A9\u4E2D\u8F6C\u3002" + (hasOtherMention ? "\u8FD9\u6761\u6D88\u606F\u540C\u65F6 @ \u4E86\u5176\u4ED6\u6210\u5458\uFF0C\u5176\u4ED6\u6210\u5458\u7684\u90E8\u5206\u7531\u5F53\u73ED\u7279\u52A9\u7167\u5E38\u5904\u7406\uFF0C\u603B\u7ECF\u7406\u53EA\u9700\u5904\u7406\u70B9\u540D\u81EA\u5DF1\u7684\u90E8\u5206\u3002" : "\u8FD9\u6761\u6D88\u606F\u53EA @ \u4E86\u603B\u7ECF\u7406\u672C\u4EBA\uFF0C\u670D\u52A1\u7AEF\u672A\u6D3E\u751F\u7279\u52A9\u5B50\u8FDB\u7A0B\uFF0C\u603B\u7ECF\u7406\u90E8\u5206\u7531\u4F60\u672C\u4EBA\u5904\u7406\u3002") + `\u6D88\u606F\u539F\u6587\uFF1A${bodyText}` + (wakeQuote ? `
+\u3010\u672C\u6761\u5F15\u7528\u3011${wakeQuote}` : "") + (mediaNote ? `\uFF08\u9644\u4EF6\uFF1A${mediaNote}\uFF09` : "");
             await db.insert(escalations).values({
               taskId: null,
               messageId: dispatchId,
@@ -7862,7 +7894,8 @@ var Actions = {
               body: args.body,
               mentions: firstMentions,
               createdAt: firstCreatedAt,
-              mediaNote
+              mediaNote,
+              replyToId
             }, assistantNo ?? 1, extraSection);
             if (assistantNo != null) {
               try {
@@ -8033,15 +8066,28 @@ var Actions = {
       const ceoRow = (await db.select().from(members2).where(eq(members2.role, "ceo")).limit(1))[0];
       const ceoTitle = ceoRow ? `${ceoRow.name}\u603B` : "CEO";
       const recent = await db.select({
+        id: messages2.id,
         body: messages2.body,
         createdAt: messages2.createdAt,
         senderId: messages2.senderId,
-        senderName: members2.name
+        senderName: members2.name,
+        replyToId: messages2.replyToId
       }).from(messages2).leftJoin(members2, eq(messages2.senderId, members2.id)).where(ne(messages2.body, "")).orderBy(desc(messages2.createdAt), desc(messages2.id)).limit(relayContextCount);
+      const quotedIds = [...new Set(recent.map((r) => r.replyToId).filter((v) => v != null))];
+      const quotedRows = quotedIds.length ? await db.select().from(messages2).where(inArray(messages2.id, quotedIds)) : [];
+      const memberRows = await db.select({ id: members2.id, name: members2.name }).from(members2);
+      const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
+      const quoteById = new Map;
+      for (const q of quotedRows) {
+        const qs = q.senderId != null ? nameById.get(q.senderId) ?? `\u6210\u5458 #${q.senderId}` : "\u7CFB\u7EDF";
+        const qb = q.body.trim() ? truncateText(q.body.trim(), 500) : q.mediaKind ? `[\u9644\u4EF6 ${q.mediaKind}]` : "\uFF08\u4EFB\u52A1\u5361\uFF09";
+        quoteById.set(q.id, `\uFF08\u5F15\u7528 ${qs} \u7684\u6D88\u606F\uFF1A\u300C${qb}\u300D\uFF09`);
+      }
       return {
-        context: recent.reverse().map(({ body, createdAt, senderId, senderName }) => {
+        context: recent.reverse().map(({ body, createdAt, senderId, senderName, replyToId }) => {
           const sender = senderName ?? (senderId == null ? "\u7CFB\u7EDF" : `\u6210\u5458 #${senderId}`);
-          return `[${createdAt.toISOString()}] ${sender}
+          const quote = replyToId != null ? quoteById.get(replyToId) ?? `\uFF08\u5F15\u7528\u6D88\u606F #${replyToId}\uFF09` : "";
+          return `[${createdAt.toISOString()}] ${sender}${quote}
 ${body}`;
         }).join(`
 

@@ -2117,8 +2117,12 @@ function stageDetailText(detail: string): string {
   return text;
 }
 
-// Task 91: while a reader's own tap is unfolding/folding a stage bar,
-// every bottom re-pin in the stream stands down until this instant.
+// Task 91 + task 111: while a reader's own tap is unfolding/folding a
+// stage bar, every AUTOMATIC bottom re-pin in the stream stands down
+// until this instant. The one exception is the bar's own expand pin
+// (task 111): a reader who was AT the very bottom when they tapped
+// expand stays pinned to the bottom through the unfold, so the whole
+// stream slides up and the newest message never drops below the fold.
 // Tapping a bar near the bottom used to yank the view to the newest
 // message through two paths at once: the bar's own pin effect re-ran
 // on the `expanded` change, and the task-89 ResizeObserver re-pin
@@ -2222,6 +2226,12 @@ function StageBar({
   const prevExpandedRef = useRef(expanded);
   const regionAnimRef = useRef<Animation | null>(null);
   const innerAnimRef = useRef<Animation | null>(null);
+  // Task 111: set by the toggle tap (before the state flips) when the
+  // reader is expanding while sitting at the very bottom of the
+  // stream; the fold effect then pins scrollTop to the bottom frame
+  // by frame for the unfold's duration. Expanding from anywhere else
+  // (even near the bottom) keeps the task-91 in-place behaviour.
+  const expandPinRef = useRef(false);
   const [detailVisible, setDetailVisible] = useState(expanded);
   useLayoutEffect(() => {
     const region = regionRef.current;
@@ -2312,6 +2322,13 @@ function StageBar({
       innerAnimRef.current?.cancel();
       region.style.height = expanded ? "auto" : "0px";
       setDetailVisible(expanded);
+      // Task 111, no animation to ride: land straight at the bottom.
+      if (expanded && expandPinRef.current) {
+        const scroller = rootRef.current?.closest("[data-message-scroll-content]")
+          ?.parentElement?.parentElement as HTMLElement | null | undefined;
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      }
+      expandPinRef.current = false;
       return;
     }
     const from = region.getBoundingClientRect().height;
@@ -2356,6 +2373,44 @@ function StageBar({
       },
     );
     innerAnimRef.current = innerAnim;
+    // Task 111 bottom pin: the reader tapped expand while at the very
+    // bottom (newest-message position), so follow the region's growth
+    // frame by frame — scrollTop tracks scrollHeight through the
+    // whole unfold and the stream slides up as one motion, ending
+    // still exactly at the bottom. A real gesture hands the view
+    // back at once. Collapse never pins (shrinking content is clamped
+    // by the browser and stays at the bottom on its own), and an
+    // expand from anywhere above the bottom never reaches here.
+    let pinCleanup: (() => void) | null = null;
+    if (expanded && expandPinRef.current) {
+      const scroller = rootRef.current?.closest("[data-message-scroll-content]")
+        ?.parentElement?.parentElement as HTMLElement | null | undefined;
+      if (scroller) {
+        let raf = 0;
+        let cancelled = false;
+        const cancel = () => {
+          cancelled = true;
+          window.cancelAnimationFrame(raf);
+        };
+        scroller.addEventListener("touchstart", cancel, { passive: true });
+        scroller.addEventListener("wheel", cancel, { passive: true });
+        scroller.addEventListener("pointerdown", cancel);
+        const until = performance.now() + duration + 120;
+        const pin = () => {
+          if (cancelled) return;
+          scroller.scrollTop = scroller.scrollHeight;
+          if (performance.now() < until) raf = window.requestAnimationFrame(pin);
+        };
+        raf = window.requestAnimationFrame(pin);
+        pinCleanup = () => {
+          cancel();
+          scroller.removeEventListener("touchstart", cancel);
+          scroller.removeEventListener("wheel", cancel);
+          scroller.removeEventListener("pointerdown", cancel);
+        };
+      }
+    }
+    expandPinRef.current = false;
     let superseded = false;
     anim.finished
       .then(() => {
@@ -2370,6 +2425,7 @@ function StageBar({
       });
     return () => {
       superseded = true;
+      pinCleanup?.();
     };
   }, [expanded]);
   if (!first || !last) return null;
@@ -2451,11 +2507,30 @@ function StageBar({
             style={{ minHeight: 26 }}
             onClick={() => {
               // Task 91: this tap unfolds/folds the bar in place —
-              // hold every bottom re-pin (this bar's pin above, the
-              // stream's ResizeObserver re-pin and arrival settle
-              // check) until the fold animation and the observer's
-              // debounce have both run their course.
+              // hold every automatic bottom re-pin (this bar's
+              // new-row pin above, the stream's ResizeObserver
+              // re-pin and arrival settle check) until the fold
+              // animation and the observer's debounce have both run
+              // their course.
               stageToggleHoldUntil = Date.now() + 1600;
+              // Task 111 (CEO): expanding while the view sits at the
+              // very bottom (newest-message position) is the one
+              // exception — the interface slides up with the unfold
+              // and stays at the bottom. Judged HERE, before the
+              // height changes, with the same <=24px "anchored"
+              // tolerance the stream uses for bottomAnchored; from
+              // anywhere above that, the original in-place logic is
+              // untouched.
+              if (!expanded) {
+                const scroller = rootRef.current?.closest(
+                  "[data-message-scroll-content]",
+                )?.parentElement?.parentElement as HTMLElement | null | undefined;
+                expandPinRef.current =
+                  scroller != null &&
+                  scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24;
+              } else {
+                expandPinRef.current = false;
+              }
               setExpandedOverride(!expanded);
             }}
           >
