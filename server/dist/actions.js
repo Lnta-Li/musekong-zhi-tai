@@ -5311,6 +5311,9 @@ function and(...unfilteredConditions) {
 var gt = (left, right) => {
   return sql`${left} > ${bindIfParam(right, left)}`;
 };
+var lt = (left, right) => {
+  return sql`${left} < ${bindIfParam(right, left)}`;
+};
 var lte = (left, right) => {
   return sql`${left} <= ${bindIfParam(right, left)}`;
 };
@@ -6484,8 +6487,9 @@ function validateMemberImage(kind, bytes, mimeType) {
 }
 
 // src/version.ts
-var APP_VERSION = "0.1.1211-1";
+var APP_VERSION = "0.1.1211-11";
 var APP_REPO = "Lnta-Li/musekong-zhi-tai";
+var APP_VERSION_FILE = "server/src/version.ts";
 var VERSION_RE = /^(\d+)\.(\d+)\.(\d{3,4})-(\d+)$/;
 function parseAppVersion(v) {
   const m = VERSION_RE.exec(v.trim());
@@ -6512,6 +6516,10 @@ function compareAppVersions(a, b) {
       return pa[key] < pb[key] ? -1 : 1;
   }
   return 0;
+}
+function extractAppVersion(sourceText) {
+  const m = /APP_VERSION\s*=\s*"([^"]+)"/.exec(sourceText);
+  return m && parseAppVersion(m[1]) ? m[1] : null;
 }
 
 // src/actions.ts
@@ -6822,6 +6830,10 @@ var escalationOut = object({
 var changeStampResponse = object({
   stamp: string2()
 });
+var messagesPageResponse = object({
+  messages: array(messageOut),
+  hasMore: boolean2()
+});
 var messagePromptResponse = object({
   assistantInput: string2().nullable(),
   memberDispatch: string2().nullable()
@@ -6834,6 +6846,7 @@ var refreshQuotaResponse = object({
 var stateResponse = object({
   members: array(memberOut),
   messages: array(messageOut),
+  hasMoreMessages: boolean2(),
   tasks: array(taskOut),
   commands: array(commandOut),
   discipline: string2(),
@@ -7090,15 +7103,8 @@ async function sweepUnresponsiveAssistants(db) {
     }
   }
 }
-async function loadState(ctx, db) {
-  const memberRows = await db.select().from(members).orderBy(asc(members.sortOrder), asc(members.id));
-  const quotaRows = await db.select().from(quotas).orderBy(asc(quotas.sortOrder), asc(quotas.id));
-  const taskRows = await db.select().from(tasks).orderBy(desc(tasks.id)).limit(60);
-  const messageRows = await db.select().from(messages).orderBy(desc(messages.id)).limit(200);
-  const typingRows = await db.select().from(typingSignals).where(gt(typingSignals.createdAt, new Date(Date.now() - 600000))).orderBy(asc(typingSignals.id));
-  const stageRows = await db.select().from(stageEvents).orderBy(desc(stageEvents.id)).limit(300);
-  const escalationRows = await db.select().from(escalations).where(eq(escalations.status, "pending")).orderBy(asc(escalations.id));
-  const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey } = await loadSettings(db);
+var MESSAGE_PAGE_SIZE = 50;
+async function composeMessages(ctx, db, messageRows, memberRows, taskRows) {
   const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
   const roleById = new Map(memberRows.map((m) => [m.id, m.role]));
   const displayNameOf = (senderId, assistantNo) => {
@@ -7126,12 +7132,6 @@ async function loadState(ctx, db) {
     const extraTasks = await db.select().from(tasks).where(inArray(tasks.id, missingTaskIds));
     for (const t of extraTasks)
       taskTitleById.set(t.id, t.title);
-  }
-  const activeByMember = new Map;
-  for (const t of taskRows) {
-    if (t.assigneeId != null && (t.status === "working" || t.status === "queued") && !activeByMember.has(t.assigneeId)) {
-      activeByMember.set(t.assigneeId, { id: t.id, title: t.title, progress: t.progress });
-    }
   }
   const cardTimeByTask = new Map(taskRows.map((t) => [t.id, t.cardUpdatedAt?.getTime() ?? null]));
   const streamRows = messageRows;
@@ -7178,6 +7178,27 @@ async function loadState(ctx, db) {
       replyTo,
       createdAt: new Date(displayTimeOf(r)).toISOString()
     });
+  }
+  return messages2;
+}
+async function loadState(ctx, db) {
+  const memberRows = await db.select().from(members).orderBy(asc(members.sortOrder), asc(members.id));
+  const quotaRows = await db.select().from(quotas).orderBy(asc(quotas.sortOrder), asc(quotas.id));
+  const taskRows = await db.select().from(tasks).orderBy(desc(tasks.id)).limit(60);
+  const messageRows = await db.select().from(messages).orderBy(desc(messages.id)).limit(MESSAGE_PAGE_SIZE + 1);
+  const hasMoreMessages = messageRows.length > MESSAGE_PAGE_SIZE;
+  if (hasMoreMessages)
+    messageRows.length = MESSAGE_PAGE_SIZE;
+  const typingRows = await db.select().from(typingSignals).where(gt(typingSignals.createdAt, new Date(Date.now() - 600000))).orderBy(asc(typingSignals.id));
+  const stageRows = await db.select().from(stageEvents).orderBy(desc(stageEvents.id)).limit(300);
+  const escalationRows = await db.select().from(escalations).where(eq(escalations.status, "pending")).orderBy(asc(escalations.id));
+  const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey } = await loadSettings(db);
+  const messages2 = await composeMessages(ctx, db, messageRows, memberRows, taskRows);
+  const activeByMember = new Map;
+  for (const t of taskRows) {
+    if (t.assigneeId != null && (t.status === "working" || t.status === "queued") && !activeByMember.has(t.assigneeId)) {
+      activeByMember.set(t.assigneeId, { id: t.id, title: t.title, progress: t.progress });
+    }
   }
   const avatarUrlById = new Map;
   const coverUrlById = new Map;
@@ -7272,6 +7293,7 @@ async function loadState(ctx, db) {
       activeTask: activeByMember.get(m.id) ?? null
     })),
     messages: messages2,
+    hasMoreMessages,
     tasks: taskRows.map((t) => ({
       id: t.id,
       title: t.title,
@@ -7652,7 +7674,7 @@ function quotaRefreshPlan(member) {
 }
 var Actions = {
   getState: defineAction({
-    description: "Returns the full console state: member roster with quotas and live status, recent group-chat messages (with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a \u5F85\u9A8C\u6536 task also carries reviewingSince \u2014 when its countdown started \u2014 and autoAcceptAt, the auto-acceptance deadline computed from the current \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting) \u2014 the member command set, the relay discipline text, the \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the \u5B50\u8FDB\u7A0B\u65E0\u54CD\u5E94\u5224\u5B9A setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any \u5F85\u9A8C\u6536 task past its deadline is flipped to \u5DF2\u5B8C\u6210 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows \u7279\u52A9\u65E0\u54CD\u5E94 instead of silence.",
+    description: "Returns the full console state: member roster with quotas and live status, the newest 50 group-chat messages (older history lazy-loads via getMessagesBefore; hasMoreMessages says whether any remains) with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a \u5F85\u9A8C\u6536 task also carries reviewingSince \u2014 when its countdown started \u2014 and autoAcceptAt, the auto-acceptance deadline computed from the current \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting) \u2014 the member command set, the relay discipline text, the \u81EA\u52A8\u9A8C\u6536\u65F6\u957F setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the \u5B50\u8FDB\u7A0B\u65E0\u54CD\u5E94\u5224\u5B9A setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any \u5F85\u9A8C\u6536 task past its deadline is flipped to \u5DF2\u5B8C\u6210 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows \u7279\u52A9\u65E0\u54CD\u5E94 instead of silence.",
     request: object({}),
     response: stateResponse,
     async handler(ctx) {
@@ -7661,6 +7683,27 @@ var Actions = {
       await sweepAutoAccept(db);
       await sweepUnresponsiveAssistants(db);
       return loadState(ctx, db);
+    }
+  }),
+  getMessagesBefore: defineAction({
+    description: "Returns one older page of chat history for lazy loading: up to `limit` messages (default and max 50) with id below `beforeId`, composed exactly like getState's messages (media URLs, quote links, task-card display times, stream order), plus hasMore for whether yet-older history remains. The client calls this as the reader scrolls toward the top and prepends the page, anchoring the scroll position; getState keeps shipping only the newest page, so polling never re-sends history the reader already loaded.",
+    request: object({
+      beforeId: number2().int().positive(),
+      limit: number2().int().min(1).max(MESSAGE_PAGE_SIZE).optional()
+    }),
+    response: messagesPageResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      const limit = args.limit ?? MESSAGE_PAGE_SIZE;
+      const rows = await db.select().from(messages).where(lt(messages.id, args.beforeId)).orderBy(desc(messages.id)).limit(limit + 1);
+      const hasMore = rows.length > limit;
+      if (hasMore)
+        rows.length = limit;
+      const memberRows = await db.select().from(members);
+      const taskIds = [...new Set(rows.map((r) => r.taskId).filter((id) => id != null))];
+      const taskRows = taskIds.length > 0 ? await db.select().from(tasks).where(inArray(tasks.id, taskIds)) : [];
+      const messages2 = await composeMessages(ctx, db, rows, memberRows, taskRows);
+      return { messages: messages2, hasMore };
     }
   }),
   getChangeStamp: defineAction({
@@ -7885,8 +7928,36 @@ var Actions = {
       return { ok: true };
     }
   }),
+  checkForUpdate: defineAction({
+    description: "Server-side update check for the sidebar version capsule: fetches server/src/version.ts from the GitHub repo (Lnta-Li/musekong-zhi-tai main, timestamp param defeats the raw CDN cache), extracts the remote APP_VERSION and compares it with the running one. Runs server-side because the space iframe's CSP blocks the client from fetching raw.githubusercontent.com directly (CEO, 2026-12-11: capsule never turned into the blue \u66F4\u65B0 button). Any failure (offline, rate limit, garbled file) returns hasUpdate=false so the client silently keeps the grey capsule.",
+    request: object({}),
+    response: object({
+      currentVersion: string2(),
+      remoteVersion: string2().nullable(),
+      hasUpdate: boolean2()
+    }),
+    handler: async () => {
+      try {
+        const url = `https://raw.githubusercontent.com/${APP_REPO}/main/${APP_VERSION_FILE}` + `?t=${Date.now()}`;
+        const res = await fetch(url, {
+          cache: "no-store",
+          signal: AbortSignal.timeout(1e4)
+        });
+        if (!res.ok)
+          return { currentVersion: APP_VERSION, remoteVersion: null, hasUpdate: false };
+        const remoteVersion = extractAppVersion(await res.text());
+        return {
+          currentVersion: APP_VERSION,
+          remoteVersion,
+          hasUpdate: !!remoteVersion && compareAppVersions(remoteVersion, APP_VERSION) > 0
+        };
+      } catch {
+        return { currentVersion: APP_VERSION, remoteVersion: null, hasUpdate: false };
+      }
+    }
+  }),
   requestUpdate: defineAction({
-    description: "CEO clicked the sidebar version capsule's blue \u66F4\u65B0 button after the client detected a newer version in the GitHub repo (Lnta-Li/musekong-zhi-tai main). Writes a pending escalation \u2014 the same wake channel escalateToGm uses \u2014 so the GM himself is woken to git pull the repo, build/publish the new version, report in the group and resolve the escalation. The app itself never pulls or builds. Idempotent per remote version: a second click while an update escalation for that version is still pending writes nothing. Refuses when the claimed remote version is not actually newer than the running APP_VERSION.",
+    description: "CEO clicked the sidebar version capsule's blue \u66F4\u65B0 button after checkForUpdate found a newer version in the GitHub repo (Lnta-Li/musekong-zhi-tai main). Update flow (CEO, 2026-12-11): besides the pending escalation (the wake channel escalateToGm uses, kept as the guaranteed wake), the server posts a VISIBLE update-instruction message into the group under the GM's identity and spawns an on-duty assistant (same buildContextPackage + spawnTask mechanism as sendMessage) whose job is to confirm the request in the group and notify the GM himself via escalateToGm to git pull, build/publish, report in the group and resolve the escalation \u2014 the assistant itself never runs git or builds (capability wall). The app itself never pulls or builds. Idempotent per remote version: a second click while an update escalation for that version is still pending posts nothing and spawns nothing. Refuses when the claimed remote version is not actually newer than the running APP_VERSION.",
     request: object({ remoteVersion: string2().trim().min(1).max(40) }),
     response: object({ ok: literal(true), alreadyPending: boolean2() }),
     handler: async (ctx, args) => {
@@ -7901,20 +7972,74 @@ var Actions = {
       if (pending.some((e) => e.detail.includes(marker))) {
         return { ok: true, alreadyPending: true };
       }
+      const memberRows = await db.select().from(members);
+      const gm = memberRows.find((m) => m.role === "gm");
+      const gmId = gm?.id ?? 2;
+      const ceoTitle = ceoTitleOf(memberRows);
+      const instructionBody = `${ceoTitle}\uFF0C\u6536\u5230\u66F4\u65B0\u6307\u4EE4\uFF1A\u5E94\u7528 v${APP_VERSION} \u2192 v${args.remoteVersion}\u3002` + `\u5DF2\u6D3E\u7279\u52A9\u901A\u77E5\u603B\u7ECF\u7406\u62C9\u53D6 GitHub \u4ED3\u5E93\uFF08${APP_REPO}\uFF09\u6700\u65B0\u4EE3\u7801\u5E76\u6784\u5EFA\u53D1\u5E03\uFF0C\u66F4\u65B0\u5B8C\u6210\u540E\u5728\u7FA4\u91CC\u6C47\u62A5\u3002`;
+      const inserted = await db.insert(messages).values({
+        senderId: gmId,
+        kind: "chat",
+        body: instructionBody,
+        mentions: JSON.stringify({ all: false, ids: [gmId] })
+      }).returning({ id: messages.id, createdAt: messages.createdAt });
+      const messageId = inserted[0]?.id ?? 0;
+      const messageCreatedAt = inserted[0]?.createdAt ?? new Date;
       const detail = [
         `${marker}`,
-        `CEO \u5728\u4FA7\u8FB9\u680F\u70B9\u51FB\u4E86\u300C\u66F4\u65B0\u300D\u6309\u94AE\uFF1AGitHub \u4ED3\u5E93 ${APP_REPO}\uFF08main \u5206\u652F\uFF09\u5DF2\u6709\u65B0\u7248\u672C ${args.remoteVersion}\uFF0C\u5F53\u524D\u8FD0\u884C\u7248\u672C ${APP_VERSION}\u3002`,
+        `CEO \u5728\u4FA7\u8FB9\u680F\u70B9\u51FB\u4E86\u300C\u66F4\u65B0\u300D\u6309\u94AE\uFF1AGitHub \u4ED3\u5E93 ${APP_REPO}\uFF08main \u5206\u652F\uFF09\u5DF2\u6709\u65B0\u7248\u672C ${args.remoteVersion}\uFF0C\u5F53\u524D\u8FD0\u884C\u7248\u672C ${APP_VERSION}\u3002\u7FA4\u91CC\u5DF2\u53D1\u51FA\u66F4\u65B0\u6307\u4EE4\u6D88\u606F\uFF08id=${messageId}\uFF09\uFF0C\u5E76\u5DF2\u6D3E\u5F53\u73ED\u7279\u52A9\u5728\u7FA4\u91CC\u786E\u8BA4\u3001\u901A\u77E5\u603B\u7ECF\u7406\u3002`,
         `\u8BF7\u603B\u7ECF\u7406\u672C\u4EBA\u6267\u884C\u66F4\u65B0\uFF1A1) \u5728\u5E94\u7528\u6E90\u7801\u76EE\u5F55 git pull \u62C9\u53D6\u4ED3\u5E93\u6700\u65B0\u4EE3\u7801\uFF08\u6CE8\u610F\u4FDD\u7559\u672C\u5730\u672A\u63D0\u4EA4\u6539\u52A8\uFF0C\u51B2\u7A81\u65F6\u5148\u6C47\u62A5 CEO \u518D\u5904\u7406\uFF09\uFF1B2) \u6784\u5EFA\u53D1\u5E03\u65B0\u7248\u672C\uFF1B3) \u5728\u7FA4\u91CC\u4EE5\u603B\u7ECF\u7406\u8EAB\u4EFD\u6C47\u62A5\u5DF2\u66F4\u65B0\u5230 ${args.remoteVersion} \u5E76\u8BF7 CEO \u9A8C\u6536\uFF1B4) resolveEscalation \u5173\u6389\u672C\u6761\u5347\u7EA7\u8BB0\u5F55\u3002`
       ].join(`
 `);
       await db.insert(escalations).values({
         taskId: null,
-        messageId: 0,
+        messageId,
         assistantNo: 0,
         detail,
         status: "pending"
       });
       ctx.invalidateQueries();
+      try {
+        const assistantNo = await nextAssistantNo(db).catch(() => peekAssistantNo(db));
+        try {
+          await db.insert(typingSignals).values({ memberId: gmId, triggerAt: messageCreatedAt, assistantNo }).onConflictDoNothing();
+        } catch {}
+        const extraInstruction = [
+          "\u3010\u5E94\u7528\u66F4\u65B0\u6307\u4EE4\u2014\u2014\u672C\u6B21\u6D3E\u751F\u7684\u552F\u4E00\u4EFB\u52A1\uFF0C\u8986\u76D6\u4E0A\u9762\u7684\u901A\u7528\u5206\u8BCA\u6D41\u7A0B\u3011",
+          `\u8FD9\u6761\u6D88\u606F\u4E0D\u662F ${ceoTitle} \u7684\u804A\u5929\uFF0C\u800C\u662F\u7CFB\u7EDF\u5728 ${ceoTitle} \u70B9\u51FB\u4FA7\u8FB9\u680F\u84DD\u8272\u300C\u66F4\u65B0\u300D\u6309\u94AE\u540E\u81EA\u52A8\u53D1\u51FA\u7684\u66F4\u65B0\u6307\u4EE4\uFF1AGitHub \u4ED3\u5E93 ${APP_REPO}\uFF08main \u5206\u652F\uFF09\u5DF2\u6709\u65B0\u7248\u672C v${args.remoteVersion}\uFF0C\u5F53\u524D\u8FD0\u884C\u7248\u672C v${APP_VERSION}\u3002\u4E0D\u8981\u6309\u672A\u6307\u540D\u804A\u5929\u5904\u7406\uFF0C\u4E0D\u8981\u4E2D\u8F6C\u7ED9\u4EFB\u4F55\u6210\u5458\uFF0C\u4E0D\u8981\u5EFA\u4EFB\u52A1\u5361\u3002`,
+          "\u4F60\u7684\u4EFB\u52A1\u53EA\u6709\u4E09\u6B65\uFF1A",
+          `1) \u5148 reportStage(stage="triaged", detail="\u5E94\u7528\u66F4\u65B0\u6307\u4EE4\uFF1Av${APP_VERSION} \u2192 v${args.remoteVersion}\uFF0C\u786E\u8BA4\u5E76\u901A\u77E5\u603B\u7ECF\u7406")\u3002`,
+          `2) \u5728\u7FA4\u91CC\u4EE5\u7279\u52A9\u8EAB\u4EFD\uFF08memberpost\uFF0CmemberId=${gmId}\uFF0CassistantNo=\u4F60\u7684\u7F16\u53F7\uFF0Ckind="chat"\uFF09\u53D1\u4E00\u6761\u7B80\u77ED\u786E\u8BA4\uFF0C\u5982\u300C${ceoTitle}\uFF0C\u66F4\u65B0\u6307\u4EE4\u6536\u5230\uFF0C\u6211\u8FD9\u5C31\u901A\u77E5\u603B\u7ECF\u7406\u62C9\u53D6 v${args.remoteVersion} \u5E76\u6784\u5EFA\u53D1\u5E03\uFF0C\u5B8C\u6210\u540E\u603B\u7ECF\u7406\u4F1A\u5728\u7FA4\u91CC\u6C47\u62A5\u3002\u300D\u4E0D\u8981\u63D0\u5E55\u540E\u673A\u5236\uFF0C\u4E0D\u8981\u627F\u8BFA\u5B8C\u6210\u65F6\u95F4\u3002`,
+          `3) \u901A\u77E5\u603B\u7ECF\u7406\uFF1A\u5148\u7528 getState \u770B pending \u5347\u7EA7\u8BB0\u5F55\u91CC\u662F\u5426\u5DF2\u6709\u542B\u300C${marker}\u300D\u7684\u4E00\u6761\u2014\u2014\u670D\u52A1\u7AEF\u70B9\u51FB\u65F6\u901A\u5E38\u5DF2\u5199\u597D\u8FD9\u6761\u5524\u9192\u8BB0\u5F55\uFF0C\u6709\u5C31\u4E0D\u8981\u91CD\u590D\u8C03\u7528 escalateToGm\uFF1B\u6CA1\u6709\u624D\u8C03\u7528 escalateToGm\uFF08messageId=${messageId}\u3001assistantNo=\u4F60\u7684\u7F16\u53F7\u3001detail \u5199\u660E ${ceoTitle} \u70B9\u51FB\u66F4\u65B0\u6309\u94AE\u3001v${APP_VERSION} \u2192 v${args.remoteVersion}\uFF0C\u8BF7\u603B\u7ECF\u7406\u672C\u4EBA git pull \u62C9\u53D6\u4ED3\u5E93\uFF08\u4FDD\u7559\u672C\u5730\u672A\u63D0\u4EA4\u6539\u52A8\uFF0C\u51B2\u7A81\u5148\u6C47\u62A5\uFF09\u3001\u6784\u5EFA\u53D1\u5E03\u3001\u7FA4\u91CC\u6C47\u62A5\u5E76 resolveEscalation \u5173\u5355\uFF09\u3002\u7136\u540E reportStage(stage="escalated", detail="\u5DF2\u901A\u77E5\u603B\u7ECF\u7406\u6267\u884C\u5E94\u7528\u66F4\u65B0")\uFF0C\u518D reportStage(stage="done", detail="\u66F4\u65B0\u6307\u4EE4\u5DF2\u786E\u8BA4\u5E76\u4E0A\u62A5\u603B\u7ECF\u7406") \u540E\u7ED3\u675F\uFF0C\u4E0D\u8981\u539F\u5730\u7B49\u5F85\u603B\u7ECF\u7406\u6267\u884C\u3002`,
+          "\u6743\u9650\u5899\uFF1Agit \u62C9\u53D6\u4E0E\u6784\u5EFA\u53D1\u5E03\u53EA\u6709\u603B\u7ECF\u7406\u672C\u4EBA\u80FD\u505A\uFF0C\u4F60\u7EDD\u4E0D\u81EA\u5DF1\u6267\u884C git \u64CD\u4F5C\u3001\u4E0D\u8981\u6539\u4EE3\u7801\u3001\u4E0D\u8981\u5047\u88C5\u66F4\u65B0\u5DF2\u5B8C\u6210\u3002"
+        ].join(`
+`);
+        const pkg = await buildContextPackage(db, {
+          id: messageId,
+          body: instructionBody,
+          mentions: { all: false, ids: [gmId] },
+          createdAt: messageCreatedAt,
+          mediaNote: "",
+          replyToId: null
+        }, assistantNo, extraInstruction);
+        try {
+          await db.insert(promptArchives).values({
+            kind: "assistant_input",
+            assistantNo,
+            triggerMessageId: messageId,
+            content: pkg
+          });
+        } catch {}
+        const result = await ctx.agent.spawnTask(pkg, {
+          expectsAction: "reportStage",
+          dedupeKey: `update-${args.remoteVersion}-msg-${messageId}`
+        });
+        if (!result.ok) {
+          await insertStageEvent(db, messageId, "spawn_failed", result.error).catch(() => {});
+        }
+      } catch (e) {
+        await insertStageEvent(db, messageId, "spawn_failed", e instanceof Error ? e.message : String(e)).catch(() => {});
+      }
       return { ok: true, alreadyPending: false };
     }
   }),

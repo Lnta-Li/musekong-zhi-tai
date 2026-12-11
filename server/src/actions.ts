@@ -12,7 +12,7 @@
 // `createTask` / `memberPost` / `updateTaskProgress`.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gt, inArray, isNotNull, lte, max, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, lt, lte, max, ne, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { ASSISTANT_AVATAR_BASE64, ASSISTANT_AVATAR_MIME } from "./assistantAvatar";
 import {
@@ -20,7 +20,14 @@ import {
   validateMemberImage,
   type MemberImageKind,
 } from "./memberImages";
-import { APP_REPO, APP_VERSION, compareAppVersions, parseAppVersion } from "./version";
+import {
+  APP_REPO,
+  APP_VERSION,
+  APP_VERSION_FILE,
+  compareAppVersions,
+  extractAppVersion,
+  parseAppVersion,
+} from "./version";
 
 // Optional assistant number accepted by every posting action: the
 // on-duty assistant spawned from a CEO message passes its own number
@@ -399,6 +406,13 @@ const changeStampResponse = z.object({
 stamp: z.string(),
 });
 
+// One older page of chat history (lazy loading): messages in stream
+// order, plus whether yet-older history remains.
+const messagesPageResponse = z.object({
+messages: z.array(messageOut),
+hasMore: z.boolean(),
+});
+
 // getMessagePrompt outcome (task 98): the two archived prompt texts
 // associated with one message — either may be null when no archive
 // exists for that side (always the case for messages that predate the
@@ -421,6 +435,9 @@ note: z.string(),
 const stateResponse = z.object({
 members: z.array(memberOut),
 messages: z.array(messageOut),
+// True when older history exists beyond the newest page shipped in
+// `messages` — the client lazy-loads it via getMessagesBefore.
+hasMoreMessages: z.boolean(),
 tasks: z.array(taskOut),
 commands: z.array(commandOut),
 discipline: z.string(),
@@ -882,46 +899,32 @@ eq(schema.typingSignals.triggerAt, m.createdAt),
 }
 }
 
-async function loadState(ctx: Ctx, db: Db): Promise<StateResponse> {
-const memberRows = await db
-.select()
-.from(schema.members)
-.orderBy(asc(schema.members.sortOrder), asc(schema.members.id));
-const quotaRows = await db
-.select()
-.from(schema.quotas)
-.orderBy(asc(schema.quotas.sortOrder), asc(schema.quotas.id));
-const taskRows = await db
-.select()
-.from(schema.tasks)
-.orderBy(desc(schema.tasks.id))
-.limit(60);
-const messageRows = await db
-.select()
-.from(schema.messages)
-.orderBy(desc(schema.messages.id))
-.limit(200);
-// Live "正在输入中" signals from the last 10 minutes — a signal
-// stays displayable until the member's reply lands, so this window
-// matches the client's 10-minute safety cap.
-const typingRows = await db
-.select()
-.from(schema.typingSignals)
-.where(gt(schema.typingSignals.createdAt, new Date(Date.now() - 600_000)))
-.orderBy(asc(schema.typingSignals.id));
-const stageRows = await db
-.select()
-.from(schema.stageEvents)
-.orderBy(desc(schema.stageEvents.id))
-.limit(300);
-const escalationRows = await db
-.select()
-.from(schema.escalations)
-.where(eq(schema.escalations.status, "pending"))
-.orderBy(asc(schema.escalations.id));
-const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey } =
-await loadSettings(db);
 
+// Chat history page size (lazy loading): getState ships only the
+// newest page; older pages come from getMessagesBefore, 50 at a
+// time, as the reader scrolls up. Before this, getState shipped the
+// newest 200 messages on every poll-triggered refetch — payload,
+// render and memory all grew with that cap, and history beyond 200
+// was simply unreachable in the UI.
+const MESSAGE_PAGE_SIZE = 50;
+
+type MessageRow = typeof schema.messages.$inferSelect;
+type MemberRow = typeof schema.members.$inferSelect;
+type TaskRow = typeof schema.tasks.$inferSelect;
+
+/**
+ * Composes raw message rows into the wire shape (media URLs, quote
+ * links, task-card display times, stream order). Shared by loadState
+ * (newest page) and getMessagesBefore (older pages) so every page
+ * renders identically — task cards, media and quotes included.
+ */
+async function composeMessages(
+ctx: Ctx,
+db: Db,
+messageRows: MessageRow[],
+memberRows: MemberRow[],
+taskRows: TaskRow[],
+): Promise<StateResponse["messages"]> {
 const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
 const roleById = new Map(memberRows.map((m) => [m.id, m.role]));
 // Display name for a stored row: an assistant-carried row (GM member
@@ -968,17 +971,6 @@ const extraTasks = await db
 .from(schema.tasks)
 .where(inArray(schema.tasks.id, missingTaskIds));
 for (const t of extraTasks) taskTitleById.set(t.id, t.title);
-}
-
-const activeByMember = new Map<number, { id: number; title: string; progress: number}>();
-for (const t of taskRows) {
-if (
-t.assigneeId!= null &&
-(t.status === "working" || t.status === "queued") &&
-!activeByMember.has(t.assigneeId)
-) {
-activeByMember.set(t.assigneeId, { id: t.id, title: t.title, progress: t.progress});
-}
 }
 
 // A task card's position in the stream follows its task's card display
@@ -1051,6 +1043,63 @@ media,
 replyTo,
 createdAt: new Date(displayTimeOf(r)).toISOString(),
 });
+}
+return messages;
+}
+
+async function loadState(ctx: Ctx, db: Db): Promise<StateResponse> {
+const memberRows = await db
+.select()
+.from(schema.members)
+.orderBy(asc(schema.members.sortOrder), asc(schema.members.id));
+const quotaRows = await db
+.select()
+.from(schema.quotas)
+.orderBy(asc(schema.quotas.sortOrder), asc(schema.quotas.id));
+const taskRows = await db
+.select()
+.from(schema.tasks)
+.orderBy(desc(schema.tasks.id))
+.limit(60);
+const messageRows = await db
+.select()
+.from(schema.messages)
+.orderBy(desc(schema.messages.id))
+.limit(MESSAGE_PAGE_SIZE + 1);
+const hasMoreMessages = messageRows.length > MESSAGE_PAGE_SIZE;
+if (hasMoreMessages) messageRows.length = MESSAGE_PAGE_SIZE;
+// Live "正在输入中" signals from the last 10 minutes — a signal
+// stays displayable until the member's reply lands, so this window
+// matches the client's 10-minute safety cap.
+const typingRows = await db
+.select()
+.from(schema.typingSignals)
+.where(gt(schema.typingSignals.createdAt, new Date(Date.now() - 600_000)))
+.orderBy(asc(schema.typingSignals.id));
+const stageRows = await db
+.select()
+.from(schema.stageEvents)
+.orderBy(desc(schema.stageEvents.id))
+.limit(300);
+const escalationRows = await db
+.select()
+.from(schema.escalations)
+.where(eq(schema.escalations.status, "pending"))
+.orderBy(asc(schema.escalations.id));
+const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey } =
+await loadSettings(db);
+
+const messages = await composeMessages(ctx, db, messageRows, memberRows, taskRows);
+
+const activeByMember = new Map<number, { id: number; title: string; progress: number}>();
+for (const t of taskRows) {
+if (
+t.assigneeId!= null &&
+(t.status === "working" || t.status === "queued") &&
+!activeByMember.has(t.assigneeId)
+) {
+activeByMember.set(t.assigneeId, { id: t.id, title: t.title, progress: t.progress});
+}
 }
 
 const avatarUrlById = new Map<number, string | null>();
@@ -1158,6 +1207,7 @@ updatedAt: q.updatedAt? q.updatedAt.toISOString(): null,
 activeTask: activeByMember.get(m.id)?? null,
 })),
 messages,
+hasMoreMessages,
 tasks: taskRows.map((t) => ({
 id: t.id,
 title: t.title,
@@ -1875,7 +1925,7 @@ function quotaRefreshPlan(member: {
 export const Actions = {
 getState: defineAction({
 description:
-"Returns the full console state: member roster with quotas and live status, recent group-chat messages (with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a 待验收 task also carries reviewingSince — when its countdown started — and autoAcceptAt, the auto-acceptance deadline computed from the current 自动验收时长 setting) — the member command set, the relay discipline text, the 自动验收时长 setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the 子进程无响应判定 setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any 待验收 task past its deadline is flipped to 已完成 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows 特助无响应 instead of silence.",
+"Returns the full console state: member roster with quotas and live status, the newest 50 group-chat messages (older history lazy-loads via getMessagesBefore; hasMoreMessages says whether any remains) with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a 待验收 task also carries reviewingSince — when its countdown started — and autoAcceptAt, the auto-acceptance deadline computed from the current 自动验收时长 setting) — the member command set, the relay discipline text, the 自动验收时长 setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the 子进程无响应判定 setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any 待验收 task past its deadline is flipped to 已完成 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows 特助无响应 instead of silence.",
 request: z.object({}),
 response: stateResponse,
 async handler(ctx) {
@@ -1893,6 +1943,37 @@ await sweepAutoAccept(db);
 // reported a single stage.
 await sweepUnresponsiveAssistants(db);
 return loadState(ctx, db);
+},
+}),
+
+getMessagesBefore: defineAction({
+description:
+"Returns one older page of chat history for lazy loading: up to `limit` messages (default and max 50) with id below `beforeId`, composed exactly like getState's messages (media URLs, quote links, task-card display times, stream order), plus hasMore for whether yet-older history remains. The client calls this as the reader scrolls toward the top and prepends the page, anchoring the scroll position; getState keeps shipping only the newest page, so polling never re-sends history the reader already loaded.",
+request: z.object({
+beforeId: z.number().int().positive(),
+limit: z.number().int().min(1).max(MESSAGE_PAGE_SIZE).optional(),
+}),
+response: messagesPageResponse,
+handler: async (ctx, args): Promise<z.infer<typeof messagesPageResponse>> => {
+const db = ctx.db<typeof schema>();
+const limit = args.limit ?? MESSAGE_PAGE_SIZE;
+const rows = await db
+.select()
+.from(schema.messages)
+.where(lt(schema.messages.id, args.beforeId))
+.orderBy(desc(schema.messages.id))
+.limit(limit + 1);
+const hasMore = rows.length > limit;
+if (hasMore) rows.length = limit;
+const memberRows = await db.select().from(schema.members);
+// Task rows for card display times / quote titles: only the tasks
+// this page's cards and quotes reference.
+const taskIds = [...new Set(rows.map((r) => r.taskId).filter((id): id is number => id != null))];
+const taskRows = taskIds.length > 0
+? await db.select().from(schema.tasks).where(inArray(schema.tasks.id, taskIds))
+: [];
+const messages = await composeMessages(ctx, db, rows, memberRows, taskRows);
+return { messages, hasMore };
 },
 }),
 
@@ -2262,9 +2343,44 @@ return { ok: true as const };
 },
 }),
 
+checkForUpdate: defineAction({
+description:
+"Server-side update check for the sidebar version capsule: fetches server/src/version.ts from the GitHub repo (Lnta-Li/musekong-zhi-tai main, timestamp param defeats the raw CDN cache), extracts the remote APP_VERSION and compares it with the running one. Runs server-side because the space iframe's CSP blocks the client from fetching raw.githubusercontent.com directly (CEO, 2026-12-11: capsule never turned into the blue 更新 button). Any failure (offline, rate limit, garbled file) returns hasUpdate=false so the client silently keeps the grey capsule.",
+request: z.object({}),
+response: z.object({
+currentVersion: z.string(),
+remoteVersion: z.string().nullable(),
+hasUpdate: z.boolean(),
+}),
+handler: async (): Promise<{
+currentVersion: string;
+remoteVersion: string | null;
+hasUpdate: boolean;
+}> => {
+try {
+const url =
+`https://raw.githubusercontent.com/${APP_REPO}/main/${APP_VERSION_FILE}` +
+`?t=${Date.now()}`;
+const res = await fetch(url, {
+cache: "no-store",
+signal: AbortSignal.timeout(10_000),
+});
+if (!res.ok) return { currentVersion: APP_VERSION, remoteVersion: null, hasUpdate: false };
+const remoteVersion = extractAppVersion(await res.text());
+return {
+currentVersion: APP_VERSION,
+remoteVersion,
+hasUpdate: !!remoteVersion && compareAppVersions(remoteVersion, APP_VERSION) > 0,
+};
+} catch {
+return { currentVersion: APP_VERSION, remoteVersion: null, hasUpdate: false };
+}
+},
+}),
+
 requestUpdate: defineAction({
 description:
-"CEO clicked the sidebar version capsule's blue 更新 button after the client detected a newer version in the GitHub repo (Lnta-Li/musekong-zhi-tai main). Writes a pending escalation — the same wake channel escalateToGm uses — so the GM himself is woken to git pull the repo, build/publish the new version, report in the group and resolve the escalation. The app itself never pulls or builds. Idempotent per remote version: a second click while an update escalation for that version is still pending writes nothing. Refuses when the claimed remote version is not actually newer than the running APP_VERSION.",
+"CEO clicked the sidebar version capsule's blue 更新 button after checkForUpdate found a newer version in the GitHub repo (Lnta-Li/musekong-zhi-tai main). Update flow (CEO, 2026-12-11): besides the pending escalation (the wake channel escalateToGm uses, kept as the guaranteed wake), the server posts a VISIBLE update-instruction message into the group under the GM's identity and spawns an on-duty assistant (same buildContextPackage + spawnTask mechanism as sendMessage) whose job is to confirm the request in the group and notify the GM himself via escalateToGm to git pull, build/publish, report in the group and resolve the escalation — the assistant itself never runs git or builds (capability wall). The app itself never pulls or builds. Idempotent per remote version: a second click while an update escalation for that version is still pending posts nothing and spawns nothing. Refuses when the claimed remote version is not actually newer than the running APP_VERSION.",
 request: z.object({ remoteVersion: z.string().trim().min(1).max(40) }),
 response: z.object({ ok: z.literal(true), alreadyPending: z.boolean() }),
 handler: async (ctx, args): Promise<{ ok: true; alreadyPending: boolean }> => {
@@ -2281,19 +2397,97 @@ const pending = await db
 if (pending.some((e) => e.detail.includes(marker))) {
 return { ok: true as const, alreadyPending: true };
 }
+const memberRows = await db.select().from(schema.members);
+const gm = memberRows.find((m) => m.role === "gm");
+const gmId = gm?.id ?? 2;
+const ceoTitle = ceoTitleOf(memberRows);
+// 1) Visible group instruction (CEO, 2026-12-11): the click must
+// show up in the group as an update order, not only as an invisible
+// escalation row. Posted under the GM member with no assistant
+// number; the spawned assistant below confirms it as itself.
+const instructionBody =
+`${ceoTitle}，收到更新指令：应用 v${APP_VERSION} → v${args.remoteVersion}。` +
+`已派特助通知总经理拉取 GitHub 仓库（${APP_REPO}）最新代码并构建发布，更新完成后在群里汇报。`;
+const inserted = await db
+.insert(schema.messages)
+.values({
+senderId: gmId,
+kind: "chat",
+body: instructionBody,
+mentions: JSON.stringify({ all: false, ids: [gmId] }),
+})
+.returning({ id: schema.messages.id, createdAt: schema.messages.createdAt });
+const messageId = inserted[0]?.id ?? 0;
+const messageCreatedAt = inserted[0]?.createdAt ?? new Date();
+// 2) Pending escalation — the guaranteed GM wake channel, written
+// by the server itself so the update still reaches the GM even if
+// the assistant spawn below fails. The assistant is told to check
+// for this row first and not write a duplicate.
 const detail = [
 `${marker}`,
-`CEO 在侧边栏点击了「更新」按钮：GitHub 仓库 ${APP_REPO}（main 分支）已有新版本 ${args.remoteVersion}，当前运行版本 ${APP_VERSION}。`,
+`CEO 在侧边栏点击了「更新」按钮：GitHub 仓库 ${APP_REPO}（main 分支）已有新版本 ${args.remoteVersion}，当前运行版本 ${APP_VERSION}。群里已发出更新指令消息（id=${messageId}），并已派当班特助在群里确认、通知总经理。`,
 `请总经理本人执行更新：1) 在应用源码目录 git pull 拉取仓库最新代码（注意保留本地未提交改动，冲突时先汇报 CEO 再处理）；2) 构建发布新版本；3) 在群里以总经理身份汇报已更新到 ${args.remoteVersion} 并请 CEO 验收；4) resolveEscalation 关掉本条升级记录。`,
 ].join("\n");
 await db.insert(schema.escalations).values({
 taskId: null,
-messageId: 0,
+messageId,
 assistantNo: 0,
 detail,
 status: "pending",
 });
 ctx.invalidateQueries();
+// 3) Spawn the on-duty assistant (same single-hop mechanism as
+// sendMessage) to confirm in the group and notify the GM. Spawn
+// failure never fails the click — the escalation above already
+// wakes the GM; the failure lands as a spawn_failed stage event.
+try {
+const assistantNo = await nextAssistantNo(db).catch(() => peekAssistantNo(db));
+try {
+await db
+.insert(schema.typingSignals)
+.values({ memberId: gmId, triggerAt: messageCreatedAt, assistantNo })
+.onConflictDoNothing();
+} catch { /* typing is presence only */ }
+const extraInstruction = [
+"【应用更新指令——本次派生的唯一任务，覆盖上面的通用分诊流程】",
+`这条消息不是 ${ceoTitle} 的聊天，而是系统在 ${ceoTitle} 点击侧边栏蓝色「更新」按钮后自动发出的更新指令：GitHub 仓库 ${APP_REPO}（main 分支）已有新版本 v${args.remoteVersion}，当前运行版本 v${APP_VERSION}。不要按未指名聊天处理，不要中转给任何成员，不要建任务卡。`,
+"你的任务只有三步：",
+`1) 先 reportStage(stage="triaged", detail="应用更新指令：v${APP_VERSION} → v${args.remoteVersion}，确认并通知总经理")。`,
+`2) 在群里以特助身份（memberpost，memberId=${gmId}，assistantNo=你的编号，kind="chat"）发一条简短确认，如「${ceoTitle}，更新指令收到，我这就通知总经理拉取 v${args.remoteVersion} 并构建发布，完成后总经理会在群里汇报。」不要提幕后机制，不要承诺完成时间。`,
+`3) 通知总经理：先用 getState 看 pending 升级记录里是否已有含「${marker}」的一条——服务端点击时通常已写好这条唤醒记录，有就不要重复调用 escalateToGm；没有才调用 escalateToGm（messageId=${messageId}、assistantNo=你的编号、detail 写明 ${ceoTitle} 点击更新按钮、v${APP_VERSION} → v${args.remoteVersion}，请总经理本人 git pull 拉取仓库（保留本地未提交改动，冲突先汇报）、构建发布、群里汇报并 resolveEscalation 关单）。然后 reportStage(stage="escalated", detail="已通知总经理执行应用更新")，再 reportStage(stage="done", detail="更新指令已确认并上报总经理") 后结束，不要原地等待总经理执行。`,
+"权限墙：git 拉取与构建发布只有总经理本人能做，你绝不自己执行 git 操作、不要改代码、不要假装更新已完成。",
+].join("\n");
+const pkg = await buildContextPackage(db, {
+id: messageId,
+body: instructionBody,
+mentions: { all: false, ids: [gmId] },
+createdAt: messageCreatedAt,
+mediaNote: "",
+replyToId: null,
+}, assistantNo, extraInstruction);
+try {
+await db.insert(schema.promptArchives).values({
+kind: "assistant_input",
+assistantNo,
+triggerMessageId: messageId,
+content: pkg,
+});
+} catch { /* archive write is best-effort here */ }
+const result = await ctx.agent.spawnTask(pkg, {
+expectsAction: "reportStage",
+dedupeKey: `update-${args.remoteVersion}-msg-${messageId}`,
+});
+if (!result.ok) {
+await insertStageEvent(db, messageId, "spawn_failed", result.error).catch(() => {});
+}
+} catch (e) {
+await insertStageEvent(
+db,
+messageId,
+"spawn_failed",
+e instanceof Error ? e.message : String(e),
+).catch(() => {});
+}
 return { ok: true as const, alreadyPending: false };
 },
 }),

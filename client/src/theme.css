@@ -334,6 +334,55 @@ body {
   display: none;
 }
 
+/* Chat stream scrollbar: thin and quiet, but visible and draggable
+   on desktop so the reader can grab it to locate history. Touch
+   devices keep native overlay behaviour (the bar takes no layout
+   space there in practice and never blocks pan-y scrolling). */
+.chat-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+  /* Reserve the scrollbar slot so its appearance never narrows the
+     stream and rewraps bubbles; native anchoring stays off for good
+     (the app positions the stream itself) so removing .chat-initial
+     cannot hand positioning back to the browser mid-settle. */
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+}
+.chat-scrollbar::-webkit-scrollbar {
+  width: 8px;
+}
+.chat-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.chat-scrollbar::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.chat-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: var(--dim);
+  background-clip: padding-box;
+}
+
+/* First-open phase (CEO, 2026-12-11): while the stream carries
+   .chat-initial, NOTHING inside it animates — no message entrance,
+   no stage-bar grow — and scrolling is forced instant with native
+   scroll anchoring off, so the opening view is simply already at
+   the newest message. The class is removed once fresh data has
+   landed and settled, or on the reader's first gesture. */
+.chat-initial {
+  scroll-behavior: auto !important;
+  overflow-anchor: none;
+}
+.chat-initial .msg-in,
+.chat-initial .stage-bar-in,
+.chat-initial .stage-row-in,
+.chat-initial .stage-row-in > .stage-row-inner,
+.chat-initial .stage-header-detail {
+  animation: none !important;
+}
+
 /* Custom context menu entrance */
 @keyframes menu-pop {
   from {
@@ -818,6 +867,8 @@ html[data-muse-pointer="touch"] :is(.muse-app, .task-details-dialog) {
 .md-body img {
   max-width: 100%;
   height: auto;
+  max-height: 420px;
+  object-fit: contain;
   border-radius: 8px;
 }
 .md-body .md-mention {

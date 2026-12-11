@@ -29,6 +29,13 @@
 旧动作 setCeoAvatar / setCeoCover / setMemberCover / setAssistantAvatar
 同样接受本脚本产物（同一校验、同一入库路径）。
 SVG 不能直接处理（Pillow 不读 SVG）：先转成 PNG 再跑本脚本。
+转图避坑（任务 131 返工实测）：带渐变（尤其 display-p3 写法）或
+模糊滤镜/mask 的 SVG（如 Muse、Gemini 的 logo），cairosvg 会把
+渐变渲染成黑色、把柔和渐变渲染成硬色块——须用能正确渲染的
+转换器（如 resvg；Muse 的 logo 还需先去掉 stop 上的 style 属性
+再转），转完务必肉眼核对颜色与原图一致再入库。把小图 logo
+合成到画布时须等比放大到目标框（Pillow thumbnail 只缩小不
+放大，会让 MiniMax、Fal 这类小原图标志明显变小）。
 """
 
 import argparse
