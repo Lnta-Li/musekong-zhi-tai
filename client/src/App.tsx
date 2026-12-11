@@ -69,6 +69,7 @@ import logoMinimax from "./assets/logo-minimax.png";
 import logoChatgpt from "./assets/logo-chatgpt.svg";
 import logoDeepseek from "./assets/logo-deepseek.svg";
 import logoDoubao from "./assets/logo-doubao.png";
+import logoBilibili from "./assets/logo-bilibili.svg";
 import avatarAssistantDefault from "./assets/avatar-assistant.webp";
 
 const FIELDS = actionFields<typeof Actions>();
@@ -158,6 +159,7 @@ const AVATAR_IMAGES: Record<string, string> = {
   "logo-chatgpt": logoChatgpt,
   "logo-deepseek": logoDeepseek,
   "logo-doubao": logoDoubao,
+  "logo-bilibili": logoBilibili,
 };
 
 /* ------------------------- GM assistant identity ------------------------- */
@@ -1535,6 +1537,23 @@ function taskCardElement(taskId: number) {
   return document.querySelector<HTMLElement>(`[data-task-card="${taskId}"]`);
 }
 
+// Task-card expand (task 114, CEO 2026-12-11): iOS-icon style — the
+// details window grows directly out of the card's own position and
+// size into its final rect, eased non-linearly by the animation's
+// cubic-bezier, with NO tilt/skew on the way (the old mid-flight
+// skewX read as a lean on wide desktop screens). Two keyframes only,
+// so position, scale and corner radius all follow the one easing
+// curve together. The panel shadow rides the same animation: its
+// colour alpha goes 0 → final (and back on close, which reverses
+// these frames) so the shadow never pops in or out at either end.
+// Keep TASK_PANEL_SHADOW in sync with .task-details-panel in
+// theme.css — that CSS value is the resting shadow the animation
+// lands on.
+const TASK_PANEL_SHADOW =
+  "0 24px 85px rgba(0, 0, 0, 0.28), 0 4px 16px rgba(0, 0, 0, 0.12)";
+const TASK_PANEL_SHADOW_TRANSPARENT =
+  "0 24px 85px rgba(0, 0, 0, 0), 0 4px 16px rgba(0, 0, 0, 0)";
+
 function taskPanelFrames(panel: HTMLElement, taskId: number): Keyframe[] {
   const card = taskCardElement(taskId);
   const source = card?.getBoundingClientRect();
@@ -1543,23 +1562,28 @@ function taskPanelFrames(panel: HTMLElement, taskId: number): Keyframe[] {
   if (!source?.width || !source.height ||
     source.bottom <= Math.max(0, viewport?.top ?? 0) ||
     source.top >= Math.min(window.innerHeight, viewport?.bottom ?? window.innerHeight)) {
-    return [{ opacity: 0 }, { opacity: 1 }];
+    // Source card off-screen: no rect to grow from, fade in place —
+    // shadow still eases in with the fade instead of appearing whole.
+    return [
+      { opacity: 0, boxShadow: TASK_PANEL_SHADOW_TRANSPARENT },
+      { opacity: 1, boxShadow: TASK_PANEL_SHADOW },
+    ];
   }
 
   const x = source.left + (source.width - target.width) / 2 - target.left;
   const y = source.top + (source.height - target.height) / 2 - target.top;
   const sx = source.width / target.width;
   const sy = source.height / target.height;
-  const skew = Math.max(-9, Math.min(9, x / 22));
   return [
-    { transform: `translate(${x}px, ${y}px) scale(${sx}, ${sy})`, borderRadius: `${16 / sx}px / ${16 / sy}px`, opacity: 0.84 },
     {
-      offset: 0.36,
-      transform: `translate(${x * 0.42}px, ${y * 0.48}px) skewX(${skew}deg) scale(${0.38 + sx * 0.55}, ${0.60 + sy * 0.35})`,
-      borderRadius: "32px",
+      transform: `translate(${x}px, ${y}px) scale(${sx}, ${sy})`,
+      // Counter-scaled so the visible corner matches the card's 16px
+      // radius at the start, then morphs to the panel's 26px.
+      borderRadius: `${16 / sx}px / ${16 / sy}px`,
+      boxShadow: TASK_PANEL_SHADOW_TRANSPARENT,
       opacity: 1,
     },
-    { transform: "none", borderRadius: "26px", opacity: 1 },
+    { transform: "none", borderRadius: "26px", boxShadow: TASK_PANEL_SHADOW, opacity: 1 },
   ];
 }
 
@@ -1604,10 +1628,13 @@ function TaskDetails({ task, members, onClose, onRework }: {
         ...animateTaskPanel(
           panel.current!, modal, taskPanelFrames(panel.current!, task.id),
           [{ backdropFilter: "blur(0px)" }, { backdropFilter: `blur(${BACKDROP_BLUR_MAX_PX}px)` }],
-          { duration: 360, easing: "cubic-bezier(0.22, 0.70, 0.24, 1)" },
+          // iOS-like non-linear ease: quick lift-off, long soft settle.
+          { duration: 430, easing: "cubic-bezier(0.32, 0.72, 0, 1)" },
         ),
+        // Content fades in once the window is mostly grown, so text
+        // doesn't ride the whole scale-up squeezed inside the card.
         content.current!.animate([{ opacity: 0 }, { opacity: 1 }], {
-          delay: 70, duration: 150, easing: "ease-out", fill: "backwards",
+          delay: 150, duration: 200, easing: "ease-out", fill: "backwards",
         }),
       ];
     }
@@ -1625,23 +1652,31 @@ function TaskDetails({ task, members, onClose, onRework }: {
       const surface = panel.current!;
       const body = content.current!;
       const current = getComputedStyle(surface);
-      const start = { transform: current.transform, borderRadius: current.borderRadius, opacity: current.opacity };
+      // Capture the live shadow too: closing mid-open must continue
+      // from the shadow's current alpha, not jump to the resting one.
+      const start = {
+        transform: current.transform,
+        borderRadius: current.borderRadius,
+        boxShadow: current.boxShadow,
+        opacity: current.opacity,
+      };
       const modal = dialog.current!;
       const backdropFilter = getComputedStyle(modal).backdropFilter;
       const bodyOpacity = getComputedStyle(body).opacity;
-      const interrupted = animations.current[0]?.playState === "running";
       animations.current.forEach((animation) => animation.cancel());
       const frames = taskPanelFrames(surface, task.id);
       const reverseFrames: Keyframe[] = frames.map(({ offset, ...frame }) => ({
         ...frame, offset: offset == null ? undefined : 1 - offset,
       })).reverse();
       reverseFrames[0] = start;
-      if (interrupted && reverseFrames.length === 3) reverseFrames.splice(1, 1);
       animations.current = [
         ...animateTaskPanel(
           surface, modal, reverseFrames,
           [{ backdropFilter }, { backdropFilter: "blur(0px)" }],
-          { duration: 250, easing: "cubic-bezier(0.40, 0, 0.65, 1)", fill: "forwards" },
+          // Same curve family as opening, a touch quicker; the
+          // reversed frames fade the shadow alpha back to 0 as the
+          // window shrinks into the card.
+          { duration: 320, easing: "cubic-bezier(0.32, 0.72, 0, 1)", fill: "forwards" },
         ),
         body.animate([{ opacity: bodyOpacity }, { opacity: 0 }], { duration: 120, fill: "forwards" }),
       ];
