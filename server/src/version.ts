@@ -17,7 +17,7 @@
 // This module is pure constants + parsing (no server runtime), so
 // the client imports it as values, same pattern as memberImages.ts.
 
-export const APP_VERSION = "0.2.1212-6";
+export const APP_VERSION = "0.2.1212-13";
 
 /** Public repo the update check reads (main branch, this file). */
 export const APP_REPO = "Lnta-Li/musekong-zhi-tai";

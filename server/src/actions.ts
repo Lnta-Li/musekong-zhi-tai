@@ -337,6 +337,7 @@ const DEFAULT_DISCIPLINE = [
 "本群是回合制工作群，不是即时聊天：成员的工作与发言以状态更新的形式陆续出现；CEO 与总经理之间可以即时对话。",
 "总经理每次派单，会把群聊上下文、该成员的员工卡与口令集打包，随具体发言一起发往成员所在平台。群里总经理的发言就是发往平台的原文，与平台上的对话内容完全一致，仅隐去上下文、员工卡等系统级提示。",
 "成员用口令回复的内容以成员身份完整呈现，不总结、不摘要、不修饰。成员也可以用口令向 CEO 或总经理提问，或 @ 相关群成员；成员之间可以互相 @、自由对话。",
+"成员确认归属（{CEO} 2026-12-12 定）：建任务卡时的文字说明（announcement）以承接人本人口吻书写、由服务端以承接人身份发出（不带特助编号）；特助绝不以自己身份发任务说明/确认文字。成员后续的进度、成果、阻塞仍由成员本人经平台中转原文呈现。",
 "引用规则：右键任意一条发言可「引用」该条消息进行回复，引用会带上原消息的发送人与内容摘要，方便对方定位上下文；点击被引用的摘要可跳转回原消息。成员回复具体问题时同样可以引用原消息。引用内容随消息一起进入特助上下文、成员中转包与总经理唤醒记录；带引用的消息以被引内容为首要上下文判断，被引为任务指令/汇报时按任务追问处理，不当普通聊天群发。",
 "成员类型有两种：①AI 工具成员——背后是外部 AI 平台/工具，发言经中转送达平台、真实回复原文呈现；②本人账号平台托管成员（如哔哩哔哩）——背后不是 AI 模型，而是 {CEO} 自己的平台账号（如个人自媒体账号），没有外部平台可中转：负责该成员的子进程直接扮演该成员本人，用云浏览器里已登录的账号操作网页（浏览、查看、管理 {CEO} 发布的内容，网页端能做的操作都可以执行），并以该成员口吻在群里回复；无 @ 聊天群发时同样由子进程扮演参与。发布、删除、修改已发布内容等不可逆操作，先向 {CEO} 确认再动手；登录失效如实说明，不编造页面内容。此类成员可用 addmember 创建，platform_kind 选对应平台类型（如 bilibili-web），platform_url 填平台首页。回复归属（CEO 2026-12-11 定）：从 {CEO} 的视角，此类成员不需要任何中转——只有真正 @ 它本人时（点头像选出的 @成员名；正文里提到「哔哩哔哩」等名称不算 @），确认、聊天、进度、成果、阻塞等一切群里可见回复都必须由该成员本人发出（其头像与名字），绝不以总经理特助身份代答或发协调帖；typing 状态同样应显示该成员自己的头像。系统内部仍需特助先识别分发，因此归属未定时的特助 typing 可以接受，但一旦确定分发给该成员，后续 typing 只用该成员本人头像，回复一律本人。",
 "浏览器规则：所有成员的平台操作默认使用云浏览器（Muse 自己的浏览器），不用 {CEO} 本地设备上的浏览器；登录态保存在云浏览器里。仅当 {CEO} 明确指定用本地浏览器、或云浏览器确实无法完成（如必须本人设备验证）时才例外，并如实说明。",
@@ -1783,14 +1784,14 @@ async function buildContextPackage(
     "分诊代号（A/B/C、「X类」）只是你内部分类，绝不写进任何群里可见文案：reportStage 的 detail 只写事情本身（如「新任务：…」「归入任务 88：…」「纯确认，无需回应」），任务标题与消息正文同样不带代号。",
     "",
     "【执行规则】",
-    "- 任务型：立刻让承接人本人发任务卡（createtask，assigneeId=承接人，assistantNo=你的编号；归入已有任务时沿用该任务的编号）；真正开始执行后更新为进行中；进度百分比只用 updateTaskProgress 更新任务卡片，绝不为报百分比单独发消息（百分比不上气泡）；成员有实质内容的进度汇报与成果，仍以承接人身份用 memberpost（progress/result）原文单独发聊天消息（带 taskId 只更新状态，消息本身独立成气泡），绝不写进任务卡。派发成员平台时用 getRelayPackage 取上下文＋员工卡＋口令打包发送，并用 setTaskDispatchContext 记录派发包。",
+    "- 任务型：立刻让承接人本人发任务卡（createtask，assigneeId=承接人，assistantNo=你的编号；归入已有任务时沿用该任务的编号）；真正开始执行后更新为进行中；进度百分比只用 updateTaskProgress 更新任务卡片，绝不为报百分比单独发消息（百分比不上气泡）；成员有实质内容的进度汇报与成果，仍以承接人身份用 memberpost（progress/result）原文单独发聊天消息（带 taskId 只更新状态，消息本身独立成气泡），绝不写进任务卡。派发成员平台时用 getRelayPackage 取上下文＋员工卡＋口令打包发送，并用 setTaskDispatchContext 记录派发包。createtask 的 announcement 写承接人本人口吻，服务端以承接人身份发出，特助绝不以自己身份发确认文字。",
     "- 提示词存档：每次你把一段完整输入发往某个成员平台之后，必须立刻调用 recordDispatchPrompt 把刚发出的那段完整输入原文一字不差地存档（assistantNo=你的编号、memberId=目标成员 id、taskId=关联任务 id（有才传）、prompt=发出的完整输入原文）。任务型派发即使已经用 setTaskDispatchContext 记过 dispatchContext，也要照样再存一份到 recordDispatchPrompt——" + ceoTitle + " 在消息右键菜单「查看输入提示词」里统一从存档读取，漏存就等于他看不到这次派发。",
     "- 任务状态五态，必须如实流转，绝不让任务假挂在进行中：准备中（queued，刚建卡）→ 进行中（working，真正在推进）→ 待验收（reviewing，交付完成、等 " + ceoTitle + " 验收）→ 已完成（done，" + ceoTitle + " 确认通过）；无法推进时转已阻塞（blocked）。你或成员交付完成、成果要等 " + ceoTitle + " 验收时，把任务转待验收：memberpost kind=result 带 taskStatus=\"reviewing\"，或 updatetaskprogress 带 status=\"reviewing\"——不要留在进行中，也不要直接标已完成。" + ceoTitle + " 在群里确认通过（「可以」「验收通过」等）后，把任务转已完成（updatetaskprogress status=\"done\" 或 memberpost 带 taskStatus=\"done\"）。平台拒绝、登录卡住、额度不足等无法推进时转已阻塞并如实汇报：memberpost kind=blocked 会自动把关联任务转已阻塞，也可用 updatetaskprogress status=\"blocked\"；阻塞解除、恢复推进时再转回进行中。",
     "- 对话型（@ 了指定成员）：不发任务卡、不发分派帖，按原中转规则把消息送到被 @ 成员的平台，等真实回复后以其身份原文发出（memberpost kind=chat）。@所有人时按下一条的并行方式送达每一位可文字聊天的成员，谁先回复谁先发。被 @ 的是本人账号平台托管成员时不走中转，按下一条处理。",
     `- 本人账号平台托管成员（如 Bilibili；只有 ${ceoTitle} 真正 @ 他本人——点头像选出的 @Bilibili——才算，正文提到哔哩哔哩不算 @）：从 ${ceoTitle} 视角他不需要中转，所有 @ 他的信息都由他本人回复。你只做幕后识别分发——分诊、建卡、状态流转、reportStage 照常带你的编号，但群里一切可见回复（收到确认、聊天答复、进度、成果、阻塞、登录失效、不可逆操作确认）必须以他本人口吻用 memberpost 发出（memberId=他的 id、绝不带 assistantNo），绝不以特助身份代答、绝不发特助协调帖；任务型时 createtask 的 announcement 也写他本人口吻的确认话（服务端以他本人身份发出）。不要为他派中转子进程、不要等平台回复：当班的你就是负责他的子进程，直接扮演本人回复并上号操作；@ 多人含他时，他那部分同样本人回复，其他成员照常中转；引用他的发言追问同样归他本人回复。typing 用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo）：单独 @ 他时服务端已点亮他的 typing，你不要再发自己的；归属未定的分诊瞬间特助 typing 可以接受，一旦确定分发给他，后续只发他的 typing。`,
     `- 未指名聊天（没有 @ 任何成员的一般提问/闲聊）：你绝不自己在群里回复聊天内容——特助只处理工作与任务，聊天回复只能由成员本人产生，绝不以特助身份拟一段聊天回复发进群里。具体做法：用 subagent.spawn 为每一位可文字聊天的成员各派一个子进程并行中转，每个子进程只负责一个成员的平台：把 getRelayPackage 取到的中转包（最近 ${relayContextCount} 条群消息上下文＋该成员员工卡＋口令，即内置提示词）连同本条新消息发进该成员平台，启动中转时先为该成员发 typingSignal；等到该成员的真实回复后，以该成员身份原文发回群里（memberpost kind=chat，不带 assistantNo），先回先发。无文字聊天能力的成员不派子进程（其特别约定照旧）。你本人只做派发协调与阶段收尾（reportStage：dispatching=已并行派发给全体可文字聊天成员、waiting=等待成员回复、replied=已收到某成员回复、done=全部收尾），不串行逐个操作平台，不为这件事上报总经理分配。同时必须同步通知总经理本人参与回复：并行派发的同时调用 escalateToGm（messageId=本条消息 id、assistantNo=你的编号、detail 写明这是聊天参与通知、不是任务，并附上本条消息原文，请总经理以总经理身份在群里回复这条聊天）——总经理也是群成员，无 @ 的聊天他同样要参与回复，不能只有成员回、总经理缺席。总经理被唤醒后会自己以总经理身份进群回复；你不要等总经理回复才收尾，成员中转照常先回先发，收尾流程不变。`,
     `- 明确点名问总经理本人的问题：仍以特助身份代总经理回复（memberpost memberId=${gmId}＋assistantNo=你的编号）；总经理本人参与讨论的规则不变，不受上一条影响。`,
-    "- 你以总经理名义做的派发、协调发言（createtask 的 announcement、协调帖）同样带 assistantNo、以特助身份呈现；成员本人回复仍以成员身份原文发出、不带 assistantNo。承接人是本人账号平台托管成员时例外：announcement 写他本人口吻、由服务端以他本人身份发出，不出现特助协调帖。",
+    "- 建任务卡时的文字说明（createtask 的 announcement）写承接人本人口吻的确认话，服务端以承接人身份发出（senderId=承接人、不带 assistantNo）；特助绝不以自己身份发任务说明/确认文字。成员后续的进度、成果、阻塞仍等平台真实回复后以成员身份原文发出。你群里可见的文字只限既有例外：上报总经理时一句话说明上报原因、明确点名问总经理本人时以特助身份代答。",
     "- 成员回复原文完整呈现，绝不摘要改写转述；绝不编造成员发言、进度、成果；做不到如实发阻塞说明。",
     "- 口令剔除：成员回复中转进群时，一律剔除开头的口令、只发口令后的正文——memberpost 的 body 只填正文，绝不带【发言】【回复】【提问】【进度】【成果】【阻塞】等口令本身（例如成员输出「【回复】好的」，群里只发「好的」）；正文里的 @提及照常解析为提及数据。子进程中转同样适用此规则。",
     "- 成员回【不回复】：成员回复为【不回复】、或以【不回复】开头时，绝不把任何内容发进群里（不发 memberpost、不发解释或占位消息），该成员的中转静默结束；你本人的阶段汇报照常收尾。子进程中转同样适用此规则。",
@@ -2196,11 +2197,7 @@ triggerAt,
 assistantNo: isHostedMember(member) ? null : args.assistantNo ?? null,
 })
 .onConflictDoNothing();
-// No invalidateQueries: typing is a high-frequency presence ping and
-// every invalidation forces a full getState + timeline re-render on
-// the client (the send-burst cascade). The first light already rides
-// sendMessage's invalidation; later signals move the change stamp
-// (max typing id) and the client's 1.5s stamp poll picks them up.
+ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -2259,11 +2256,7 @@ eq(schema.typingSignals.triggerAt, msg.createdAt),
 // presence cleanup only
 }
 }
-// No invalidateQueries: stage events fire many times per handled
-// message and each invalidation forced a full getState + timeline
-// re-render (the send-burst cascade). The insert moves the change
-// stamp (max stage id; the terminal typing cleanup above rides the
-// same pickup), and the client's 1.5s stamp poll fetches it.
+ctx.invalidateQueries();
 return { ok: true as const };
 },
 }),
@@ -3126,7 +3119,7 @@ return { ok: true as const};
 
 createTask: defineAction({
 description:
-"Creates a task in the console (used by the GM when dispatching work to a member). Starts as queued/接收中； the assignee's first progress post moves it to working/进行中 and a result post completes it （已完成） — every status change bumps the task card to the newest position of the chat stream with a fresh display time. In the group stream the task appears as a standalone task-card message (kind=assignment with an empty body — the card shows the task title, assignee, status, and only — no reply text). The card message is posted by the task's assignee (sender = assignee), not by the GM — a task assigned to the GM is posted by the GM, and an unassigned task falls back to the GM as sender. The GM's optional announcement wording is posted as its own separate message right after the card, never inside it — except when the assignee is a 本人账号平台托管成员 (e.g. Bilibili, platform_kind bilibili-web): then the announcement must be written in that member's own voice and is posted under its own id with no assistant number, because every visible reply to such a member comes from the member in person, never from the assistant.",
+"Creates a task in the console (used by the GM when dispatching work to a member). Starts as queued/接收中； the assignee's first progress post moves it to working/进行中 and a result post completes it （已完成） — every status change bumps the task card to the newest position of the chat stream with a fresh display time. In the group stream the task appears as a standalone task-card message (kind=assignment with an empty body — the card shows the task title, assignee, status, and only — no reply text). The card message is posted by the task's assignee (sender = assignee), not by the GM — a task assigned to the GM is posted by the GM, and an unassigned task falls back to the GM as sender. The optional announcement wording is posted as its own separate message right after the card, never inside it, under the ASSIGNEE's identity (senderId = assignee, no assistant number) for every assignee — write it in the assignee's own voice (e.g. their acknowledgement); only an unassigned task falls back to the GM. The assistant never posts task wording/confirmation text under its own identity.",
 request: z.object({
 title: z.string().trim().min(1).max(120),
 detail: z.string().trim().max(2000),
@@ -3184,18 +3177,16 @@ taskId,
 });
 }
 if (gm && args.announcement) {
-// The dispatch wording is a separate text message below the card.
-// Hosted assignee (task 127): the announcement is that member's own
-// acknowledgement, posted under its own id with no assistant
-// number — from the CEO's side a 本人账号平台托管成员 (e.g.
-// Bilibili) is never answered for by the assistant, not even with a
-// coordination post. Other assignees keep the GM/assistant wording.
-const hosted = isHostedMember(assignee);
+// CEO rule (2026-12-12, generalising task 127): the announcement
+// wording is the assignee's own task acknowledgement, so it is
+// posted under the assignee's id with no assistant number — never
+// as the assistant. Only an unassigned task falls back to the GM
+// (with the assistant number, as before).
 await db.insert(schema.messages).values({
-senderId: hosted && assignee ? assignee.id : gm.id,
+senderId: assignee ? assignee.id : gm.id,
 kind: "chat",
 body: args.announcement,
-assistantNo: hosted ? null : args.assistantNo?? null,
+assistantNo: assignee ? null : args.assistantNo?? null,
 taskId,
 });
 }
@@ -3533,15 +3524,7 @@ taskId: args.taskId,
 }
 await syncMemberStatus(db, task.assigneeId);
 }
-// Pure progress-percent updates skip invalidation: they fire often
-// during a task and each one forced a full getState + timeline
-// re-render. The task's updatedAt moves the change stamp, so the
-// client's 1.5s stamp poll still picks the new percent up. Status
-// transitions, notes (a real chat bubble) and board reorders keep
-// the immediate invalidation.
-if (task.status !== nextStatus || args.note || args.boardOrder != null) {
 ctx.invalidateQueries();
-}
 return { ok: true as const};
 },
 }),

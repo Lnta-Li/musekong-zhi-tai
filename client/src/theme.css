@@ -21,6 +21,11 @@
   /* iOS system palette (light) */
   --bg: #f2f2f7;
   --surface: #ffffff;
+  /* Task 154 (CEO 2026-12-12): sidebar + chat window background is
+     2% gray (#fafafa = 98% white), not pure white. Cards, sheets and
+     bubbles keep --surface white; only the two window surfaces use
+     this. Dark mode keeps the old surface tone (below). */
+  --window-bg: #fafafa;
   --surface-2: #f2f2f7;
   --text: #1c1c1e;
   --dim: #8e8e93;
@@ -37,7 +42,7 @@
      distinct from the green 通过 and the neutral status pill. */
   --rework-bg: #ffe4c4;
   --rework-text: #9a4d05;
-  --header-bg: rgba(249, 249, 249, 0.86);
+  --header-bg: rgba(250, 250, 250, 0.86);
   /* Stage status bar hanging frame (task 94): a very light blue tab
      hung under the triggering message bubble. Light mode gets a pale
      solid blue wash; dark mode (below) a low-opacity blue so it never
@@ -56,6 +61,7 @@
   :root {
     --bg: #000000;
     --surface: #1c1c1e;
+    --window-bg: #1c1c1e;
     --surface-2: #2c2c2e;
     --text: #f2f2f7;
     --dim: #98989f;

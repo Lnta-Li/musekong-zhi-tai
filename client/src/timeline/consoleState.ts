@@ -164,11 +164,7 @@ export function createConsoleStateFetcher(deps: {
   coalesceMs?: number;
 }): ConsoleStateFetcher {
   const now = deps.now ?? (() => performance.now());
-  // 700ms window: a send burst (typing/stage/progress/member replies)
-  // used to refetch full state every ~250ms; the wider window lets
-  // the burst collapse into fewer fetches while the trailing fetch
-  // below still guarantees the final state lands.
-  const coalesceMs = deps.coalesceMs ?? 700;
+  const coalesceMs = deps.coalesceMs ?? 250;
   let inFlight: Promise<State> | null = null;
   let stampInFlight: Promise<{ stamp: string }> | null = null;
   let snapshot: State | null = null;
@@ -214,20 +210,19 @@ export function createConsoleStateFetcher(deps: {
       iteration < 3
     ) {
       // Wait out the coalescing window, then for a short quiet
-      // period after the last invalidation (capped at the window
-      // length, so a continuous burst still refreshes within one
-      // window of the fetch ending): twelve invalidations 35ms
-      // apart collapse into this one trailing fetch instead of one
-      // per window.
+      // period after the last invalidation (capped, so a continuous
+      // burst still refreshes within ~300ms of the fetch ending):
+      // twelve invalidations 35ms apart collapse into this one
+      // trailing fetch instead of one per window.
       const quietMs = Math.min(100, coalesceMs);
       const waitStartedAt = now();
       while (true) {
         const windowRemaining = lastStartAt + coalesceMs - now();
         const quietRemaining = lastCallAt + quietMs - now();
         const waitMs = Math.max(windowRemaining, quietRemaining);
-        if (waitMs <= 0 || now() - waitStartedAt >= coalesceMs) break;
+        if (waitMs <= 0 || now() - waitStartedAt >= 300) break;
         await new Promise<void>((resolve) =>
-          setTimeout(resolve, Math.min(waitMs, coalesceMs - (now() - waitStartedAt))),
+          setTimeout(resolve, Math.min(waitMs, 300 - (now() - waitStartedAt))),
         );
         // A stamp observed during the wait may now prove this
         // snapshot current after all.

@@ -1163,6 +1163,9 @@ function Avatar({
   member: Member;
   size?: number;
 }) {
+  // Task 153 (CEO 2026-12-12): no blue border on sidebar avatars —
+  // each member's avatar image carries its own colored background,
+  // so the circle reads without a ring.
   // The CEO's own uploaded photo (byte-cached under its stable
   // blob key; placeholder disc color shows until it resolves).
   const cachedAvatar = useCachedImageSrc(member.avatarBlobKey, member.avatarUrl);
@@ -1173,7 +1176,12 @@ function Avatar({
         alt={member.name}
         draggable={false}
         className="long-press-target shrink-0 select-none rounded-full object-cover"
-        style={{ width: size, height: size, background: "var(--surface-2)" }}
+        style={{
+          width: size,
+          height: size,
+          background: "var(--surface-2)",
+          boxSizing: "border-box",
+        }}
       />
     );
   }
@@ -1190,6 +1198,7 @@ function Avatar({
           height: size,
           background: "#ffffff",
           border: "1px solid var(--border)",
+          boxSizing: "border-box",
         }}
       >
         <img
@@ -1213,6 +1222,7 @@ function Avatar({
         height: size,
         background: `linear-gradient(180deg, ${member.color}, ${member.color}cc)`,
         fontSize: size * 0.42,
+        boxSizing: "border-box",
       }}
     >
       {member.initials}
@@ -4436,6 +4446,59 @@ function MemberRow({
   );
 }
 
+// Task 151 (CEO 2026-12-12): with more than five members the sidebar
+// switches to a fixed 3-column grid, left-to-right top-to-bottom; the
+// last cell is the add-member entry. Each cell is the Gemini scheme:
+// circular avatar with a floating name capsule below it, status dot
+// before the name inside the capsule, no department/status text.
+function MemberGridContent({ member }: { member: Member }) {
+  return (
+    <span className="flex flex-col items-center">
+      <Avatar member={member} size={54} />
+      <span
+        className="relative z-10 -mt-3 flex max-w-full items-center gap-1 rounded-full px-2 py-[3px]"
+        style={{
+          background: "var(--surface)",
+          border: "1px solid var(--border)",
+          boxShadow: "0 2px 8px rgba(0,0,0,0.12)",
+        }}
+      >
+        <StatusDot status={member.status} size={6} />
+        {/* Task 152: capsule name 13px -> 11px at the CEO's order. */}
+        <span className="truncate text-[11px] font-medium leading-none">{member.name}</span>
+      </span>
+    </span>
+  );
+}
+
+function MemberGridCell({
+  member,
+  onOpen,
+  onMenu,
+  onPressStart,
+}: {
+  member: Member;
+  onOpen: (m: Member, origin?: ExpandOrigin | null) => void;
+  onMenu: (
+    e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
+    m: Member,
+  ) => void;
+  onPressStart: (e: RPointerEvent<HTMLButtonElement>, m: Member) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={(e) => onOpen(member, captureExpandOrigin(e.currentTarget))}
+      onContextMenu={(e) => onMenu(e, member)}
+      onPointerDown={(e) => onPressStart(e, member)}
+      aria-label={`${member.name}，点击查看资料，长按拖动调整顺序`}
+      className="pressable long-press-target flex w-full select-none flex-col items-center px-1 pb-2 pt-3"
+    >
+      <MemberGridContent member={member} />
+    </button>
+  );
+}
+
 /* --------------------- version capsule + update check --------------------
    CEO 2026-12-11: the sidebar header's old 添加成员 button is gone;
    in its place a grey capsule shows the running app version
@@ -4534,6 +4597,8 @@ const Sidebar = memo(function Sidebar({
   onOpenTaskBoard: (origin?: ExpandOrigin | null) => void;
 }) {
   const recentTasks = state.tasks.slice(0, 6);
+  // Task 151: >5 members -> 3-column grid; <=5 keeps the list rows.
+  const gridLayout = state.members.length > 5;
 
   /* ---------------- member long-press drag reorder ---------------- */
   // CEO 2026-12-11: press-and-hold a sidebar member (mouse or touch,
@@ -4573,7 +4638,7 @@ const Sidebar = memo(function Sidebar({
   const memberListRef = useRef<HTMLDivElement>(null);
   const sidebarScrollRef = useRef<HTMLDivElement>(null);
   const memberOverlayRef = useRef<HTMLDivElement>(null);
-  const prevMemberLayout = useRef(new Map<number, number>());
+  const prevMemberLayout = useRef(new Map<number, { x: number; y: number }>());
   const lastMemberAutoScrollAt = useRef(0);
   const [reorderError, setReorderError] = useState("");
 
@@ -4599,21 +4664,40 @@ const Sidebar = memo(function Sidebar({
   // placeholder are discounted by its height so the index doesn't
   // oscillate at the placeholder's own boundary — same guard as the
   // task board's hitTest).
-  const memberHitIndex = useCallback((clientY: number): number => {
-    const list = memberListRef.current;
-    if (!list) return 0;
-    const y = clientY - list.getBoundingClientRect().top;
-    const ph = list.querySelector<HTMLElement>("[data-member-placeholder]");
-    const phTop = ph ? ph.offsetTop : Number.POSITIVE_INFINITY;
-    const phShift = ph ? ph.offsetHeight : 0;
-    const rows = Array.from(list.querySelectorAll<HTMLElement>("[data-member-row]"));
-    for (let i = 0; i < rows.length; i++) {
-      const el = rows[i]!;
-      const layoutTop = el.offsetTop - (el.offsetTop > phTop ? phShift : 0);
-      if (y < layoutTop + el.offsetHeight / 2) return i;
-    }
-    return rows.length;
-  }, []);
+  const memberHitIndex = useCallback(
+    (clientX: number, clientY: number): number => {
+      const list = memberListRef.current;
+      if (!list) return 0;
+      const listRect = list.getBoundingClientRect();
+      const x = clientX - listRect.left;
+      const y = clientY - listRect.top;
+      const rows = Array.from(list.querySelectorAll<HTMLElement>("[data-member-row]"));
+      if (gridLayout) {
+        // Reading order: a cell counts as "before" the pointer when
+        // its centre is in an earlier row band, or in the same band
+        // and left of the pointer.
+        let index = 0;
+        for (const el of rows) {
+          const cx = el.offsetLeft + el.offsetWidth / 2;
+          const cy = el.offsetTop + el.offsetHeight / 2;
+          if (cy < y - el.offsetHeight / 2 || (Math.abs(cy - y) <= el.offsetHeight / 2 && cx < x)) {
+            index += 1;
+          }
+        }
+        return index;
+      }
+      const ph = list.querySelector<HTMLElement>("[data-member-placeholder]");
+      const phTop = ph ? ph.offsetTop : Number.POSITIVE_INFINITY;
+      const phShift = ph ? ph.offsetHeight : 0;
+      for (let i = 0; i < rows.length; i++) {
+        const el = rows[i]!;
+        const layoutTop = el.offsetTop - (el.offsetTop > phTop ? phShift : 0);
+        if (y < layoutTop + el.offsetHeight / 2) return i;
+      }
+      return rows.length;
+    },
+    [gridLayout],
+  );
 
   const memberAutoScroll = useCallback((clientY: number) => {
     const el = sidebarScrollRef.current;
@@ -4679,7 +4763,7 @@ const Sidebar = memo(function Sidebar({
         overlay.style.left = `${e.clientX - active.grabDX}px`;
         overlay.style.top = `${e.clientY - active.grabDY}px`;
       }
-      const index = memberHitIndex(e.clientY);
+      const index = memberHitIndex(e.clientX, e.clientY);
       const moved =
         active.moved || Math.hypot(e.clientX - active.x, e.clientY - active.y) > 6;
       if (index !== active.index || moved !== active.moved) {
@@ -4737,25 +4821,30 @@ const Sidebar = memo(function Sidebar({
   // only, shift capped at one placeholder height.
   useLayoutEffect(() => {
     if (!memberDrag) return;
-    const maxShift = memberDrag.h + 24;
+    const maxShift = Math.max(memberDrag.w, memberDrag.h) + 24;
     for (const [id, el] of memberRowEls.current) {
-      const top = el.offsetTop;
+      const pos = { x: el.offsetLeft, y: el.offsetTop };
       const prev = prevMemberLayout.current.get(id);
       if (prev != null) {
-        const dy = prev - top;
-        if (Math.abs(dy) > 1 && Math.abs(dy) <= maxShift) {
+        const dx = prev.x - pos.x;
+        const dy = prev.y - pos.y;
+        if (
+          (Math.abs(dx) > 1 || Math.abs(dy) > 1) &&
+          Math.abs(dx) <= maxShift &&
+          Math.abs(dy) <= maxShift
+        ) {
           el.style.transition = "none";
-          el.style.transform = `translateY(${dy}px)`;
+          el.style.transform = `translate(${dx}px, ${dy}px)`;
           requestAnimationFrame(() => {
             el.style.transition = "transform 200ms cubic-bezier(0.25, 0.9, 0.3, 1)";
             el.style.transform = "";
           });
-        } else if (Math.abs(dy) > maxShift && el.style.transform) {
+        } else if ((Math.abs(dx) > maxShift || Math.abs(dy) > maxShift) && el.style.transform) {
           el.style.transition = "";
           el.style.transform = "";
         }
       }
-      prevMemberLayout.current.set(id, top);
+      prevMemberLayout.current.set(id, pos);
     }
   });
 
@@ -4767,7 +4856,9 @@ const Sidebar = memo(function Sidebar({
     const timer = window.setTimeout(() => {
       pressRef.current = null;
       prevMemberLayout.current = new Map(
-        [...memberRowEls.current].map(([id, el]) => [id, el.offsetTop] as const),
+        [...memberRowEls.current].map(
+          ([id, el]) => [id, { x: el.offsetLeft, y: el.offsetTop }] as const,
+        ),
       );
       try {
         navigator.vibrate?.(10);
@@ -4811,6 +4902,7 @@ const Sidebar = memo(function Sidebar({
       className="flex-none"
       style={{
         height: memberDrag.h,
+        borderRadius: gridLayout ? 16 : undefined,
         border: "1.5px dashed var(--accent)",
         background: "color-mix(in srgb, var(--accent) 7%, transparent)",
       }}
@@ -4818,7 +4910,7 @@ const Sidebar = memo(function Sidebar({
   ) : null;
 
   return (
-    <div className="flex h-full flex-col" style={{ background: "var(--surface)" }}>
+    <div className="flex h-full flex-col" style={{ background: "var(--window-bg)" }}>
       <div className="flex items-center justify-between px-4 pb-1 pt-4">
         <h2 className="text-xl font-bold">成员</h2>
         <div className="flex items-center gap-1.5">
@@ -4859,7 +4951,7 @@ const Sidebar = memo(function Sidebar({
         )}
         <div
           ref={memberListRef}
-          className="relative"
+          className={gridLayout ? "relative grid grid-cols-3 px-2" : "relative"}
           style={{ overflowAnchor: "none" }}
         >
           {visibleMembers.map((m, i) => (
@@ -4871,40 +4963,82 @@ const Sidebar = memo(function Sidebar({
                   else memberRowEls.current.delete(m.id);
                 }}
                 data-member-row={m.id}
-                style={{ borderBottom: "1px solid var(--border)" }}
+                style={gridLayout ? undefined : { borderBottom: "1px solid var(--border)" }}
               >
-                <MemberRow
-                  member={m}
-                  onOpen={openMemberGuarded}
-                  onMenu={onMemberMenu}
-                  onPressStart={onMemberPressStart}
-                />
+                {gridLayout ? (
+                  <MemberGridCell
+                    member={m}
+                    onOpen={openMemberGuarded}
+                    onMenu={onMemberMenu}
+                    onPressStart={onMemberPressStart}
+                  />
+                ) : (
+                  <MemberRow
+                    member={m}
+                    onOpen={openMemberGuarded}
+                    onMenu={onMemberMenu}
+                    onPressStart={onMemberPressStart}
+                  />
+                )}
               </div>
             </div>
           ))}
           {memberDrag && memberDrag.index >= visibleMembers.length && memberPlaceholder}
+          {/* 添加成员入口 (CEO 2026-12-11): bottom of the member list;
+              in grid layout (task 151) it is the last grid cell. */}
+          {gridLayout ? (
+            <button
+              type="button"
+              onClick={(e) => onAddMember(captureExpandOrigin(e.currentTarget))}
+              aria-label="拉入新成员"
+              className="pressable flex w-full select-none flex-col items-center px-1 pb-2 pt-3"
+              style={{ color: "var(--accent)" }}
+            >
+              <span className="flex flex-col items-center">
+                <span
+                  className="flex items-center justify-center rounded-full"
+                  style={{
+                    width: 54,
+                    height: 54,
+                    border: "1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent)",
+                  }}
+                >
+                  <UserPlus size={20} />
+                </span>
+                <span
+                  className="relative z-10 -mt-3 flex max-w-full items-center rounded-full px-2 py-[3px]"
+                  style={{
+                    background: "var(--surface)",
+                    border: "1px solid var(--border)",
+                    boxShadow: "0 2px 8px rgba(0,0,0,0.12)",
+                  }}
+                >
+                  <span className="truncate text-[11px] font-medium leading-none">拉入新成员</span>
+                </span>
+              </span>
+            </button>
+          ) : null}
         </div>
-        {/* 添加成员入口 (CEO 2026-12-11): moved out of the sidebar
-            header (version capsule lives there now) to the bottom of
-            the member list. */}
-        <button
-          type="button"
-          onClick={(e) => onAddMember(captureExpandOrigin(e.currentTarget))}
-          className="pressable flex w-full items-center gap-3 px-4 py-2.5 text-left"
-          style={{ minHeight: 52, color: "var(--accent)" }}
-        >
-          <span
-            className="flex items-center justify-center rounded-full"
-            style={{
-              width: 44,
-              height: 44,
-              border: "1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent)",
-            }}
+        {!gridLayout && (
+          <button
+            type="button"
+            onClick={(e) => onAddMember(captureExpandOrigin(e.currentTarget))}
+            className="pressable flex w-full items-center gap-3 px-4 py-2.5 text-left"
+            style={{ minHeight: 52, color: "var(--accent)" }}
           >
-            <UserPlus size={17} />
-          </span>
-          <span className="text-sm font-medium">拉入新成员</span>
-        </button>
+            <span
+              className="flex items-center justify-center rounded-full"
+              style={{
+                width: 44,
+                height: 44,
+                border: "1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent)",
+              }}
+            >
+              <UserPlus size={17} />
+            </span>
+            <span className="text-sm font-medium">拉入新成员</span>
+          </button>
+        )}
         {recentTasks.length > 0 && (
           <div className="px-4 pb-8 pt-5">
             <div className="mb-2 flex items-center justify-between">
@@ -4988,17 +5122,23 @@ const Sidebar = memo(function Sidebar({
           }}
           aria-hidden="true"
         >
-          <div
-            className="flex items-center gap-3 px-4 py-2.5"
-            style={{
-              minHeight: 64,
-              background: "var(--surface)",
-              border: "1px solid var(--border)",
-              borderRadius: 14,
-            }}
-          >
-            <MemberRowContent member={memberDrag.member} />
-          </div>
+          {gridLayout ? (
+            <div className="flex flex-col items-center px-1 pb-2 pt-3">
+              <MemberGridContent member={memberDrag.member} />
+            </div>
+          ) : (
+            <div
+              className="flex items-center gap-3 px-4 py-2.5"
+              style={{
+                minHeight: 64,
+                background: "var(--surface)",
+                border: "1px solid var(--border)",
+                borderRadius: 14,
+              }}
+            >
+              <MemberRowContent member={memberDrag.member} />
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -7450,15 +7590,7 @@ function detectMention(text: string, cursor: number): { start: number; query: st
 const noStageEvents: StageEvent[] = [];
 // The wrapper fills the stream width. Keep a bubble's intrinsic width
 // and internal layout from remeasuring older rows when a sibling changes.
-// content-visibility lets the browser skip layout/paint for offscreen
-// rows in a long history; contain-intrinsic-size's `auto` keyword
-// remembers each row's last rendered height so scroll geometry stays
-// stable, with 80px as the pre-render estimate.
-const timelineRowStyle = {
-  contain: "layout inline-size",
-  contentVisibility: "auto",
-  containIntrinsicSize: "auto 80px",
-} as const;
+const timelineRowStyle = { contain: "layout inline-size" };
 
 const TimelineRows = memo(function TimelineRows({
   messages, members, tasks, stageEvents, typing, ceoId, rowKeys, flashId,
@@ -9064,10 +9196,10 @@ export function App() {
         }
       }}
     >
-      <SafeAreaTopScrim backgroundColor="var(--surface)" />
+      <SafeAreaTopScrim backgroundColor="var(--window-bg)" />
       {/* Full-window layout: sidebar pinned left, chat column fills the
           rest, composer pinned to the chat column's bottom. */}
-      <div className="flex w-full min-w-0" style={{ background: "var(--surface)" }}>
+      <div className="flex w-full min-w-0" style={{ background: "var(--window-bg)" }}>
         {/* Desktop sidebar (collapsible) */}
         <aside
           className="panel-slide hidden shrink-0 overflow-hidden lg:block"
