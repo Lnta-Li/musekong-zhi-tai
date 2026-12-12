@@ -490,25 +490,262 @@ function playTaskCardClickSound() {
 const LONG_PRESS_MS = 500;
 const LONG_PRESS_TOLERANCE = 10;
 
-function useLongPress(onLongPress: (clientX: number, clientY: number) => void) {
+/* ----------------- bubble menu shrink animation (task 142) -----------------
+   CEO order 2026-12-12, iOS-Photos style: the ONE bubble being
+   right-clicked / long-pressed (never its row or run) shrinks a
+   little with a non-linear ease, rebounds slightly, and stays
+   shrunk while its menu is open; closing the menu restores it with
+   the same kind of animation. A finger long press plays the shrink
+   DURING the hold, over exactly LONG_PRESS_MS (the long-press
+   judgement time — 500ms), so the bubble reaches its deepest point
+   just as the menu opens and then rebounds into its settled size;
+   releasing / scrolling away before the judgement springs it back.
+   A desktop right-click has no hold, so it plays the whole
+   shrink-and-rebound at once. Everything is imperative WAAPI on
+   that single element — transform only, no layout, no React state,
+   no re-render of the timeline (the app's freeze history demands
+   it) — and the settled size is held by the animation's fill until
+   the menu closes. */
+// CEO tweak 2026-12-12 (task 142 follow-up): the bubble's minimum
+// size goes a little SMALLER — a larger shrink amplitude than the
+// first cut — rebound exactly ONCE when the menu appears, and a
+// more natural speed curve. The first cut shrank to 0.953 /
+// settled 0.965 and stacked an overshoot easing on top of a
+// separate rebound keyframe, which read as two bounces. Now the
+// deepest point is 0.942 and it settles at 0.955 via a single
+// ease-out segment straight to the settled size — no intermediate
+// rebound keyframe, no overshoot easing on the open path — so
+// there is one smooth shrink and one gentle return, nothing more.
+const BUBBLE_MENU_OVERSHOOT_SCALE = 0.942;
+const BUBBLE_MENU_SETTLED_SCALE = 0.955;
+const BUBBLE_MENU_OPEN_MS = 420;
+const BUBBLE_MENU_SETTLE_MS = 260;
+const BUBBLE_MENU_RESTORE_MS = 300;
+
+type BubbleMenuPhase = "pressing" | "menu" | "restoring";
+let activeBubbleMenu: {
+  el: HTMLElement;
+  phase: BubbleMenuPhase;
+  anim: Animation | null;
+} | null = null;
+
+function bubbleMenuReducedMotion() {
+  return (
+    typeof window !== "undefined" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
+/** The scale the element is showing right now (mid-animation too). */
+function bubbleCurrentScale(el: HTMLElement): number {
+  try {
+    const t = window.getComputedStyle(el).transform;
+    if (!t || t === "none") return 1;
+    const m = t.match(/matrix\(([^)]+)\)/);
+    if (m) {
+      const a = Number.parseFloat((m[1] ?? "").split(",")[0] ?? "");
+      if (Number.isFinite(a) && a > 0) return a;
+    }
+  } catch {
+    /* computed style is best-effort */
+  }
+  return 1;
+}
+
+function runBubbleMenuAnim(
+  el: HTMLElement,
+  phase: BubbleMenuPhase,
+  keyframes: Keyframe[],
+  duration: number,
+): Animation | null {
+  if (bubbleMenuReducedMotion() || typeof el.animate !== "function") {
+    if (activeBubbleMenu?.el === el) activeBubbleMenu = null;
+    return null;
+  }
+  // A different bubble taking over (or this one changing phase)
+  // retires the previous record; its animation is cancelled only
+  // AFTER the new one starts, so there is never a frame at scale 1
+  // in between.
+  const prev = activeBubbleMenu;
+  el.style.transformOrigin = "center";
+  el.style.willChange = "transform";
+  const anim = el.animate(keyframes, {
+    duration,
+    fill: "forwards",
+  });
+  activeBubbleMenu = { el, phase, anim };
+  if (prev && prev.el !== el && prev.phase !== "restoring") {
+    // A bubble still springing back keeps its own animation and
+    // lands by itself; anything else is retired at once.
+    prev.anim?.cancel();
+    prev.el.style.willChange = "";
+  } else if (prev && prev.el === el && prev.anim && prev.anim !== anim) {
+    prev.anim.cancel();
+  }
+  return anim;
+}
+
+/** Finger down: shrink over exactly the long-press judgement time. */
+function beginBubbleMenuPress(el: HTMLElement) {
+  runBubbleMenuAnim(
+    el,
+    "pressing",
+    [
+      {
+        transform: `scale(${bubbleCurrentScale(el)})`,
+        // Slow start (a scroll cancels within the first pixels,
+        // before the shrink is visible), then a smooth, natural
+        // ease into the deepest point as the menu opens.
+        easing: "cubic-bezier(0.45, 0, 0.25, 1)",
+      },
+      { transform: `scale(${BUBBLE_MENU_OVERSHOOT_SCALE})` },
+    ],
+    LONG_PRESS_MS,
+  );
+}
+
+/**
+ * Long press fired, menu opening: ONE gentle rebound from the
+ * deepest point straight into the settled size. A single segment
+ * with a plain ease-out (no overshoot in the curve, no extra
+ * keyframe) is what keeps it to a single bounce.
+ */
+function settleBubbleMenuPress(el: HTMLElement) {
+  runBubbleMenuAnim(
+    el,
+    "menu",
+    [
+      {
+        transform: `scale(${BUBBLE_MENU_OVERSHOOT_SCALE})`,
+        easing: "cubic-bezier(0.22, 0.9, 0.32, 1)",
+      },
+      { transform: `scale(${BUBBLE_MENU_SETTLED_SCALE})` },
+    ],
+    BUBBLE_MENU_SETTLE_MS,
+  );
+}
+
+/**
+ * Desktop right-click: shrink, then the same single rebound into
+ * the settled size, played at once. The shrink eases in and out
+ * naturally; the return is one ease-out segment.
+ */
+function playBubbleMenuOpen(el: HTMLElement) {
+  runBubbleMenuAnim(
+    el,
+    "menu",
+    [
+      {
+        transform: `scale(${bubbleCurrentScale(el)})`,
+        easing: "cubic-bezier(0.32, 0, 0.2, 1)",
+      },
+      {
+        transform: `scale(${BUBBLE_MENU_OVERSHOOT_SCALE})`,
+        offset: 0.55,
+        easing: "cubic-bezier(0.22, 0.9, 0.32, 1)",
+      },
+      { transform: `scale(${BUBBLE_MENU_SETTLED_SCALE})` },
+    ],
+    BUBBLE_MENU_OPEN_MS,
+  );
+}
+
+/**
+ * Return the bubble to full size with the same character: one
+ * smooth ease-out whose curve carries only a whisper of overshoot
+ * past 1 before landing — a single soft rebound, matching the
+ * open path. Used both when a press is released early and when
+ * the menu closes.
+ */
+function restoreBubbleMenuEl(el: HTMLElement) {
+  const from = bubbleCurrentScale(el);
+  if (from >= 0.9995) {
+    if (activeBubbleMenu?.el === el) {
+      activeBubbleMenu.anim?.cancel();
+      activeBubbleMenu = null;
+    }
+    el.style.willChange = "";
+    return;
+  }
+  const anim = runBubbleMenuAnim(
+    el,
+    "restoring",
+    [
+      {
+        transform: `scale(${from})`,
+        easing: "cubic-bezier(0.3, 1.08, 0.4, 1)",
+      },
+      { transform: "scale(1)" },
+    ],
+    BUBBLE_MENU_RESTORE_MS,
+  );
+  if (!anim) return;
+  const done = () => {
+    if (activeBubbleMenu?.anim === anim) activeBubbleMenu = null;
+    anim.cancel();
+    el.style.willChange = "";
+  };
+  anim.onfinish = done;
+  anim.oncancel = () => {
+    if (activeBubbleMenu?.anim === anim) activeBubbleMenu = null;
+  };
+}
+
+/** Menu closed (any path): restore the bubble it was opened from. */
+function restoreActiveMenuBubble() {
+  if (activeBubbleMenu?.phase === "menu") {
+    restoreBubbleMenuEl(activeBubbleMenu.el);
+  }
+}
+
+function useLongPress(
+  onLongPress: (
+    clientX: number,
+    clientY: number,
+    el: HTMLElement | null,
+  ) => void,
+  pressFx?: {
+    onPressStart?: (el: HTMLElement) => void;
+    onPressCancel?: (el: HTMLElement) => void;
+  },
+) {
   const timerRef = useRef<number | null>(null);
   const startRef = useRef<{ x: number; y: number } | null>(null);
+  const pressElRef = useRef<HTMLElement | null>(null);
   const firedAtRef = useRef(0);
   const callbackRef = useRef(onLongPress);
   callbackRef.current = onLongPress;
+  const pressFxRef = useRef(pressFx);
+  pressFxRef.current = pressFx;
 
+  // Cancelling only reports a press-cancel while the judgement is
+  // still pending: once the long press has fired, the finger lift
+  // that follows must not spring the bubble back under its menu.
   const cancel = useCallback(() => {
     if (timerRef.current != null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
+      const el = pressElRef.current;
+      if (el) pressFxRef.current?.onPressCancel?.(el);
     }
     startRef.current = null;
+    pressElRef.current = null;
   }, []);
 
   useEffect(() => cancel, [cancel]);
 
   const start = useCallback(
-    (x: number, y: number, pointerType: string) => {
+    (
+      x: number,
+      y: number,
+      pointerType: string,
+      el: HTMLElement | null,
+      button = 0,
+    ) => {
+      // A right-click is the desktop menu gesture, never the start
+      // of a long press (at phone widths it would otherwise fire
+      // the menu a second time, 500ms later).
+      if (pointerType === "mouse" && button !== 0) return;
       if (
         pointerType === "mouse" &&
         typeof window !== "undefined" &&
@@ -518,10 +755,14 @@ function useLongPress(onLongPress: (clientX: number, clientY: number) => void) {
       }
       if (timerRef.current != null) return;
       startRef.current = { x, y };
+      pressElRef.current = el;
+      if (el) pressFxRef.current?.onPressStart?.(el);
       timerRef.current = window.setTimeout(() => {
         timerRef.current = null;
         const s = startRef.current;
         startRef.current = null;
+        const pressEl = pressElRef.current;
+        pressElRef.current = null;
         if (!s) return;
         firedAtRef.current = Date.now();
         try {
@@ -534,7 +775,7 @@ function useLongPress(onLongPress: (clientX: number, clientY: number) => void) {
         } catch {
           /* haptics are best-effort */
         }
-        callbackRef.current(s.x, s.y);
+        callbackRef.current(s.x, s.y, pressEl);
       }, LONG_PRESS_MS);
     },
     [],
@@ -562,7 +803,13 @@ function useLongPress(onLongPress: (clientX: number, clientY: number) => void) {
 
   const handlers = {
     onPointerDown: (e: React.PointerEvent) => {
-      start(e.clientX, e.clientY, e.pointerType);
+      start(
+        e.clientX,
+        e.clientY,
+        e.pointerType,
+        e.currentTarget as HTMLElement,
+        e.button,
+      );
     },
     onPointerMove: (e: React.PointerEvent) => {
       move(e.clientX, e.clientY);
@@ -572,7 +819,7 @@ function useLongPress(onLongPress: (clientX: number, clientY: number) => void) {
     onPointerLeave: () => cancel(),
     onTouchStart: (e: RTouchEvent) => {
       const t = e.touches[0];
-      if (t) start(t.clientX, t.clientY, "touch");
+      if (t) start(t.clientX, t.clientY, "touch", e.currentTarget as HTMLElement);
     },
     onTouchMove: (e: RTouchEvent) => {
       const t = e.touches[0];
@@ -1721,7 +1968,9 @@ const EXPAND_EASING = "cubic-bezier(0.32, 0.72, 0, 1)";
 // expand. The slide rides the same non-linear easing; it travels a
 // full panel height, so it runs a touch longer than the expand.
 // Task 129 rework: the 更多 task-management board is likewise a
-// bottom drawer on mobile, so it slides the same way.
+// bottom drawer on mobile, so it slides the same way. Task 140
+// (CEO, 2026-12-12): the member profile card (chat avatar / sidebar
+// row) joins them — bottom slide on mobile, no grow-from-avatar.
 const SHEET_SLIDE_OPEN_MS = 360;
 const SHEET_SLIDE_CLOSE_MS = 280;
 function isBottomSheetViewport(): boolean {
@@ -1850,7 +2099,7 @@ function mediaExpandFrames(
 // sheet-out classes for that path.
 //
 // Task 129: with `slideFromBottom` (mobile add-member / settings /
-// task-board bottom drawers) the panel instead slides up from below
+// task-board / member-profile bottom drawers) the panel instead slides up from below
 // the screen edge on the same non-linear easing and slides back
 // down on close; the content rides the panel (no separate fade) and
 // the shadow alpha eases with the travel so it never pops at either
@@ -3269,15 +3518,56 @@ const MessageRow = memo(function MessageRow({
   const { tuckPx: stageTuck, compact: stageCompact, bubbleWidth: stageBubbleWidth } =
     useStageTuck(contentWrapRef, Boolean(stageEvents?.length), true);
   const touchPressRef = useRef(false);
-  const bubbleLongPress = useLongPress((x, y) => {
-    const bubble = textBubbleRef.current;
-    const range = bubble && messageWordAtPoint(bubble, x, y);
-    onMessageMenu(
-      { clientX: x, clientY: y },
-      message,
-      bubble && range ? () => selectMessageWord(bubble, range) : undefined,
-    );
-  });
+  const bubbleLongPress = useLongPress(
+    (x, y, el) => {
+      // Task 142: the shrink played during the hold (exactly
+      // LONG_PRESS_MS) now rebounds slightly into its settled size
+      // while the menu is open.
+      if (el) settleBubbleMenuPress(el);
+      const bubble = textBubbleRef.current;
+      const range = bubble && messageWordAtPoint(bubble, x, y);
+      onMessageMenu(
+        { clientX: x, clientY: y },
+        message,
+        bubble && range ? () => selectMessageWord(bubble, range) : undefined,
+      );
+    },
+    {
+      onPressStart: beginBubbleMenuPress,
+      onPressCancel: restoreBubbleMenuEl,
+    },
+  );
+  // Task 141: the menu gestures bind to the single bubble itself —
+  // the text bubble, the media card, or the task card — never to the
+  // full-width row wrapper around it. Right-clicking / long-pressing
+  // the empty space beside a bubble, the sender name, or the quote
+  // chip opens no message menu, and every menu item （引用 / 复制 /
+  // 删除 / …) acts on this one message only, not on the sender's
+  // whole run or the conversation around it.
+  const bubbleMenuProps = {
+    ...bubbleLongPress.handlers,
+    onPointerDown: (e: React.PointerEvent) => {
+      touchPressRef.current = e.pointerType === "touch";
+      if (!(e.target as Element).closest("[data-selecting-message]")) {
+        bubbleLongPress.handlers.onPointerDown(e);
+      }
+    },
+    onTouchStart: (e: RTouchEvent) => {
+      touchPressRef.current = true;
+      if (!(e.target as Element).closest("[data-selecting-message]")) {
+        bubbleLongPress.handlers.onTouchStart(e);
+      }
+    },
+    onContextMenu: (e: React.MouseEvent) => {
+      if (!touchPressRef.current) {
+        // Task 142: desktop right-click — this single bubble plays
+        // the shrink-and-rebound at once and holds its settled size
+        // until the menu closes.
+        playBubbleMenuOpen(e.currentTarget as HTMLElement);
+        onMessageMenu(e, message);
+      }
+    },
+  };
   if (message.kind === "system" || !sender) {
     return (
       <div className="px-6 py-1.5 text-center">
@@ -3357,7 +3647,7 @@ const MessageRow = memo(function MessageRow({
         )}
         <div
           ref={contentWrapRef}
-          className="long-press-target flex w-full min-w-0 flex-col gap-1.5"
+          className="flex w-full min-w-0 flex-col gap-1.5"
           style={{
             alignItems: isCeo ? "flex-end" : "flex-start",
             // Task 96: the bubble layer paints ABOVE the stage bar,
@@ -3366,34 +3656,23 @@ const MessageRow = memo(function MessageRow({
             position: "relative",
             zIndex: 2,
           }}
-          {...bubbleLongPress.handlers}
-          onPointerDown={(e) => {
-            touchPressRef.current = e.pointerType === "touch";
-            if (!(e.target as Element).closest("[data-selecting-message]")) {
-              bubbleLongPress.handlers.onPointerDown(e);
-            }
-          }}
-          onTouchStart={(e) => {
-            touchPressRef.current = true;
-            if (!(e.target as Element).closest("[data-selecting-message]")) {
-              bubbleLongPress.handlers.onTouchStart(e);
-            }
-          }}
-          onContextMenu={(e) => {
-            if (!touchPressRef.current) onMessageMenu(e, message);
-          }}
         >
           {isTaskCard ? (
-            <TaskCard task={task} assignee={taskAssignee} onOpen={onOpenTask} onRework={onReworkTask} />
+            <div className="long-press-target w-fit max-w-full" {...bubbleMenuProps}>
+              <TaskCard task={task} assignee={taskAssignee} onOpen={onOpenTask} onRework={onReworkTask} />
+            </div>
           ) : (
             <>
               {message.media && (
-                <MediaCard media={message.media} isCeo={isCeo} onOpen={onOpenMedia} />
+                <div className="long-press-target w-fit max-w-full" {...bubbleMenuProps}>
+                  <MediaCard media={message.media} isCeo={isCeo} onOpen={onOpenMedia} />
+                </div>
               )}
               {message.body && (
                 <div
                   ref={textBubbleRef}
-                  className="min-w-0 max-w-full px-3.5 py-2 text-sm leading-snug"
+                  className="long-press-target min-w-0 max-w-full px-3.5 py-2 text-sm leading-snug"
+                  {...bubbleMenuProps}
                   style={{
                     background: isCeo
                       ? "linear-gradient(180deg, #2f9bff, #0a84ff)"
@@ -3512,9 +3791,16 @@ const ImageGridCell = memo(function ImageGridCell({
   const media = message.media!;
   const { ref, src } = useTimelineImage(media);
   const touchPressRef = useRef(false);
-  const cellLongPress = useLongPress((x, y) => {
-    onMessageMenu({ clientX: x, clientY: y }, message);
-  });
+  const cellLongPress = useLongPress(
+    (x, y, el) => {
+      if (el) settleBubbleMenuPress(el);
+      onMessageMenu({ clientX: x, clientY: y }, message);
+    },
+    {
+      onPressStart: beginBubbleMenuPress,
+      onPressCancel: restoreBubbleMenuEl,
+    },
+  );
   return (
     <div
       id={`msg-${message.id}`}
@@ -3530,7 +3816,10 @@ const ImageGridCell = memo(function ImageGridCell({
         cellLongPress.handlers.onTouchStart(e);
       }}
       onContextMenu={(e) => {
-        if (!touchPressRef.current) onMessageMenu(e, message);
+        if (!touchPressRef.current) {
+          playBubbleMenuOpen(e.currentTarget as HTMLElement);
+          onMessageMenu(e, message);
+        }
       }}
     >
       <button
@@ -5385,7 +5674,8 @@ function Sheet({
   expandOrigin?: ExpandOrigin | null;
   // Task 129: on mobile this sheet is a bottom drawer, so it slides
   // up from the bottom edge instead of growing out of the tapped
-  // button (add-member / settings); desktop keeps the expand.
+  // button (add-member / settings / member profile, task 140);
+  // desktop keeps the expand.
   mobileBottomSlide?: boolean;
   // floatingClose: no header bar — the sheet's own content provides the
   // title (the member sheet prints it over its cover banner, where it
@@ -5851,6 +6141,11 @@ function MemberSheet({
       closing={closing}
       floatingClose
       expandOrigin={expandOrigin}
+      // Task 140 (CEO, 2026-12-12): on mobile the profile card is a
+      // bottom drawer like settings — it slides up from the bottom
+      // edge (and back down on close) instead of growing out of the
+      // tapped chat/sidebar avatar; desktop keeps the expand.
+      mobileBottomSlide
       // Task 123 (CEO, 2026-12-11): the profile card's 保存 button
       // fixed floating at the window's bottom, same as the settings
       // sheet (task 122) — always in reach while the card scrolls,
@@ -7155,7 +7450,15 @@ function detectMention(text: string, cursor: number): { start: number; query: st
 const noStageEvents: StageEvent[] = [];
 // The wrapper fills the stream width. Keep a bubble's intrinsic width
 // and internal layout from remeasuring older rows when a sibling changes.
-const timelineRowStyle = { contain: "layout inline-size" };
+// content-visibility lets the browser skip layout/paint for offscreen
+// rows in a long history; contain-intrinsic-size's `auto` keyword
+// remembers each row's last rendered height so scroll geometry stays
+// stable, with 80px as the pre-render estimate.
+const timelineRowStyle = {
+  contain: "layout inline-size",
+  contentVisibility: "auto",
+  containIntrinsicSize: "auto 80px",
+} as const;
 
 const TimelineRows = memo(function TimelineRows({
   messages, members, tasks, stageEvents, typing, ceoId, rowKeys, flashId,
@@ -7664,10 +7967,25 @@ export function App() {
     );
   }, []);
 
-  const closeMenu = useCallback(() => beginClose("menu", () => setMenu(null)), [beginClose]);
+  const closeMenu = useCallback(() => {
+    // Task 142: whichever way the menu closes — backdrop, item
+    // select, ESC, right-click on the backdrop — the bubble it was
+    // opened from springs back to full size with the same
+    // shrink-and-rebound character, in reverse.
+    restoreActiveMenuBubble();
+    beginClose("menu", () => setMenu(null));
+  }, [beginClose]);
   const closeViewer = useCallback(() => beginClose("viewer", () => setViewer(null)), [beginClose]);
+  // Task 140: on mobile the profile card slides back down over
+  // SHEET_SLIDE_CLOSE_MS like settings, so keep it mounted until it
+  // lands; desktop's shrink-back fits the usual CLOSE_FADE_MS.
   const closeMemberSheet = useCallback(
-    () => beginClose("member", () => setMemberSheet(null)),
+    () =>
+      beginClose(
+        "member",
+        () => setMemberSheet(null),
+        isBottomSheetViewport() ? SHEET_SLIDE_CLOSE_MS + 20 : CLOSE_FADE_MS,
+      ),
     [beginClose],
   );
   // Task 129: on mobile these two slide back down over
@@ -7891,11 +8209,37 @@ export function App() {
   const ceo = data?.members.find((m) => m.role === "ceo");
   const { rows: allMessages, keys: rowKeys, setLocal, setSendFloor } =
     useMessages(data, olderMessages, ceo?.id);
-  const visibleMessages = allMessages;
+  // Task 141: ids deleted from a bubble's menu this session. The row
+  // leaves the stream at once (optimistic) and stays out even while
+  // older history pages / retained rows still hold a copy; quote
+  // chips pointing at a deleted message drop with it. A failed
+  // delete removes the id again and the bubble comes back.
+  const [deletedMessageIds, setDeletedMessageIds] = useState<ReadonlySet<number>>(
+    () => new Set(),
+  );
+  const visibleMessages = useMemo(() => {
+    if (deletedMessageIds.size === 0) return allMessages;
+    return allMessages
+      .filter((message) => !deletedMessageIds.has(message.id))
+      .map((message) =>
+        message.replyTo && deletedMessageIds.has(message.replyTo.id)
+          ? { ...message, replyTo: null }
+          : message,
+      );
+  }, [allMessages, deletedMessageIds]);
   useLayoutEffect(() => {
     let oldest = Infinity;
     for (const message of allMessages) if (message.id > 0) oldest = Math.min(oldest, message.id);
-    if (Number.isFinite(oldest)) oldestLoadedIdRef.current = Math.min(oldest, oldestLoadedIdRef.current ?? Infinity);
+    if (Number.isFinite(oldest)) {
+      // Normally the anchor only moves down as older pages load. It
+      // rises when the retained-row cap drops the oldest rows; then
+      // re-anchor at the new oldest and re-arm hasMore so scrolling
+      // up re-fetches the dropped stretch instead of leaving a gap.
+      if (oldestLoadedIdRef.current != null && oldest > oldestLoadedIdRef.current) {
+        hasMoreOlderRef.current = true;
+      }
+      oldestLoadedIdRef.current = oldest;
+    }
     if (hasMoreOlderRef.current === null && data) hasMoreOlderRef.current = data.hasMoreMessages;
   }, [allMessages, data?.hasMoreMessages]);
   /* ---------------------------- @ mention picker ---------------------------- */
@@ -8451,6 +8795,33 @@ export function App() {
     [mention, showMenu, showMemberSheet],
   );
 
+  // Task 141: delete the one message whose bubble was right-clicked /
+  // long-pressed — never the sender's run, a multi-image batch, or
+  // the conversation around it. Optimistic: the bubble leaves at
+  // once; a server failure puts it back and says so.
+  const deleteMessage = useCallback(
+    (message: Message) => {
+      if (message.id <= 0) return;
+      setDeletedMessageIds((prev) => new Set(prev).add(message.id));
+      setQuote((current) => (current?.id === message.id ? null : current));
+      void api
+        .deleteMessage({ messageId: message.id })
+        .then(() => {
+          showToast("已删除");
+          void queryClient.invalidateQueries({ queryKey: ["state"] });
+        })
+        .catch(() => {
+          setDeletedMessageIds((prev) => {
+            const next = new Set(prev);
+            next.delete(message.id);
+            return next;
+          });
+          showToast("删除失败，请重试");
+        });
+    },
+    [queryClient, showToast],
+  );
+
   const openMessageMenu = useCallback(
     (
       e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
@@ -8543,9 +8914,21 @@ export function App() {
           onSelect: () => showPromptArchive(message.id),
         });
       }
+      // 删除 (task 141): last item, danger styling — deletes only
+      // this one message (this bubble / card / grid cell), nothing
+      // around it. Optimistic rows still sending (negative id) have
+      // no server row to delete yet.
+      if (message.id > 0) {
+        items.push({
+          label: "删除",
+          icon: <Trash2 size={16} />,
+          danger: true,
+          onSelect: () => deleteMessage(message),
+        });
+      }
       showMenu({ x: e.clientX, y: e.clientY, items });
     },
-    [focusComposer, showMenu, showViewer, showToast, showPromptArchive, queryClient],
+    [focusComposer, showMenu, showViewer, showToast, showPromptArchive, queryClient, deleteMessage],
   );
 
   const openMemberMenu = useCallback(
@@ -9247,7 +9630,7 @@ export function App() {
           key={detailTask.id}
           task={detailTask}
           members={data.members}
-          messages={allMessages}
+          messages={visibleMessages}
           onClose={() => setDetailTaskId(null)}
           onRework={startRework}
           expandOrigin={expandOrigins.task ?? null}

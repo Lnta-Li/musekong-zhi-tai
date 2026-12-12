@@ -1,7 +1,7 @@
 {
   "inputs": {
     "src/actions.ts": {
-      "bytes": 195168,
+      "bytes": 197930,
       "imports": [
         {
           "path": "../node_modules/@hatch/space-sdk/dist/index.js",
@@ -463,6 +463,42 @@
       ],
       "format": "esm"
     },
+    "../node_modules/drizzle-orm/sqlite-core/columns/all.js": {
+      "bytes": 419,
+      "imports": [
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/blob.js",
+          "kind": "import-statement",
+          "original": "./blob.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/custom.js",
+          "kind": "import-statement",
+          "original": "./custom.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/integer.js",
+          "kind": "import-statement",
+          "original": "./integer.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/numeric.js",
+          "kind": "import-statement",
+          "original": "./numeric.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/real.js",
+          "kind": "import-statement",
+          "original": "./real.js"
+        },
+        {
+          "path": "../node_modules/drizzle-orm/sqlite-core/columns/text.js",
+          "kind": "import-statement",
+          "original": "./text.js"
+        }
+      ],
+      "format": "esm"
+    },
     "../node_modules/drizzle-orm/sqlite-core/columns/real.js": {
       "bytes": 640,
       "imports": [
@@ -617,54 +653,6 @@
           "kind": "import-statement",
           "original": "./common.js"
         }
-      ],
-      "format": "esm"
-    },
-    "../node_modules/drizzle-orm/sqlite-core/columns/all.js": {
-      "bytes": 419,
-      "imports": [
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/blob.js",
-          "kind": "import-statement",
-          "original": "./blob.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/custom.js",
-          "kind": "import-statement",
-          "original": "./custom.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/integer.js",
-          "kind": "import-statement",
-          "original": "./integer.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/numeric.js",
-          "kind": "import-statement",
-          "original": "./numeric.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/real.js",
-          "kind": "import-statement",
-          "original": "./real.js"
-        },
-        {
-          "path": "../node_modules/drizzle-orm/sqlite-core/columns/text.js",
-          "kind": "import-statement",
-          "original": "./text.js"
-        }
-      ],
-      "format": "esm"
-    },
-    "../node_modules/drizzle-orm/version.js": {
-      "bytes": 150,
-      "imports": [
-      ],
-      "format": "esm"
-    },
-    "../node_modules/drizzle-orm/tracing-utils.js": {
-      "bytes": 113,
-      "imports": [
       ],
       "format": "esm"
     },
@@ -875,6 +863,18 @@
       ],
       "format": "esm"
     },
+    "../node_modules/drizzle-orm/tracing-utils.js": {
+      "bytes": 113,
+      "imports": [
+      ],
+      "format": "esm"
+    },
+    "../node_modules/drizzle-orm/version.js": {
+      "bytes": 150,
+      "imports": [
+      ],
+      "format": "esm"
+    },
     "../node_modules/zod/v4/core/versions.js": {
       "bytes": 70,
       "imports": [
@@ -1065,7 +1065,7 @@
   },
   "outputs": {
     "./actions.js": {
-      "bytes": 399316,
+      "bytes": 400859,
       "inputs": {
         "../node_modules/zod/v4/core/core.js": {
           "bytesInOutput": 1935
@@ -1176,7 +1176,7 @@
           "bytesInOutput": 110
         },
         "../node_modules/drizzle-orm/sql/functions/aggregate.js": {
-          "bytesInOutput": 117
+          "bytesInOutput": 216
         },
         "../node_modules/@hatch/space-sdk/dist/saved_product_lists.js": {
           "bytesInOutput": 2057
@@ -1236,7 +1236,7 @@
           "bytesInOutput": 873
         },
         "src/actions.ts": {
-          "bytesInOutput": 189566
+          "bytesInOutput": 191010
         }
       },
       "imports": [

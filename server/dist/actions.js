@@ -5356,6 +5356,9 @@ function desc(column) {
 }
 
 // ../node_modules/drizzle-orm/sql/functions/aggregate.js
+function count(expression) {
+  return sql`count(${expression || sql.raw("*")})`.mapWith(Number);
+}
 function max(expression) {
   return sql`max(${expression})`.mapWith(is(expression, Column) ? expression : String);
 }
@@ -6504,7 +6507,7 @@ function validateMemberImage(kind, bytes, mimeType) {
 }
 
 // src/version.ts
-var APP_VERSION = "0.2.1211-9";
+var APP_VERSION = "0.2.1212-6";
 var APP_REPO = "Lnta-Li/musekong-zhi-tai";
 var APP_VERSION_FILE = "server/src/version.ts";
 var VERSION_RE = /^(\d+)\.(\d+)\.(\d{3,4})-(\d+)$/;
@@ -7143,8 +7146,9 @@ async function runSweeps(db) {
   return sweepInFlight;
 }
 async function computeChangeStamp(db) {
-  const [msg, task, member, quota, signal, stage, esc] = await Promise.all([
+  const [msg, msgCount, task, member, quota, signal, stage, esc] = await Promise.all([
     db.select({ v: max(messages.id) }).from(messages),
+    db.select({ v: count() }).from(messages),
     db.select({ id: max(tasks.id), updated: max(tasks.updatedAt) }).from(tasks),
     db.select({ v: max(members.id) }).from(members),
     db.select({ v: max(quotas.updatedAt) }).from(quotas),
@@ -7154,6 +7158,7 @@ async function computeChangeStamp(db) {
   ]);
   return [
     msg[0]?.v ?? 0,
+    msgCount[0]?.v ?? 0,
     task[0]?.id ?? 0,
     task[0]?.updated ? task[0].updated.getTime() : 0,
     member[0]?.v ?? 0,
@@ -7870,7 +7875,6 @@ var Actions = {
         triggerAt,
         assistantNo: isHostedMember(member) ? null : args.assistantNo ?? null
       }).onConflictDoNothing();
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -7900,7 +7904,6 @@ var Actions = {
           }
         } catch {}
       }
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8777,7 +8780,9 @@ ${body}`;
         }
         await syncMemberStatus(db, task.assigneeId);
       }
-      ctx.invalidateQueries();
+      if (task.status !== nextStatus || args.note || args.boardOrder != null) {
+        ctx.invalidateQueries();
+      }
       return { ok: true };
     }
   }),
@@ -8807,6 +8812,24 @@ ${body}`;
       if (task.assigneeId != null) {
         await syncMemberStatus(db, task.assigneeId);
       }
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  deleteMessage: defineAction({
+    description: "Deletes exactly ONE group-chat message by id (task 141, the message bubble's right-click / long-press menu \u2192\u300C\u5220\u9664\u300D). Only that single row goes: neighbouring bubbles from the same sender, the other images of a multi-image send, and the rest of the conversation are untouched. Deleting a task-card message removes only the card bubble \u2014 the task itself, its status and its other messages stay. Quote links pointing at the deleted message are cleared so no dangling quote chip remains, and the stage events that hung under that bubble go with it. There is no undo.",
+    request: object({
+      messageId: number2().int().positive()
+    }),
+    response: okResponse,
+    handler: async (ctx, args) => {
+      const db = ctx.db();
+      const row = (await db.select({ id: messages.id }).from(messages).where(eq(messages.id, args.messageId)).limit(1))[0];
+      if (!row)
+        throw new Error("\u6D88\u606F\u4E0D\u5B58\u5728");
+      await db.update(messages).set({ replyToId: null }).where(eq(messages.replyToId, args.messageId));
+      await db.delete(stageEvents).where(eq(stageEvents.messageId, args.messageId));
+      await db.delete(messages).where(eq(messages.id, args.messageId));
       ctx.invalidateQueries();
       return { ok: true };
     }

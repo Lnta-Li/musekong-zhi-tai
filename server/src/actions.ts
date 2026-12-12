@@ -12,7 +12,7 @@
 // `createTask` / `memberPost` / `updateTaskProgress`.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, lt, lte, max, ne, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, getTableColumns, gt, inArray, isNotNull, lt, lte, max, ne, or, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { ASSISTANT_AVATAR_BASE64, ASSISTANT_AVATAR_MIME } from "./assistantAvatar";
 import {
@@ -944,8 +944,13 @@ async function runSweeps(db: Db): Promise<void> {
 // snapshot getState returns (see stateResponse.changeStamp). Every
 // component is a single indexed MAX aggregate; they run in parallel.
 async function computeChangeStamp(db: Db): Promise<string> {
-  const [msg, task, member, quota, signal, stage, esc] = await Promise.all([
+  const [msg, msgCount, task, member, quota, signal, stage, esc] = await Promise.all([
     db.select({ v: max(schema.messages.id) }).from(schema.messages),
+    // Message count rides along so deleting any single message (task
+    // 141) moves the stamp even when it is not the newest row — the
+    // max id alone would leave other clients showing the deleted
+    // bubble until some unrelated change landed.
+    db.select({ v: count() }).from(schema.messages),
     db.select({ id: max(schema.tasks.id), updated: max(schema.tasks.updatedAt) }).from(schema.tasks),
     db.select({ v: max(schema.members.id) }).from(schema.members),
     db.select({ v: max(schema.quotas.updatedAt) }).from(schema.quotas),
@@ -955,6 +960,7 @@ async function computeChangeStamp(db: Db): Promise<string> {
   ]);
   return [
     msg[0]?.v ?? 0,
+    msgCount[0]?.v ?? 0,
     task[0]?.id ?? 0,
     task[0]?.updated ? task[0].updated.getTime() : 0,
     member[0]?.v ?? 0,
@@ -2190,7 +2196,11 @@ triggerAt,
 assistantNo: isHostedMember(member) ? null : args.assistantNo ?? null,
 })
 .onConflictDoNothing();
-ctx.invalidateQueries();
+// No invalidateQueries: typing is a high-frequency presence ping and
+// every invalidation forces a full getState + timeline re-render on
+// the client (the send-burst cascade). The first light already rides
+// sendMessage's invalidation; later signals move the change stamp
+// (max typing id) and the client's 1.5s stamp poll picks them up.
 return { ok: true as const};
 },
 }),
@@ -2249,7 +2259,11 @@ eq(schema.typingSignals.triggerAt, msg.createdAt),
 // presence cleanup only
 }
 }
-ctx.invalidateQueries();
+// No invalidateQueries: stage events fire many times per handled
+// message and each invalidation forced a full getState + timeline
+// re-render (the send-burst cascade). The insert moves the change
+// stamp (max stage id; the terminal typing cleanup above rides the
+// same pickup), and the client's 1.5s stamp poll fetches it.
 return { ok: true as const };
 },
 }),
@@ -3519,7 +3533,15 @@ taskId: args.taskId,
 }
 await syncMemberStatus(db, task.assigneeId);
 }
+// Pure progress-percent updates skip invalidation: they fire often
+// during a task and each one forced a full getState + timeline
+// re-render. The task's updatedAt moves the change stamp, so the
+// client's 1.5s stamp poll still picks the new percent up. Status
+// transitions, notes (a real chat bubble) and board reorders keep
+// the immediate invalidation.
+if (task.status !== nextStatus || args.note || args.boardOrder != null) {
 ctx.invalidateQueries();
+}
 return { ok: true as const};
 },
 }),
@@ -3555,6 +3577,32 @@ updatedAt: now,
 if (task.assigneeId!= null) {
 await syncMemberStatus(db, task.assigneeId);
 }
+ctx.invalidateQueries();
+return { ok: true as const};
+},
+}),
+
+deleteMessage: defineAction({
+description:
+"Deletes exactly ONE group-chat message by id (task 141, the message bubble's right-click / long-press menu →「删除」). Only that single row goes: neighbouring bubbles from the same sender, the other images of a multi-image send, and the rest of the conversation are untouched. Deleting a task-card message removes only the card bubble — the task itself, its status and its other messages stay. Quote links pointing at the deleted message are cleared so no dangling quote chip remains, and the stage events that hung under that bubble go with it. There is no undo.",
+request: z.object({
+messageId: z.number().int().positive(),
+}),
+response: okResponse,
+handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+const db = ctx.db<typeof schema>();
+const row = (
+await db.select({ id: schema.messages.id }).from(schema.messages)
+.where(eq(schema.messages.id, args.messageId)).limit(1)
+)[0];
+if (!row) throw new Error("消息不存在");
+await db.update(schema.messages)
+.set({ replyToId: null })
+.where(eq(schema.messages.replyToId, args.messageId));
+await db.delete(schema.stageEvents)
+.where(eq(schema.stageEvents.messageId, args.messageId));
+await db.delete(schema.messages)
+.where(eq(schema.messages.id, args.messageId));
 ctx.invalidateQueries();
 return { ok: true as const};
 },
