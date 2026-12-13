@@ -101,6 +101,12 @@ const STATE_CACHE_KEY = "muse-console-state-v3";
 const STATE_CACHE_KEY_V2 = "muse-console-state-v2";
 type StateCacheEntry = { savedAt: number; state: State };
 let stateCacheMemo: StateCacheEntry | null | undefined;
+// 无限续聊 (task 183) is an ordinary archived setting: the server
+// holds the saved switch, every getState snapshot reports it, and
+// the settings sheet flips it only through its save button —
+// reopening the app keeps whatever was saved. Startup carries no
+// switch-related request of any kind: the first request of an
+// open is getState, exactly as before the switch existed.
 // Last good snapshot this session, outside the query lifecycle: the
 // host SDK evicts inactive+invalidated queries, so the query object
 // can be rebuilt at any remount — this survives that.
@@ -7893,6 +7899,81 @@ function RelayContextWheelPicker({
   );
 }
 
+// 续聊延迟 picker (task 183 rework, CEO 2026-12-13): the same
+// scroll wheel as 中转上下文条数 — one column of 秒， tick sound
+// included — over the setting's new 5–60 second range.
+function InfiniteChatDelayWheelPicker({
+  value,
+  onChange,
+}: {
+  value: number;
+  onChange: (secs: number) => void;
+}) {
+  return (
+    <div>
+      <div className="flex items-start justify-center">
+        <WheelColumn
+          ariaLabel="续聊延迟"
+          count={56}
+          min={5}
+          unit=" 秒"
+          value={value}
+          onPick={onChange}
+        />
+      </div>
+      <p className="mt-2 text-center text-xs" style={{ color: "var(--dim)" }} aria-live="polite">
+        当前：{value} 秒
+      </p>
+    </div>
+  );
+}
+
+/* ---------------- settings save settle guarantee ----------------
+   CEO report (2026-12-13): flipping 无限续聊 on and tapping 保存
+   left the button on 保存中… forever. The server handler itself is
+   a handful of settings-row writes and answers in milliseconds —
+   what never arrived was the CONFIRMATION: the action channel has
+   no timeout, so when the host stops confirming a write (the same
+   outcome-unknown family the send flow reconciles — the write may
+   well have landed), the save promise never settles and the button
+   spins without end. Every settings write therefore races a
+   deadline; a hang or an outcome-unknown result reconciles against
+   a fresh server snapshot — if every submitted value is already
+   the server's, the save landed and settles as success; otherwise
+   it fails with a clear message and the button re-enables. A
+   definite refusal (validation, the action's own error) still
+   surfaces immediately, unchanged. */
+const SETTINGS_SAVE_DEADLINE_MS = 12_000;
+const SETTINGS_DEADLINE_NAME = "SettingsSaveDeadline";
+
+function withSettingsDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      const err = new Error("settings save deadline exceeded");
+      err.name = SETTINGS_DEADLINE_NAME;
+      reject(err);
+    }, ms);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function isUnconfirmedSettingsSave(e: unknown): boolean {
+  if (e instanceof Error && e.name === SETTINGS_DEADLINE_NAME) return true;
+  const info = e as { code?: unknown; detail?: unknown } | null;
+  if (info?.code === "action_outcome_unknown") return true;
+  const text = `${e instanceof Error ? e.message : ""} ${typeof info?.detail === "string" ? info.detail : ""}`;
+  return /could not confirm|response validation failed/i.test(text);
+}
+
 function SettingsSheet({
   state,
   onClose,
@@ -7900,6 +7981,10 @@ function SettingsSheet({
   expandOrigin = null,
 }: {
   state: State;
+  // 无限续聊 (task 183): an ordinary archived setting — the switch
+  // and its 续聊延迟 are plain form state in this sheet and ride
+  // the save button below like everything else; the App no longer
+  // mirrors or flips the switch itself.
   onClose: () => void;
   closing?: boolean;
   expandOrigin?: ExpandOrigin | null;
@@ -7942,6 +8027,18 @@ function SettingsSheet({
   const [relayContextCount, setRelayContextCount] = useState(state.relayContextCount);
   const [autoAcceptHours, setAutoAcceptHours] = useState(state.autoAcceptHours);
   const [staleCheckSecs, setStaleCheckSecs] = useState(state.staleCheckSecs);
+  // 无限续聊开关 (task 183): an archived setting, local form state
+  // like the other switches; a pre-183 cached state has no field,
+  // which must read as off.
+  const [infiniteChatEnabled, setInfiniteChatEnabled] = useState(
+    state.infiniteChatEnabled === true,
+  );
+  // 续聊延迟 (task 183): saved setting, default 30s, clamped onto
+  // the wheel picker's 5–60 range; a pre-183 cached state has no
+  // field, which must read as the default.
+  const [infiniteChatDelaySecs, setInfiniteChatDelaySecs] = useState(() =>
+    Math.min(60, Math.max(5, Math.trunc(state.infiniteChatDelaySecs ?? 30))),
+  );
   const [error, setError] = useState("");
   const [assistantAvatarError, setAssistantAvatarError] = useState("");
   const assistantAvatarInputRef = useRef<HTMLInputElement>(null);
@@ -7981,10 +8078,31 @@ function SettingsSheet({
     queryClient.setQueryData<State>(["state"], (current) =>
       current && { ...current, showStageBar: next },
     );
-    void api
-      .updateSettings({ showStageBar: next })
+    void withSettingsDeadline(api.updateSettings({ showStageBar: next }), SETTINGS_SAVE_DEADLINE_MS)
       .then(() => queryClient.invalidateQueries({ queryKey: ["state"] }))
-      .catch((e) => {
+      .catch(async (e) => {
+        // Same settle guarantee as the sheet's save: a hang /
+        // outcome-unknown write first reconciles — if the server
+        // already carries the new value, the flip landed and only
+        // the confirmation was lost, so keep it.
+        if (isUnconfirmedSettingsSave(e)) {
+          const landed = await withSettingsDeadline(
+            fetchConsoleState(new AbortController().signal),
+            SETTINGS_SAVE_DEADLINE_MS,
+          )
+            .then((s) => s.showStageBar === next)
+            .catch(() => false);
+          if (landed) {
+            void queryClient.invalidateQueries({ queryKey: ["state"] });
+            return;
+          }
+          setShowStageBar(!next);
+          queryClient.setQueryData<State>(["state"], (current) =>
+            current && { ...current, showStageBar: !next },
+          );
+          setError("状态条开关保存未确认，已恢复为服务端状态，请重试");
+          return;
+        }
         setShowStageBar(!next);
         queryClient.setQueryData<State>(["state"], (current) =>
           current && { ...current, showStageBar: !next },
@@ -7994,17 +8112,53 @@ function SettingsSheet({
   };
 
   const save = useMutation({
-    mutationFn: async (vars: { enterToSend: boolean; syncAppTasks: boolean; showStageBar: boolean; relayContextCount: number; autoAcceptHours: number; staleCheckSecs: 10 | 30 | 60 }) =>
-      await api.updateSettings({
+    mutationFn: async (vars: { enterToSend: boolean; syncAppTasks: boolean; showStageBar: boolean; relayContextCount: number; autoAcceptHours: number; staleCheckSecs: 10 | 30 | 60; infiniteChatEnabled: boolean; infiniteChatDelaySecs: number }) => {
+      const payload = {
         discipline: discipline.trim(),
         commands,
         relayContextCount: vars.relayContextCount,
         autoAcceptHours: vars.autoAcceptHours,
         staleCheckSecs: vars.staleCheckSecs,
+        infiniteChatEnabled: vars.infiniteChatEnabled,
+        infiniteChatDelaySecs: vars.infiniteChatDelaySecs,
         enterToSend: vars.enterToSend,
         syncAppTasks: vars.syncAppTasks,
         showStageBar: vars.showStageBar,
-      }),
+      };
+      try {
+        await withSettingsDeadline(api.updateSettings(payload), SETTINGS_SAVE_DEADLINE_MS);
+        return;
+      } catch (e) {
+        // A definite refusal (validation, the action's own error)
+        // surfaces at once with its own message. Only a hang or an
+        // outcome-unknown result goes to reconciliation — the write
+        // may have landed without its confirmation ever arriving.
+        if (!isUnconfirmedSettingsSave(e)) throw e;
+      }
+      const landed = await withSettingsDeadline(
+        (async () => {
+          const [fresh, text] = await Promise.all([
+            fetchConsoleState(new AbortController().signal),
+            api.getConsoleSettings({}),
+          ]);
+          return (
+            fresh.enterToSend === vars.enterToSend &&
+            fresh.syncAppTasks === vars.syncAppTasks &&
+            fresh.showStageBar === vars.showStageBar &&
+            fresh.relayContextCount === vars.relayContextCount &&
+            fresh.autoAcceptHours === vars.autoAcceptHours &&
+            fresh.staleCheckSecs === vars.staleCheckSecs &&
+            fresh.infiniteChatEnabled === vars.infiniteChatEnabled &&
+            fresh.infiniteChatDelaySecs === vars.infiniteChatDelaySecs &&
+            text.discipline === payload.discipline &&
+            JSON.stringify(text.commands) === JSON.stringify(payload.commands)
+          );
+        })(),
+        SETTINGS_SAVE_DEADLINE_MS,
+      ).catch(() => false);
+      if (landed) return;
+      throw new Error("保存未确认：服务端未在限定时间内确认，且最新设置与本次修改不一致，请重试");
+    },
     onSuccess: (_, vars) => {
       queryClient.setQueryData<State>(["state"], (current) =>
         current && {
@@ -8015,6 +8169,8 @@ function SettingsSheet({
           relayContextCount: vars.relayContextCount,
           autoAcceptHours: vars.autoAcceptHours,
           staleCheckSecs: vars.staleCheckSecs,
+          infiniteChatEnabled: vars.infiniteChatEnabled,
+          infiniteChatDelaySecs: vars.infiniteChatDelaySecs,
         },
       );
       queryClient.invalidateQueries({ queryKey: ["state"] });
@@ -8059,6 +8215,14 @@ function SettingsSheet({
                 setError("中转纪律不能为空");
                 return;
               }
+              if (
+                !Number.isInteger(infiniteChatDelaySecs) ||
+                infiniteChatDelaySecs < 5 ||
+                infiniteChatDelaySecs > 60
+              ) {
+                setError("续聊延迟请选 5–60 秒");
+                return;
+              }
               save.mutate({
                 enterToSend,
                 syncAppTasks,
@@ -8066,6 +8230,8 @@ function SettingsSheet({
                 relayContextCount,
                 autoAcceptHours,
                 staleCheckSecs: staleCheckSecs === 10 || staleCheckSecs === 60 ? staleCheckSecs : 30,
+                infiniteChatEnabled,
+                infiniteChatDelaySecs,
               });
             }}
           >
@@ -8095,7 +8261,7 @@ function SettingsSheet({
           />
         </label>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-          打开时，回车发送、Ctrl+回车换行；关闭时，回车换行、Ctrl+回车发送。
+          开：回车发送，Ctrl+回车换行。关：回车换行，Ctrl+回车发送。
         </p>
       </div>
       <div
@@ -8118,7 +8284,7 @@ function SettingsSheet({
           />
         </label>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-          打开时，App 私聊里派的任务会同步进本群（任务卡、进度、成果）；关闭后，私聊任务不再同步，总经理也不会为私聊任务维护本应用的数据。群内的对话与任务不受影响。
+          开：App 私聊派的任务同步进群（任务卡、进度、成果）。关：私聊任务不同步。群内任务不受影响。
         </p>
       </div>
       <div
@@ -8141,8 +8307,44 @@ function SettingsSheet({
           />
         </label>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-          打开时，对话气泡下方显示处理状态条（分诊、派发、等待回复等阶段）；关闭后，气泡下面的状态条不再显示。切换后界面立即刷新生效，无需点保存、不用手动刷新页面。
+          开：气泡下方显示处理进度（分诊、派发、等待回复）。切换立即生效，无需保存。
         </p>
+      </div>
+      <div
+        className="mb-6 rounded-2xl px-3.5 py-3"
+        style={{ background: "var(--surface-2)" }}
+      >
+        <label className="flex min-h-6 cursor-pointer items-center justify-between gap-3 text-sm font-semibold">
+          无限续聊
+          <input
+            type="checkbox"
+            role="switch"
+            aria-label="无限续聊"
+            className="peer sr-only"
+            checked={infiniteChatEnabled}
+            disabled={save.isPending}
+            onChange={(e) => setInfiniteChatEnabled(e.target.checked)}
+          />
+          <span
+            aria-hidden="true"
+            className="relative h-6 w-11 shrink-0 rounded-full bg-[var(--dim)] transition-colors after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform peer-checked:bg-[var(--red)] peer-checked:after:translate-x-5 peer-focus-visible:outline peer-focus-visible:outline-offset-2"
+          />
+        </label>
+        <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+          不建议打开。开后你发一句无指向的话，全体成员会一轮接一轮续聊（@谁只续谁），持续耗额度、刷屏。成员回【不回复】、你发新消息、或你关掉开关才停；开关保存后群里会提示「无限续聊已开启」或「无限续聊已关闭」；关掉时已生成的回复照常上屏。任务消息不续聊。
+        </p>
+        <div
+          className="mt-3 pt-3"
+          style={{ borderTop: "1px solid var(--border)", opacity: infiniteChatEnabled ? 1 : 0.55 }}
+        >
+          <p className="text-sm font-semibold">续聊延迟</p>
+          <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+            成员回复后等这么久，再把新增消息送去续聊。越短刷屏越快。仅开启时生效。
+          </p>
+          <div className="mt-2">
+            <InfiniteChatDelayWheelPicker value={infiniteChatDelaySecs} onChange={setInfiniteChatDelaySecs} />
+          </div>
+        </div>
       </div>
       <div
         className="mb-6 rounded-2xl px-3.5 py-3"
@@ -8163,7 +8365,7 @@ function SettingsSheet({
           />
         </label>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-          性能检测与 debug 工具集中放在这个窗口里：打开时，聊天区右下角悬浮显示挂载次数、getState 抓取次数与耗时、变更戳轮询/变化次数与戳询问往返耗时、渲染提交次数、长任务与最近事件日志。默认关闭；开关状态会存档——打开一次以后每次进入都自动打开，关了以后保持关闭，切换立即生效、无需保存；也可以长按上方「当前版本」的版本号开关，窗口内的关闭按钮同样会同步存档。关闭后只保留整数计数，不产生额外开销。
+          开：聊天区右下角显示性能与调试数据（挂载、抓取耗时、事件日志）。切换立即存档生效，无需保存。
         </p>
       </div>
       <div
@@ -8172,8 +8374,7 @@ function SettingsSheet({
       >
         <p className="text-sm font-semibold">中转上下文条数</p>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-          派发给成员时附带的最近群消息条数，默认 20 条。条数越多，成员看到的上下文越完整；修改后点保存，下一次派发时生效。鼠标滚轮滚一格，数值只加减
-          1。
+          派发时附带最近多少条群消息。越多上下文越完整。保存后下次派发生效。
         </p>
         <div className="mt-2">
           <RelayContextWheelPicker value={relayContextCount} onChange={setRelayContextCount} />
@@ -8187,8 +8388,7 @@ function SettingsSheet({
           <Timer size={14} /> 自动验收时长
         </p>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-          任务进入「待验收」后开始计时，超过该时长仍未验收时，程序自动将其转为「已完成」。修改后对正在计时的任务立即生效（截止时间按进入待验收的时刻加当前时长计算）。设为
-          0天0小时 表示关闭自动验收。鼠标滚轮滚一格，数值只加减 1。
+          任务进「待验收」后超时未验收，自动转「已完成」；对计时中的任务立即生效。0天0小时＝关闭。
         </p>
         <div className="mt-2">
           <DurationWheelPicker totalHours={autoAcceptHours} onChange={setAutoAcceptHours} />
@@ -8202,7 +8402,7 @@ function SettingsSheet({
           <Timer size={14} /> 子进程无响应判定
         </p>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-          你在群里发出消息后，超过该时长仍没有任何处理动态、也无人回复时，看守脚本判定派生的总经理特助无声消失，并立即通知总经理本人检查处理。修改后即时生效。
+          你发消息后超过此时长无任何动态，看守判定特助无响应并通知总经理。保存后即时生效。
         </p>
         <div
           className="mt-2.5 flex rounded-full p-0.5"
@@ -8247,7 +8447,7 @@ function SettingsSheet({
           <div className="min-w-0 flex-1">
             <p className="text-sm font-semibold">总经理特助头像</p>
             <p className="mt-0.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-              所有总经理特助共用这张头像，只是名字不同。
+              所有特助共用，仅名字不同。
             </p>
           </div>
           <input
@@ -8352,6 +8552,11 @@ type PendingFile = { file: File; previewUrl: string; kind: Media["kind"] };
 // (+33%), so a send's attachments must total at most 8 MiB binary.
 // The old 30MB/file client cap let a 24.7MB zip through to a generic
 // English host error ("The app could not confirm the result...").
+// Note that error means "outcome unknown", not "too big": it also
+// fires when the host stops confirming a slow action whose rows
+// already landed (sendMessage awaits the assistant spawn) — the
+// send mutation's onError reconciles that case against the server
+// snapshot instead of reporting an attachment problem.
 const MAX_ATTACH_TOTAL_BYTES = 8 * 1024 * 1024;
 const fmtMB = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)}MB`;
 const attachTooBigMsg = (name: string, size: number) =>
@@ -9170,6 +9375,30 @@ export function App() {
     if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 1800);
   }, []);
+  // 无限续聊 (task 183) needs nothing at startup: the switch is an
+  // archived setting whose saved value simply rides every getState
+  // snapshot — no reset request at mount (-40: raced the first
+  // getState through the phone shell's request bridge and
+  // black-screened the app), none deferred either (-41), and no
+  // session claim or heartbeat (-42's model, retired when the
+  // switch became a saved preference). Startup's network shape is
+  // exactly the pre-switch one: getState first, nothing else.
+  // First-frame watchdog (v0.2.1213-41): with no data and no error
+  // the app intentionally shows only the plain window background
+  // (task 164, no loading screen) — but if the first snapshot
+  // neither lands nor fails for 20 seconds, that blank IS the
+  // failure the CEO reported (an endless dark screen with no way
+  // out). Past the deadline the blank gives way to the retry
+  // screen below, so a stuck open is always recoverable by hand.
+  const [loadStuck, setLoadStuck] = useState(false);
+  useEffect(() => {
+    if (stateData) {
+      setLoadStuck(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setLoadStuck(true), 20_000);
+    return () => window.clearTimeout(timer);
+  }, [stateData]);
   /* --------------------------- @ mention picker -------------------------- */
   const [atPopup, setAtPopup] = useState<{ start: number; query: string } | null>(null);
   const [atIndex, setAtIndex] = useState(0);
@@ -9837,6 +10066,35 @@ export function App() {
 
   /* ------------------------------- send flow ------------------------------- */
 
+  // Settles a send whose rows are confirmed on the server: the
+  // composer was already cleared optimistically at submit (task 162),
+  // so this only settles leftovers (a draft retyped to the same text,
+  // preview URLs of the sent files) and maps the optimistic rows onto
+  // their confirmed ids. Used by onSuccess directly and by the
+  // outcome-unknown reconciliation in onError below.
+  const settleConfirmedSend = (messageIds: number[], vars: SendVars, tempIds: number[]) => {
+    setDraft((d) => (d.trim() === vars.body ? "" : d));
+    setQuote(null);
+    setQuoteTask(null);
+    setAtPicks([]);
+    setAtPopup(null);
+    if (vars.files?.length) {
+      const sent = new Set(vars.files);
+      setPendings((prev) => prev.filter((p) => !sent.has(p)));
+      for (const file of sent) URL.revokeObjectURL(file.previewUrl);
+    }
+    // Re-measure rather than height:auto — a draft retyped while
+    // the send was in flight must not collapse (task 173).
+    requestAnimationFrame(() => autosizeComposer());
+    if (tempIds.length) {
+      const ids = new Map(tempIds.map((tempId, i) => [tempId, messageIds[i]]));
+      setLocal((rows) => rows.map((entry) => {
+        const confirmedId = ids.get(entry.row.id);
+        return confirmedId == null ? entry : { ...entry, confirmedId };
+      }));
+    }
+  };
+
   const send = useMutation({
     mutationFn: async (vars: SendVars) => {
       type AttachmentArg = {
@@ -9962,65 +10220,127 @@ export function App() {
             replyTo: files.length === 0 ? replyTo : null,
           });
         }
-        setSendFloor(prev.messages.reduce((max, row) => Math.max(max, row.id), 0));
+        const floor = prev.messages.reduce((max, row) => Math.max(max, row.id), 0);
+        setSendFloor(floor);
         setLocal((rows) => [...rows, ...optimistic.map((row) => ({ row }))]);
-        return { tempIds };
+        return { tempIds, floor };
       }
-      return { tempIds: [] as number[] };
+      return { tempIds: [] as number[], floor: 0 };
     },
     onSuccess: (result, vars, context) => {
-      // The composer was already cleared optimistically at submit
-      // (task 162); this only settles leftovers (a draft retyped to
-      // the same text, preview URLs of the sent files).
-      setDraft((d) => (d.trim() === vars.body ? "" : d));
-      setQuote(null);
-      setQuoteTask(null);
-      setAtPicks([]);
-      setAtPopup(null);
-      if (vars.files?.length) {
-        const sent = new Set(vars.files);
-        setPendings((prev) => prev.filter((p) => !sent.has(p)));
-        for (const file of sent) URL.revokeObjectURL(file.previewUrl);
-      }
-      // Re-measure rather than height:auto — a draft retyped while
-      // the send was in flight must not collapse (task 173).
-      requestAnimationFrame(() => autosizeComposer());
-      if (context?.tempIds.length) {
-        const ids = new Map(context.tempIds.map((tempId, i) => [tempId, result.messageIds[i]]));
-        setLocal((rows) => rows.map((entry) => {
-          const confirmedId = ids.get(entry.row.id);
-          return confirmedId == null ? entry : { ...entry, confirmedId };
-        }));
-      }
+      settleConfirmedSend(result.messageIds, vars, context?.tempIds ?? []);
     },
     onError: (e, vars, context) => {
+      const raw = e instanceof Error ? e.message : "";
+      // Outcome-unknown detection must not hinge on the friendly
+      // message wording: with readable failures the message is the
+      // "could not confirm" sentence, but the error's structured
+      // code says the same thing in every build, and a
+      // response-validation failure (handler ran, response rejected)
+      // only shows up inside the detail text.
+      const errInfo = e as { code?: unknown; detail?: unknown } | null;
+      const outcomeUnknown =
+        errInfo?.code === "action_outcome_unknown" ||
+        /could not confirm|response validation failed/i.test(
+          `${raw} ${typeof errInfo?.detail === "string" ? errInfo.detail : ""}`,
+        );
       // Restore the optimistically cleared composer for retry: draft,
       // staged attachments (preview URLs were never revoked), quote
       // and @ picks — unless the CEO already staged something new
       // while the send was in flight, which is never overwritten.
-      setDraft((d) => (d.trim() ? d : vars.body));
-      if (vars.files?.length) {
-        const restored = vars.files;
-        setPendings((prev) => [...restored, ...prev].slice(0, 9));
+      const restoreForRetry = (message: string) => {
+        setDraft((d) => (d.trim() ? d : vars.body));
+        if (vars.files?.length) {
+          const restored = vars.files;
+          setPendings((prev) => [...restored, ...prev].slice(0, 9));
+        }
+        if (vars.quoteSnapshot) {
+          setQuote((q) => q ?? vars.quoteSnapshot ?? null);
+        }
+        if (vars.reworkTask) {
+          setQuoteTask((t) => t ?? vars.reworkTask ?? null);
+        }
+        if (vars.atPicks?.length) {
+          const picks = vars.atPicks;
+          setAtPicks((prev) => (prev.length > 0 ? prev : picks));
+        }
+        setLocal((rows) => rows.filter(({ row }) => !context?.tempIds.includes(row.id)));
+        // The restored draft gets its multi-line height back.
+        requestAnimationFrame(() => autosizeComposer());
+        setSendError(message);
+      };
+      // "Could not confirm the result" (the host's outcome-unknown)
+      // is NOT an attachment-size failure: sendMessage stores its
+      // rows BEFORE the slow assistant spawn it then awaits, so when
+      // the host gives up confirming, the message has usually landed
+      // already. The old mapping cried 「附件太大了」 at a plain text
+      // send whose bubble was already in the stream, and restoring
+      // the draft invited a duplicate send. Reconcile against the
+      // server snapshot instead: if the rows this send created are
+      // there, settle exactly like a success (composer stays
+      // cleared, no banner, exactly one copy); only a send that
+      // truly never landed restores the composer, under honest
+      // "unconfirmed" wording.
+      if (outcomeUnknown && context?.tempIds.length && ceo) {
+        const floor = context.floor;
+        const ceoId = ceo.id;
+        const expected: { body?: string; mediaName?: string }[] = [
+          ...(vars.files ?? []).map((p) => ({ mediaName: p.file.name })),
+          ...(vars.body ? [{ body: vars.body }] : []),
+        ];
+        const findDeliveredIds = (): number[] | null => {
+          const snapshot = queryClient.getQueryData<State>(["state"]);
+          if (!snapshot) return null;
+          const candidates = snapshot.messages
+            .filter((m) => m.senderId === ceoId && m.id > floor)
+            .sort((a, b) => a.id - b.id);
+          const used = new Set<number>();
+          const ids: number[] = [];
+          for (const want of expected) {
+            const hit = candidates.find(
+              (m) =>
+                !used.has(m.id) &&
+                (want.body != null
+                  ? m.body === want.body && !m.media
+                  : (m.media?.name ?? "") === want.mediaName),
+            );
+            if (!hit) return null;
+            used.add(hit.id);
+            ids.push(hit.id);
+          }
+          return ids;
+        };
+        void (async () => {
+          for (let attempt = 0; attempt < 6; attempt++) {
+            if (attempt > 0) {
+              await queryClient.invalidateQueries({ queryKey: ["state"] });
+              await new Promise((r) => setTimeout(r, 600));
+            }
+            const ids = findDeliveredIds();
+            if (ids) {
+              setSendError("");
+              settleConfirmedSend(ids, vars, context.tempIds);
+              return;
+            }
+          }
+          restoreForRetry(
+            "发送结果未能确认：这条消息可能已经发出去了。先看一眼上面有没有这条，有就不用重发；没有再重试。输入框里的内容已保留。",
+          );
+        })();
+        return;
       }
-      if (vars.quoteSnapshot) {
-        setQuote((q) => q ?? vars.quoteSnapshot ?? null);
-      }
-      if (vars.reworkTask) {
-        setQuoteTask((t) => t ?? vars.reworkTask ?? null);
-      }
-      if (vars.atPicks?.length) {
-        const picks = vars.atPicks;
-        setAtPicks((prev) => (prev.length > 0 ? prev : picks));
-      }
-      setLocal((rows) => rows.filter(({ row }) => !context?.tempIds.includes(row.id)));
-      // The restored draft gets its multi-line height back.
-      requestAnimationFrame(() => autosizeComposer());
-      const raw = e instanceof Error ? e.message : "";
-      setSendError(
-        /exceeds 12 MiB|could not confirm/i.test(raw)
-          ? "附件太大了：单次发送所有附件合计不能超过 8MB。请压缩或拆分后再发；输入框里的文字还在，可以先单独发送。"
-          : raw || "发送失败，请重试（文字和附件都还在输入框里）",
+      // Genuine failures. The attachment copy is earned only by an
+      // actual attachment rejection — the server's own size error,
+      // or the host's request-size error on a send that carried
+      // files. A text-only send never reports an attachment problem.
+      restoreForRetry(
+        raw.includes("附件太大了")
+          ? raw
+          : /exceeds 12 MiB/i.test(raw) && vars.files?.length
+            ? "附件太大了：单次发送所有附件合计不能超过 8MB。请压缩或拆分后再发；输入框里的文字还在，可以先单独发送。"
+            : outcomeUnknown
+              ? "发送结果未能确认：这条消息可能已经发出去了。先看一眼上面有没有这条，有就不用重发；没有再重试。输入框里的内容已保留。"
+              : raw || "发送失败，请重试（文字和附件都还在输入框里）",
       );
     },
     onSettled: () => {
@@ -10590,7 +10910,7 @@ export function App() {
   // cache on the first frame; on a cold open with no seed yet, only
   // the plain window background shows until the first snapshot lands
   // and the chat appears directly — no waiting interface in between.
-  if (!data && !state.isError) {
+  if (!data && !state.isError && !loadStuck) {
     return <div className="h-dvh" style={{ background: "var(--window-bg)" }} aria-hidden="true" />;
   }
   // The error screen shows only when there is no data to display. A
@@ -10606,7 +10926,7 @@ export function App() {
       <div className="flex h-dvh flex-col items-center justify-center gap-3 px-6 text-center" style={{ background: "var(--bg)" }}>
         <p className="text-base font-medium">群聊加载失败</p>
         <p className="text-sm" style={{ color: "var(--dim)" }}>
-          {state.error instanceof Error ? state.error.message : "网络异常"}
+          {state.error instanceof Error ? state.error.message : loadStuck ? "加载超时，请重试" : "网络异常"}
         </p>
         <button
           type="button"

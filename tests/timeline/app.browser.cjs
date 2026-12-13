@@ -24,7 +24,8 @@ const snapshot = (heavy = 0) => ({
   messages: Array.from({ length: 50 }, (_, index) => message(index + 51, heavy)),
   hasMoreMessages: false, tasks: [], commands: [], discipline: '', enterToSend: false,
   syncAppTasks: false, showStageBar: true, relayContextCount: 20, autoAcceptHours: 24,
-  staleCheckSecs: 30, typingSignals: [], stageEvents: [], assistantAvatarUrl: null, escalations: [],
+  staleCheckSecs: 30, infiniteChatDelaySecs: 30, infiniteChatEnabled: false, infiniteChatSessionId: 0,
+  typingSignals: [], stageEvents: [], assistantAvatarUrl: null, escalations: [],
 });
 const stage = (id, name) => ({
   id, stage: name, messageId: 100, assistantNo: 1, detail: name === 'relay' ? '' : '阶段说明',
@@ -52,6 +53,7 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
     const page = await browser.newPage({ viewport: { width: 1150, height: 820 } });
     let stamp = 1;
     const calls = {};
+    const settingsArgs = [];
     let stateBytes = 0;
     const requestTimes = [];
     page.on('pageerror', error => { errors.push(error.message); console.error(error.message); });
@@ -116,6 +118,8 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
         calls[action] = (calls[action] || 0) + 1;
         requestTimes.push({ action, time: Date.now() });
         let data;
+        let outcomeUnknown = false;
+        let holdSettingsResponse = false;
         if (action === 'getState') {
           // Mutable on purpose: a test can raise this after the
           // first load (e.g. before a reload) to hold the snapshot
@@ -124,7 +128,36 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
           data = { ...state, changeStamp: String(stamp) };
         }
         if (action === 'getChangeStamp') data = { stamp: String(stamp) };
-        if (action === 'getConsoleSettings') data = { discipline: state.discipline, commands: state.commands };
+        if (action === 'getConsoleSettings') data = { discipline: state.discipline || '测试纪律', commands: state.commands };
+        if (action === 'updateSettings') {
+          settingsArgs.push(args);
+          // Settle-guarantee scenarios (2026-12-13): 'late-applied'
+          // lands the write but holds the confirmation past the
+          // client's save deadline (the save must reconcile and
+          // settle as success); 'late-dropped' never lands it and
+          // also holds the confirmation (the save must settle as a
+          // clear failure). Both hold for 30s — past the deadline,
+          // well inside the test's own waits.
+          if (options.settingsSaveMode === 'late-applied' || options.settingsSaveMode === 'late-dropped') {
+            holdSettingsResponse = true;
+          }
+          if (options.settingsSaveMode !== 'late-dropped') {
+            let next = { ...state };
+            if (args.infiniteChatDelaySecs != null) next = { ...next, infiniteChatDelaySecs: args.infiniteChatDelaySecs };
+            if (args.infiniteChatEnabled != null && args.infiniteChatEnabled !== state.infiniteChatEnabled) {
+              next = { ...next, infiniteChatEnabled: args.infiniteChatEnabled, infiniteChatSessionId: (state.infiniteChatSessionId || 0) + 1 };
+              // Mirror the server: a real on→off save posts the
+              // 「无限续聊已关闭」 system notice into the group.
+              if (!args.infiniteChatEnabled) {
+                const noticeId = Math.max(...next.messages.map(row => row.id)) + 1;
+                next = { ...next, messages: [...next.messages, { ...message(noticeId), senderId: null, kind: 'system', body: '无限续聊已关闭' }] };
+              }
+              stamp++;
+            }
+            state = next;
+          }
+          data = { ok: true };
+        }
         if (action === 'getMessagesBefore') {
           await wait(options.historyDelay ?? 500);
           data = { messages: (options.history ?? []).filter(row => row.id < args.beforeId).slice(-50), hasMore: false };
@@ -138,6 +171,18 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
           };
         }
         if (action === 'checkForUpdate') data = { hasUpdate: true, remoteVersion: '0.99.1211-2' };
+        if (action === 'setInfiniteChat') {
+          // Mirror the server: asking for the state it is already
+          // in is a no-op (no session bump, no stamp move). There
+          // is no app-open reset call at all — off is the code
+          // default, and the fixture's call counts assert startup
+          // never calls this.
+          if (state.infiniteChatEnabled !== args.enabled) {
+            state = { ...state, infiniteChatEnabled: args.enabled, infiniteChatSessionId: (state.infiniteChatSessionId || 0) + 1 };
+            stamp++;
+          }
+          data = { enabled: args.enabled, sessionId: state.infiniteChatSessionId || 0, delaySecs: state.infiniteChatDelaySecs ?? 30 };
+        }
         if (action === 'sendMessage') {
           await wait(200);
           const row = { ...message(101), senderId: 1, body: args.body };
@@ -145,8 +190,21 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
           stamp++;
           if (options.sendGate) await options.sendGate;
           else await wait(200);
-          data = { messageIds: [101] };
+          // Outcome-unknown simulation: the row above HAS landed
+          // (state carries it, the stamp moved), but the response is
+          // the host's action_outcome_unknown error — what a phone
+          // sees when sendMessage's slow assistant spawn outlasts
+          // the host's confirmation window.
+          if (options.sendOutcomeUnknown) outcomeUnknown = true;
+          else data = { messageIds: [101] };
         }
+        if (outcomeUnknown) {
+          return route.fulfill({
+            status: 500, contentType: 'application/json',
+            body: JSON.stringify({ code: 'action_outcome_unknown', error: 'simulated lost confirmation' }),
+          });
+        }
+        if (holdSettingsResponse) await wait(30_000);
         const body = JSON.stringify({ data: data ?? null });
         if (action === 'getState') stateBytes += Buffer.byteLength(body);
         return route.fulfill({ contentType: 'application/json', body });
@@ -169,7 +227,7 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
     assert.ok(appFrame, 'console frame mounted');
     await appFrame.waitForFunction(() => window.initial.length === 8);
     return {
-      page: appFrame, hostPage: page, calls, requestTimes, get stateBytes() { return stateBytes; },
+      page: appFrame, hostPage: page, calls, requestTimes, settingsArgs, get stateBytes() { return stateBytes; },
       async push(patch) {
         state = { ...state, ...patch };
         stamp++;
@@ -783,8 +841,104 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
     await app.page.getByText('当前版本', { exact: true }).waitFor();
     await app.page.getByText(/发现新版本 v0\.99\.1211-2/).waitFor();
     await app.page.getByRole('button', { name: /更新到新版本/ }).waitFor();
+    // Task 183 (archived-switch rework): 无限续聊 is an ordinary
+    // saved setting. The switch reads the saved value (fixture:
+    // off); flipping it fires NO request — only the sheet's 保存
+    // button writes it (updateSettings), and the floating stop
+    // button no longer exists. The 续聊延迟 is a wheel picker over
+    // 5–60 秒， usable whether the switch is on or off.
+    const infiniteSwitch = app.page.getByRole('switch', { name: '无限续聊' });
+    await infiniteSwitch.waitFor();
+    check(!(await infiniteSwitch.isChecked()), '无限续聊 reads the saved value (off) on open');
+    check(!app.calls.setInfiniteChat && !app.calls.updateSettings,
+      'no switch-related request at startup or on opening settings');
+    check(app.requestTimes[0]?.action === 'getState',
+      'the first startup request is getState');
+    check(await app.page.getByText(/不建议打开/).count() >= 1,
+      '无限续聊说明写明不建议打开及原因');
+    const delayWheel = app.page.getByRole('listbox', { name: '续聊延迟' });
+    await delayWheel.waitFor();
+    check(await delayWheel.getByRole('option', { name: '5 秒', exact: true }).count() === 1,
+      '续聊延迟 wheel starts at 5 seconds');
+    check(await delayWheel.getByRole('option', { name: '60 秒', exact: true }).count() === 1,
+      '续聊延迟 wheel ends at 60 seconds');
+    check(await delayWheel.getByRole('option', { name: '4 秒', exact: true }).count() === 0 &&
+      await delayWheel.getByRole('option', { name: '61 秒', exact: true }).count() === 0,
+      '续聊延迟 wheel has nothing outside 5–60');
+    check(await delayWheel.getByRole('option', { name: '30 秒', exact: true }).getAttribute('aria-selected') === 'true',
+      '续聊延迟 wheel starts on the saved 30 seconds');
+    await delayWheel.getByRole('option', { name: '45 秒', exact: true }).click();
+    await app.page.getByText('当前：45 秒').waitFor();
+    check(true, '续聊延迟 wheel picks 45 seconds while the switch is off');
+    // Flip the switch on: pure form state until 保存 is tapped.
+    await app.page.locator('label').filter({ has: infiniteSwitch }).click();
+    check(await infiniteSwitch.isChecked(), '无限续聊 switch flips locally');
+    check(!app.calls.updateSettings && !app.calls.setInfiniteChat,
+      'flipping the switch fires no request before save');
+    await app.page.getByRole('button', { name: '保存设置' }).click();
+    await app.page.waitForFunction(() => !document.querySelector('[role="dialog"]'));
+    check(app.settingsArgs.at(-1)?.infiniteChatEnabled === true &&
+      app.settingsArgs.at(-1)?.infiniteChatDelaySecs === 45,
+      'save writes the switch and the wheel delay together');
+    check(await app.page.getByRole('button', { name: '停止无限续聊' }).count() === 0,
+      'no floating stop button exists even with the switch on');
+    // Reopen settings: the switch and wheel show the SAVED values
+    // (a reopen keeps the archived setting, nothing resets).
+    await app.page.getByRole('button', { name: '设置', exact: true }).click();
+    await infiniteSwitch.waitFor();
+    check(await infiniteSwitch.isChecked(), 'reopened settings keep the saved switch on');
+    check(await app.page.getByRole('listbox', { name: '续聊延迟' })
+      .getByRole('option', { name: '45 秒', exact: true }).getAttribute('aria-selected') === 'true',
+      'reopened settings keep the saved delay');
+    // Turn it off and save: the stop path — the server notice
+    // 「无限续聊已关闭」 lands in the group stream.
+    await app.page.locator('label').filter({ has: infiniteSwitch }).click();
+    await app.page.getByRole('button', { name: '保存设置' }).click();
+    await app.page.getByText('无限续聊已关闭').waitFor();
+    check(app.settingsArgs.at(-1)?.infiniteChatEnabled === false,
+      'off save writes the switch off');
+    check(true, 'off save lands the 无限续聊已关闭 notice in the group');
     console.log({ rowCounts, latestGap: (await metrics(app.page)).gap });
     await app.page.close();
+
+    // Settings save settle guarantee (CEO report 2026-12-13: the
+    // save button spun on 保存中… forever after flipping 无限续聊
+    // on). When the host stops confirming the write, the save must
+    // still settle inside its deadline: as success when the write
+    // actually landed (only the confirmation was lost), as a clear
+    // error when it did not — never as an endless spinner.
+    {
+      const lateApplied = await open(snapshot(), { settingsSaveMode: 'late-applied' });
+      await lateApplied.page.getByRole('button', { name: '设置', exact: true }).click();
+      const appliedSwitch = lateApplied.page.getByRole('switch', { name: '无限续聊' });
+      await appliedSwitch.waitFor();
+      await lateApplied.page.locator('label').filter({ has: appliedSwitch }).click();
+      check(await appliedSwitch.isChecked(), 'late-applied: switch flips locally before save');
+      const appliedAt = Date.now();
+      await lateApplied.page.getByRole('button', { name: '保存设置' }).click();
+      await lateApplied.page.waitForFunction(() => !document.querySelector('[role="dialog"]'), null, { timeout: 30_000 });
+      check(Date.now() - appliedAt < 29_000,
+        'late-applied: save settles as success via reconciliation before the lost confirmation returns');
+      check(lateApplied.settingsArgs.at(-1)?.infiniteChatEnabled === true,
+        'late-applied: the settings write itself was sent');
+      await lateApplied.page.close();
+
+      const lateDropped = await open(snapshot(), { settingsSaveMode: 'late-dropped' });
+      await lateDropped.page.getByRole('button', { name: '设置', exact: true }).click();
+      const droppedSwitch = lateDropped.page.getByRole('switch', { name: '无限续聊' });
+      await droppedSwitch.waitFor();
+      await lateDropped.page.locator('label').filter({ has: droppedSwitch }).click();
+      const droppedAt = Date.now();
+      await lateDropped.page.getByRole('button', { name: '保存设置' }).click();
+      await lateDropped.page.getByText(/保存未确认/).waitFor({ timeout: 30_000 });
+      check(Date.now() - droppedAt < 29_000,
+        'late-dropped: save settles as a clear failure before the lost confirmation returns');
+      check(await lateDropped.page.getByRole('button', { name: '保存设置' }).isEnabled(),
+        'late-dropped: the save button re-enables after the failed save');
+      check(await lateDropped.page.locator('[role="dialog"]').count() === 1,
+        'late-dropped: the settings sheet stays open for a retry');
+      await lateDropped.page.close();
+    }
 
     if (!compareOnly) {
       const withQuote = snapshot();
@@ -865,6 +1019,33 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
       await app.page.locator('[data-message-id="101"]').waitFor();
       check(await original.evaluate(el => el.isConnected && el.dataset.messageId === '101'),
         'optimistic and confirmed DOM row have the same identity');
+      await app.page.close();
+
+      // Regression (CEO 2026-12-13): a plain text send whose host
+      // confirmation is lost (action_outcome_unknown) while the row
+      // lands server-side must NOT cry 「附件太大了」, must NOT put
+      // the text back into the composer, and must show exactly one
+      // copy of the message. The old onError mapped every
+      // "could not confirm" to the attachment-size copy and restored
+      // the draft, so a delivered text send looked like a failed
+      // oversized-attachment send.
+      app = await open(snapshot(), { sendOutcomeUnknown: true });
+      const unknownEditor = app.page.locator('#composer');
+      await unknownEditor.fill('纯文字确认回归');
+      await unknownEditor.press('Control+Enter');
+      await app.page.locator('[data-message-id="101"]').waitFor();
+      // Give the reconciliation its full window (it polls the state
+      // cache for the landed rows before it would restore anything).
+      await app.page.waitForTimeout(4000);
+      check(app.calls.sendMessage === 1, 'outcome-unknown send was issued exactly once');
+      check((await unknownEditor.inputValue()) === '',
+        'delivered text send leaves the composer empty (no restored draft)');
+      check(await app.page.getByText(/附件太大了/).count() === 0,
+        'no attachment-too-big banner for a text-only send');
+      check(await app.page.getByText(/发送结果未能确认/).count() === 0,
+        'no unconfirmed banner once the landed rows reconcile');
+      check(await app.page.locator('[data-message-id="101"]').count() === 1,
+        'the message appears exactly once after reconciliation');
       await app.page.close();
 
       // Task 173: typing in a multi-line composer must not bounce the

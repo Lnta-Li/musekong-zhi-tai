@@ -134,7 +134,7 @@ token: '', name: '口令' + i, kind: 'chat', description: '说明'.repeat(40),
 })),
 discipline: '中转纪律条文。'.repeat(900), // ~7.2KB standing text in every snapshot
 enterToSend: false, syncAppTasks: false, showStageBar: true,
-relayContextCount: 20, autoAcceptHours: 24, staleCheckSecs: 30,
+relayContextCount: 20, autoAcceptHours: 24, staleCheckSecs: 30, infiniteChatDelaySecs: 30, infiniteChatEnabled: false, infiniteChatSessionId: 0,
 typingSignals: [], stageEvents, assistantAvatarUrl: signed('avatar', 'assistant'),
 assistantAvatarBlobKey: 'assistant', escalations: [],
 };

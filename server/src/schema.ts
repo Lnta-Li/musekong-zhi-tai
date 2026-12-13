@@ -249,6 +249,15 @@ export const typingSignals = sqliteTable(
     memberId: integer("member_id")
       .notNull()
       .references(() => members.id),
+    // The CEO message whose handling lit this signal, when the caller
+    // knows it (migration 0036): relay subprocesses pass it on every
+    // typingSignal so reportStage's terminal cleanup can extinguish
+    // ALL signals a message derived — a member whose reply was
+    // discarded, who answered 【不回复】, or whose subprocess died
+    // must not keep "typing" until the 10-minute cap. Null on signals
+    // lit before the linkage existed (sendMessage's own inserts and
+    // the terminal cleanup still find those by exact triggerAt).
+    messageId: integer("message_id"),
     // Set when the signal stands for an on-duty assistant (memberId is
     // then the GM's): the indicator renders as that numbered assistant.
     assistantNo: integer("assistant_no"),

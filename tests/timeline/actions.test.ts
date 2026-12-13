@@ -486,3 +486,327 @@ test("change stamp moves for member edits, settings, escalation resolution and m
     memory.close();
   }
 });
+
+test("infinite chat archived switch, incremental relay fetch and delay setting (task 183)", async () => {
+  const memory = new Database(":memory:");
+  try {
+    const migrations = new URL("../../drizzle/", import.meta.url);
+    for (const name of readdirSync(migrations).filter((file) => file.endsWith(".sql")).sort()) {
+      memory.exec(await Bun.file(new URL(name, migrations)).text());
+    }
+    const db = drizzle(memory, { schema });
+    await db.insert(schema.members).values([
+      { id: 1, role: "ceo", name: "用户" },
+      { id: 2, role: "gm", name: "总经理" },
+      { id: 3, role: "tool", name: "成员" },
+    ]);
+    const prompts: string[] = [];
+    const ctx = {
+      db: () => db,
+      blobs: { getUrl: async () => "http://muse.test/asset" },
+      agent: {
+        spawnTask: async (prompt: string) => {
+          prompts.push(prompt);
+          return { ok: true };
+        },
+      },
+    } as unknown as Ctx;
+
+    const closedNotices = async () =>
+      (await db.select().from(schema.messages))
+        .filter((m) => m.kind === "system" && m.body === "无限续聊已关闭");
+    const openedNotices = async () =>
+      (await db.select().from(schema.messages))
+        .filter((m) => m.kind === "system" && m.body === "无限续聊已开启");
+
+    // Defaults (never saved): switch off, session 0, delay 30 —
+    // and asking for the state it is already in (enabled=false
+    // while off) is a no-op that writes no new session and posts
+    // no notice.
+    expect(await Actions.getInfiniteChatState.handler(ctx, {}))
+      .toEqual({ enabled: false, sessionId: 0, delaySecs: 30 });
+    expect(await Actions.setInfiniteChat.handler(ctx, { enabled: false }))
+      .toEqual({ enabled: false, sessionId: 0, delaySecs: 30 });
+    expect((await closedNotices()).length).toBe(0);
+    expect((await openedNotices()).length).toBe(0);
+
+    // Turning on starts a session and posts the 「无限续聊已开启」
+    // system notice (task 184 — it used to post only the off one);
+    // re-affirming on posts no second notice; re-affirming on keeps it (running
+    // loops must not be killed); the delay is a saved setting that
+    // reads back through state and the switch state alike.
+    const on = await Actions.setInfiniteChat.handler(ctx, { enabled: true });
+    expect(on).toEqual({ enabled: true, sessionId: 1, delaySecs: 30 });
+    expect((await openedNotices()).length).toBe(1);
+    expect(await Actions.setInfiniteChat.handler(ctx, { enabled: true })).toEqual(on);
+    expect((await openedNotices()).length).toBe(1);
+    await Actions.updateSettings.handler(ctx, { infiniteChatDelaySecs: 45 });
+    expect(await Actions.getInfiniteChatState.handler(ctx, {}))
+      .toEqual({ enabled: true, sessionId: 1, delaySecs: 45 });
+    const state = await Actions.getState.handler(ctx, { compact: true });
+    expect(state.infiniteChatEnabled).toBe(true);
+    expect(state.infiniteChatSessionId).toBe(1);
+    expect(state.infiniteChatDelaySecs).toBe(45);
+
+    // First relay fetch: recent window + cursor at the newest row.
+    const first = await db.insert(schema.messages).values([
+      { senderId: 1, kind: "chat", body: "第一句" },
+      { senderId: 3, kind: "chat", body: "成员第一轮回复" },
+    ]).returning({ id: schema.messages.id });
+    const pack1 = await Actions.getRelayPackage.handler(ctx, { memberId: 3 });
+    expect(pack1.context).toContain("无限续聊已开启");
+    expect(pack1.context).toContain("第一句");
+    expect(pack1.context).toContain("成员第一轮回复");
+    expect(pack1.lastMessageId).toBe(first[1]!.id);
+    expect(pack1.newMessageCount).toBe(3);
+    expect(pack1.infiniteChat).toEqual({ enabled: true, sessionId: 1, delaySecs: 45 });
+
+    // Continuation fetch: ONLY messages after the cursor, headed by
+    // the 新增说明 — the already-relayed round never comes back.
+    await db.insert(schema.messages).values([
+      { senderId: 2, kind: "chat", body: "总经理的新话" },
+      { senderId: 3, kind: "assignment", body: "" },
+    ]);
+    const pack2 = await Actions.getRelayPackage.handler(ctx, {
+      memberId: 3, sinceMessageId: pack1.lastMessageId,
+    });
+    expect(pack2.context).toContain("上一次抓取的最后一条消息");
+    expect(pack2.context).toContain("总经理的新话");
+    expect(pack2.context).not.toContain("第一句");
+    expect(pack2.context).not.toContain("成员第一轮回复");
+    expect(pack2.newMessageCount).toBe(1);
+    expect(pack2.lastMessageId).toBeGreaterThan(pack1.lastMessageId);
+
+    // Nothing new: empty incremental pack, cursor still advances.
+    const pack3 = await Actions.getRelayPackage.handler(ctx, {
+      memberId: 3, sinceMessageId: pack2.lastMessageId,
+    });
+    expect(pack3.newMessageCount).toBe(0);
+    expect(pack3.context).toContain("暂无新增消息");
+
+    // While on, a CEO chat message's context package carries the
+    // loop protocol with this session and delay.
+    await Actions.sendMessage.handler(ctx, { body: "大家聊聊" });
+    expect(prompts.at(-1)).toContain("【无限续聊已开启】");
+    expect(prompts.at(-1)).toContain("sessionId=1");
+    expect(prompts.at(-1)).toContain("续聊延迟=45 秒");
+    expect(prompts.at(-1)).toContain("sinceMessageId");
+
+    // Stop: session bumps so loops from session 1 see the change,
+    // the 「无限续聊已关闭」 system notice lands in the group, and
+    // the next CEO message's package carries no loop protocol.
+    expect(await Actions.setInfiniteChat.handler(ctx, { enabled: false }))
+      .toEqual({ enabled: false, sessionId: 2, delaySecs: 45 });
+    expect((await closedNotices()).length).toBe(1);
+    await Actions.sendMessage.handler(ctx, { body: "再聊一句" });
+    expect(prompts.at(-1)).not.toContain("【无限续聊已开启】");
+
+    // Archived switch (CEO 2026-12-13 follow-up): the saved value
+    // IS the state. Plain reads — a reopen's getState, stamp
+    // polls — never resolve it off, and no session claim or
+    // heartbeat exists to keep it alive: on stays on.
+    expect(await Actions.setInfiniteChat.handler(ctx, { enabled: true }))
+      .toEqual({ enabled: true, sessionId: 3, delaySecs: 45 });
+    const reopened = await Actions.getState.handler(ctx, { compact: true });
+    expect(reopened.infiniteChatEnabled).toBe(true);
+    expect(reopened.infiniteChatSessionId).toBe(3);
+    await Actions.getChangeStamp.handler(ctx, {});
+    expect(await Actions.getInfiniteChatState.handler(ctx, {}))
+      .toEqual({ enabled: true, sessionId: 3, delaySecs: 45 });
+
+    // The settings save path flips the same switch: saving off
+    // is the stop (session bump + notice); saving the state it
+    // is already in is a no-op (no bump, no second notice).
+    await Actions.updateSettings.handler(ctx, { infiniteChatEnabled: false });
+    expect(await Actions.getInfiniteChatState.handler(ctx, {}))
+      .toEqual({ enabled: false, sessionId: 4, delaySecs: 45 });
+    expect((await closedNotices()).length).toBe(2);
+    await Actions.updateSettings.handler(ctx, { infiniteChatEnabled: false });
+    expect(await Actions.getInfiniteChatState.handler(ctx, {}))
+      .toEqual({ enabled: false, sessionId: 4, delaySecs: 45 });
+    expect((await closedNotices()).length).toBe(2);
+    await Actions.updateSettings.handler(ctx, { infiniteChatEnabled: true });
+    expect(await Actions.getInfiniteChatState.handler(ctx, {}))
+      .toEqual({ enabled: true, sessionId: 5, delaySecs: 45 });
+    // Three real off→on flips above (sessions 1, 3, 5), three notices.
+    expect((await openedNotices()).length).toBe(3);
+
+    // Delay clamp: a value stored outside the picker's 5–60
+    // range (older builds allowed 0–3600) reads back clamped
+    // onto the wheel, never off it.
+    await Actions.updateSettings.handler(ctx, { infiniteChatDelaySecs: 120 });
+    expect((await Actions.getInfiniteChatState.handler(ctx, {})).delaySecs).toBe(60);
+    await Actions.updateSettings.handler(ctx, { infiniteChatDelaySecs: 2 });
+    expect((await Actions.getInfiniteChatState.handler(ctx, {})).delaySecs).toBe(5);
+  } finally {
+    memory.close();
+  }
+});
+
+test("first-round replies post after a stop; terminal stage clears every derived typing signal (task 185)", async () => {
+  const memory = new Database(":memory:");
+  try {
+    const migrations = new URL("../../drizzle/", import.meta.url);
+    for (const name of readdirSync(migrations).filter((file) => file.endsWith(".sql")).sort()) {
+      memory.exec(await Bun.file(new URL(name, migrations)).text());
+    }
+    const db = drizzle(memory, { schema });
+    await db.insert(schema.members).values([
+      { id: 1, role: "ceo", name: "用户" },
+      { id: 2, role: "gm", name: "总经理" },
+      { id: 3, role: "tool", name: "成员甲" },
+      { id: 4, role: "tool", name: "成员乙" },
+    ]);
+    const prompts: string[] = [];
+    const ctx = {
+      db: () => db,
+      blobs: { getUrl: async () => "http://muse.test/asset" },
+      agent: {
+        spawnTask: async (prompt: string) => {
+          prompts.push(prompt);
+          return { ok: true };
+        },
+      },
+    } as unknown as Ctx;
+
+    // Switch on, CEO sends an undirected chat line: the
+    // assistant's package carries the loop protocol with the
+    // current stop semantics — a stop blocks only the next round;
+    // replies already generated post as usual, in any round.
+    await Actions.setInfiniteChat.handler(ctx, { enabled: true });
+    const [messageId] = (await Actions.sendMessage.handler(ctx, { body: "大家随便聊聊" })).messageIds;
+    const prompt = prompts.at(-1)!;
+    expect(prompt).toContain("【无限续聊已开启】");
+    expect(prompt).toContain("停止只拦下一轮、不拦已生成的回复");
+    expect(prompt).toContain("照常 memberpost 进群");
+    expect(prompt).toContain("无限续聊已关闭");
+    expect(prompt).not.toContain("悬浮停止按钮");
+    expect(prompt).not.toContain("重新打开应用");
+
+    // Relay subprocesses light both members' typing, linked to the
+    // triggering message (the protocol's messageId requirement).
+    const nowIso = new Date().toISOString();
+    await Actions.typingSignal.handler(ctx, { memberId: 3, triggerAt: nowIso, messageId: messageId! });
+    await Actions.typingSignal.handler(ctx, { memberId: 4, triggerAt: nowIso, messageId: messageId! });
+    const lit = await Actions.getState.handler(ctx, { compact: true });
+    expect(lit.typingSignals.some((s) => s.memberId === 3)).toBe(true);
+    expect(lit.typingSignals.some((s) => s.memberId === 4)).toBe(true);
+
+    // Mid-flight, the CEO turns the switch off in settings and
+    // saves (the save carries the flip through updateSettings):
+    // the switch reads off and the 「无限续聊已关闭」 notice lands
+    // in the group — while round one is still at the platforms.
+    await Actions.updateSettings.handler(ctx, { infiniteChatEnabled: false });
+    const stopped = await Actions.getState.handler(ctx, { compact: true });
+    expect(stopped.infiniteChatEnabled).toBe(false);
+    expect(stopped.messages.some((m) => m.kind === "system" && m.body === "无限续聊已关闭")).toBe(true);
+
+    // First round is the message's ordinary answer: member 甲's
+    // already-dispatched reply still posts into the group (memberPost
+    // itself never gates on the switch), and its landing retires
+    // 甲's typing client-side. Member 乙 answered 【不回复】 — no post
+    // ever lands for 乙.
+    await Actions.memberPost.handler(ctx, { memberId: 3, kind: "chat", body: "首轮回复照常进群" });
+    const afterPost = await Actions.getState.handler(ctx, { compact: true });
+    expect(afterPost.messages.some((m) => m.senderId === 3 && m.body === "首轮回复照常进群")).toBe(true);
+
+    // Wrap-up: the terminal stage report extinguishes EVERY typing
+    // signal the message derived — 乙's included, even though no
+    // reply of 乙's ever landed (the pre-185 cleanup deleted only
+    // the GM's own signal and left members hanging for 10 minutes).
+    await Actions.reportStage.handler(ctx, { messageId: messageId!, stage: "done", assistantNo: 1 });
+    const settled = await Actions.getState.handler(ctx, { compact: true });
+    expect(settled.typingSignals).toEqual([]);
+  } finally {
+    memory.close();
+  }
+});
+
+test("Bilibili quiet rule: stored discipline, employee card, prompt gates and typing (2026-12-13)", async () => {
+  const memory = new Database(":memory:");
+  try {
+    const migrations = new URL("../../drizzle/", import.meta.url);
+    for (const name of readdirSync(migrations).filter((file) => file.endsWith(".sql")).sort()) {
+      memory.exec(await Bun.file(new URL(name, migrations)).text());
+    }
+    const db = drizzle(memory, { schema });
+    await db.insert(schema.members).values([
+      { id: 1, role: "ceo", name: "用户" },
+      { id: 2, role: "gm", name: "Muse" },
+      {
+        id: 3, role: "tool", name: "Bilibili", department: "自媒体运营部", title: "账号运营专员",
+        capabilities: "旧员工卡：什么都聊", profileNote: "旧人格：无 @ 也扮演平台本人参与",
+        platformKind: "bilibili-web",
+      },
+    ]);
+    await db.insert(schema.settings).values({
+      key: "discipline",
+      value: "旧纪律。\n· Bilibili：熟悉 UE/游戏/科技内容，聊视频像平台本人在说话。\n背后不是 AI 模型，而是用户自己的平台账号，子进程直接扮演该成员本人；无 @ 聊天群发时同样由子进程扮演参与。",
+    });
+    // The migration loop above ran 0037/0038 against an empty install;
+    // re-apply them now that stored discipline + the Bilibili row exist,
+    // exactly what an upgrade of the CEO's live database does.
+    memory.exec(await Bun.file(new URL("../../drizzle/0037_bilibili_quiet_mention_only_rules.sql", import.meta.url)).text());
+    memory.exec(await Bun.file(new URL("../../drizzle/0038_bilibili_discipline_replace_old_roleplay_phrasing.sql", import.meta.url)).text());
+
+    const prompts: string[] = [];
+    const ctx = {
+      db: () => db,
+      blobs: { getUrl: async () => "http://muse.test/asset" },
+      agent: {
+        spawnTask: async (prompt: string) => {
+          prompts.push(prompt);
+          return { ok: true };
+        },
+      },
+    } as unknown as Ctx;
+
+    // Stored discipline gained the new section, and the employee card
+    // was rewritten: built-in-model disclaimer + quiet gate.
+    const settings = await Actions.getConsoleSettings.handler(ctx, {});
+    expect(settings.discipline).toContain("Bilibili 托管成员发言规则（CEO 2026-12-13 定）");
+    expect(settings.discipline).toContain("不代表哔哩哔哩平台");
+    expect(settings.discipline).toContain("无限续聊续轮都不派发给他、不点亮他的 typing");
+    // 0038: the old roleplay phrasings are replaced in the stored
+    // text itself, not merely overridden by the appended section.
+    expect(settings.discipline).not.toContain("聊视频像平台本人在说话");
+    expect(settings.discipline).not.toContain("同样由子进程扮演参与");
+    expect(settings.discipline).not.toContain("背后不是 AI 模型");
+    expect(settings.discipline).toContain("无 @ 聊天群发时不参与");
+    const state = await Actions.getState.handler(ctx, { compact: true });
+    const bilibili = state.members.find((m) => m.id === 3)!;
+    expect(bilibili.capabilities).toContain("只承接哔哩哔哩账号/平台相关事项");
+    expect(bilibili.profileNote).toContain("由 Muse 内置模型实现思考与发言，发言不代表哔哩哔哩平台");
+    expect(bilibili.profileNote).toContain("无 @ 群发与无限续聊续轮不参与");
+    const relay = await Actions.getRelayPackage.handler(ctx, { memberId: 3 });
+    expect(relay.employeeCard).toContain("发言不代表哔哩哔哩平台");
+
+    // No-@: no Bilibili typing, and the spawned package carries the
+    // exclusion (and none of the old roleplay phrasing).
+    await Actions.sendMessage.handler(ctx, { body: "大家随便聊聊" });
+    let now = await Actions.getState.handler(ctx, { compact: true });
+    expect(now.typingSignals.some((s) => s.memberId === 3)).toBe(false);
+    expect(prompts.at(-1)).toContain("Bilibili 托管成员除外");
+    expect(prompts.at(-1)).toContain("不代表哔哩哔哩平台");
+    expect(prompts.at(-1)).not.toContain("同样直接扮演参与聊天");
+    expect(prompts.at(-1)).not.toContain("扮演本人同样循环");
+
+    // @所有人 is an everyone expansion, not a real @ of Bilibili:
+    // the server must not light his typing either.
+    await Actions.sendMessage.handler(ctx, { body: "@所有人 一起聊聊" });
+    now = await Actions.getState.handler(ctx, { compact: true });
+    expect(now.typingSignals.some((s) => s.memberId === 3)).toBe(false);
+
+    // A real @Bilibili on an account topic DOES light his typing,
+    // and with 无限续聊 on the package still keeps him out of every
+    // continuation round.
+    await Actions.setInfiniteChat.handler(ctx, { enabled: true });
+    await Actions.sendMessage.handler(ctx, { body: "@Bilibili 看一下账号最近的播放量" });
+    now = await Actions.getState.handler(ctx, { compact: true });
+    expect(now.typingSignals.some((s) => s.memberId === 3)).toBe(true);
+    expect(prompts.at(-1)).toContain("Bilibili 托管成员不参加续聊循环");
+    expect(prompts.at(-1)).toContain("后续续轮一律不再派发、不再点亮 typing");
+  } finally {
+    memory.close();
+  }
+});

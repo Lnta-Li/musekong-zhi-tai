@@ -246,6 +246,27 @@
       "when": 1797159995699,
       "tag": "0035_append_no_internal_rules_in_group_speech_to_discipline",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1797171578855,
+      "tag": "0036_typing_signals_message_link",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1797177673954,
+      "tag": "0037_bilibili_quiet_mention_only_rules",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1797177727705,
+      "tag": "0038_bilibili_discipline_replace_old_roleplay_phrasing",
+      "breakpoints": true
     }
   ]
 }

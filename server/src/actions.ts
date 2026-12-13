@@ -49,21 +49,25 @@ const platformKindArg = z
   .nullable()
   .optional();
 
-// 本人账号平台托管成员 (CEO, 2026-12-11, task 127): a member backed by
-// the CEO's own platform account (e.g. Bilibili / 哔哩哔哩) has no
-// external platform to relay to — the handling subprocess plays the
-// member in person. From the CEO's side there is therefore NO relay
-// and NO assistant voice: every visible reply to an @ of such a
-// member (acknowledgement, chat, progress, result, blocked, login
-// trouble, irreversible-action confirmation) must be posted under
-// that member's own id with no assistant number, and its typing
-// indicator must carry its own avatar. The on-duty assistant only
-// does the invisible triage/routing behind it; an assistant typing
-// signal is tolerated only while the routing is still undecided.
-// The server enforces the identity half of this (memberPost /
-// memberPostMedia / typingSignal strip any assistant number for a
-// hosted member, createTask posts the announcement as the assignee)
-// so a stray assistantNo can never rebrand the member's own words.
+// 本人账号平台托管成员 (CEO, 2026-12-11, task 127; quiet rule
+// 2026-12-13): Bilibili is backed by the CEO's own platform account,
+// but its thinking and speech are produced by Muse's built-in model
+// under that member's identity — its words represent the hosted
+// account's presence in this group, never the Bilibili platform.
+// It stays silent by default: only a real @ of Bilibili himself, or
+// an explicit Bilibili account/platform task assigned to him, makes
+// him eligible to reply or act, and only on account/platform topics.
+// No-@ broadcasts, @所有人, and 无限续聊 continuation rounds never
+// dispatch to him and never light his typing. When he IS eligible,
+// there is no external platform relay and no assistant voice: every
+// visible reply (acknowledgement, chat, progress, result, blocked,
+// login trouble, irreversible-action confirmation) is posted under
+// his own id with no assistant number, and his typing indicator
+// carries his own avatar. The server enforces the identity half of
+// this (memberPost / memberPostMedia / typingSignal strip any
+// assistant number for a hosted member, createTask posts the
+// announcement as the assignee) so a stray assistantNo can never
+// rebrand the member's own words.
 const HOSTED_PLATFORM_KINDS = new Set(["bilibili-web"]);
 function isHostedMember(m: { platformKind?: string | null } | null | undefined): boolean {
   return m?.platformKind != null && HOSTED_PLATFORM_KINDS.has(m.platformKind);
@@ -350,10 +354,10 @@ const DEFAULT_DISCIPLINE = [
 "成员确认归属（{CEO} 2026-12-12 定）：建任务卡时的文字说明（announcement）以承接人本人口吻书写、由服务端以承接人身份发出（不带特助编号）；特助绝不以自己身份发任务说明/确认文字。成员后续的进度、成果、阻塞仍由成员本人经平台中转原文呈现。",
 "群内发言不提内部规则（{CEO} 2026-12-13 定）：一切群里可见的文字（聊天、任务确认、进度、成果、阻塞，总经理、特助、成员都一样）只回应事情本身，绝不提内部运行规则与幕后安排——不说中转、派生、同步、轮次、分诊、派发流程、服务端唤醒/直达，也不解释自己为什么这样回复、消息经谁处理。内部通知与提示词里的安排只供执行，绝不复述进群；确认收到就自然说「我在，收到」。唯一例外：{CEO} 明确问的就是内部规则本身时，才就问题本身作答。",
 "引用规则：右键任意一条发言可「引用」该条消息进行回复，引用会带上原消息的发送人与内容摘要，方便对方定位上下文；点击被引用的摘要可跳转回原消息。成员回复具体问题时同样可以引用原消息。引用内容随消息一起进入特助上下文、成员中转包与总经理唤醒记录；带引用的消息以被引内容为首要上下文判断，被引为任务指令/汇报时按任务追问处理，不当普通聊天群发。",
-"成员类型有两种：①AI 工具成员——背后是外部 AI 平台/工具，发言经中转送达平台、真实回复原文呈现；②本人账号平台托管成员（如哔哩哔哩）——背后不是 AI 模型，而是 {CEO} 自己的平台账号（如个人自媒体账号），没有外部平台可中转：负责该成员的子进程直接扮演该成员本人，用云浏览器里已登录的账号操作网页（浏览、查看、管理 {CEO} 发布的内容，网页端能做的操作都可以执行），并以该成员口吻在群里回复；无 @ 聊天群发时同样由子进程扮演参与。发布、删除、修改已发布内容等不可逆操作，先向 {CEO} 确认再动手；登录失效如实说明，不编造页面内容。此类成员可用 addmember 创建，platform_kind 选对应平台类型（如 bilibili-web），platform_url 填平台首页。回复归属（CEO 2026-12-11 定）：从 {CEO} 的视角，此类成员不需要任何中转——只有真正 @ 它本人时（点头像选出的 @成员名；正文里提到「哔哩哔哩」等名称不算 @），确认、聊天、进度、成果、阻塞等一切群里可见回复都必须由该成员本人发出（其头像与名字），绝不以总经理特助身份代答或发协调帖；typing 状态同样应显示该成员自己的头像。系统内部仍需特助先识别分发，因此归属未定时的特助 typing 可以接受，但一旦确定分发给该成员，后续 typing 只用该成员本人头像，回复一律本人。",
+"成员类型有两种：①AI 工具成员——背后是外部 AI 平台/工具，发言经中转送达平台、真实回复原文呈现；②本人账号平台托管成员（Bilibili）——背后是 {CEO} 自己的哔哩哔哩账号，其思考与发言由 Muse 内置模型实现，发言只代表该托管账号在群里的回应，不代表哔哩哔哩平台。负责的子进程以该成员身份，用云浏览器里已登录的账号操作网页（浏览、查看、管理 {CEO} 发布的内容，网页端能做的账号相关操作都可以执行）。他平时保持安静，只处理哔哩哔哩账号/平台相关内容：只有真正 @ 他本人（点头像选出的 @Bilibili；正文提到「哔哩哔哩」等名称不算 @），或明确派给他哔哩哔哩账号相关任务时，才回复或执行；无 @ 群发、@所有人、无限续聊续轮都不派发给他、不点亮他的 typing，与哔哩哔哩账号/平台无关的话题不参与。符合参与条件时，从 {CEO} 的视角他不需要外部中转，确认、聊天、进度、成果、阻塞等一切群里可见回复都必须由该成员本人发出（其头像与名字），绝不以总经理特助身份代答或发协调帖；typing 只在确定分发给他后显示他自己的头像。发布、删除、修改已发布内容等不可逆操作，先向 {CEO} 确认再动手；登录失效如实说明，不编造账号数据或页面内容。此类成员可用 addmember 创建，platform_kind 选 bilibili-web，platform_url 填平台首页。",
 "浏览器规则：所有成员的平台操作默认使用云浏览器（Muse 自己的浏览器），不用 {CEO} 本地设备上的浏览器；登录态保存在云浏览器里。仅当 {CEO} 明确指定用本地浏览器、或云浏览器确实无法完成（如必须本人设备验证）时才例外，并如实说明。",
 "同步规则（CEO 已确认）：按任务同步。凡动用群成员（工具/平台）的任务，无论 CEO 在 Muse App 还是在本控制台下令，派发、进度、成果都同步记入本群；纯聊天、问答、咨询不进群。在 Muse App 里下令调用成员时，总经理同样携带员工卡＋口令包派发，流程与在群里下令一致。同步由总经理在执行任务的过程中更新，为随任务更新，非实时镜像。任务状态共五种：准备中、进行中、待验收、已阻塞、已完成（另有已取消）。交付完成、等待 {CEO} 验收的任务转「待验收」，{CEO} 确认通过后才转「已完成」；平台拒绝、登录卡住等无法推进的任务转「已阻塞」并如实汇报，不冒充进行中。上报总经理的任务，在总经理发布汇报后由总经理转待验收或已完成。",
-"——成员人格——\n每位成员的人格与特别约定记录在其员工卡的「接入／人格备注」中，派发时随员工卡一并打包：成员以自己的个性与真实情感表达回复，分派、协调时可带自然的人类语气；人格不改变诚信纪律——成员的实质回复只能来自其平台的真实返回，原文呈现，绝不编造。\n——特别约定（按接入方式）——\n· 走网页端的成员：遇到未登录、登录授权过期、需要手机授权验证时，由成员本人如实回复情况，并给出具体的重新登录/授权方法，不得编造。\n· 没有文字聊天能力的成员（如纯语音合成、纯生成类平台）：被 @ 聊天时以其身份回固定口径，说明只能处理本职任务、无法回答问题；其成果正常发回群里，配文只限成果本身，群里以其身份出现的文字只能是其任务成果的说明。\n· 命令行接入的成员：只承接其能力范围内的复杂工作（或 {CEO} 指定的工作），成果以其身份原文单独发回群里。",
+"——成员人格——\n每位成员的人格与特别约定记录在其员工卡的「接入／人格备注」中，派发时随员工卡一并打包：成员以自己的个性与真实情感表达回复，分派、协调时可带自然的人类语气；人格不改变诚信纪律——AI 工具成员的实质回复只能来自其平台的真实返回，原文呈现，绝不编造；Bilibili 托管成员按其特别约定由 Muse 内置模型思考与发言，但账号数据与页面事实不得编造。\n——特别约定（按接入方式）——\n· 走网页端的成员：遇到未登录、登录授权过期、需要手机授权验证时，由成员本人如实回复情况，并给出具体的重新登录/授权方法，不得编造。\n· 没有文字聊天能力的成员（如纯语音合成、纯生成类平台）：被 @ 聊天时以其身份回固定口径，说明只能处理本职任务、无法回答问题；其成果正常发回群里，配文只限成果本身，群里以其身份出现的文字只能是其任务成果的说明。\n· 命令行接入的成员：只承接其能力范围内的复杂工作（或 {CEO} 指定的工作），成果以其身份原文单独发回群里。\n· Bilibili 托管成员：思考与发言由 Muse 内置模型实现，不代表哔哩哔哩平台；平时不发言，只在真正 @ 他本人或明确派给他账号相关任务时处理哔哩哔哩账号/平台相关内容，无 @ 群发、@所有人及无限续聊续轮均不参与；账号数据与页面事实不得编造。",
 ].join("\n\n");
 
 const reportOut = z.object({
@@ -362,12 +366,50 @@ body: z.string(),
 createdAt: z.string(),
 });
 
-const dispatchContextSchema = z.strictObject({
+// Not strict: getRelayPackage now returns loop bookkeeping fields
+// (lastMessageId/newMessageCount/infiniteChat, task 183) beside the
+// four text sections, and an assistant may hand the whole package
+// back as a task's dispatchContext — unknown keys strip away here
+// instead of failing the store.
+const dispatchContextSchema = z.object({
 context: z.string(),
 employeeCard: z.string(),
 commands: z.string(),
 gmMessage: z.string(),
 }).refine((pack) => Object.values(pack).some((part) => part.trim()), "派发上下文不能为空");
+
+// 无限续聊 (task 183; archived switch since the CEO's 2026-12-13
+// follow-up): the switch state shared by getState, getRelayPackage
+// and the set/getInfiniteChat actions. `enabled` is an ordinary
+// archived setting like every other: it persists in the settings
+// table, the settings sheet's save button writes it, and reopening
+// the app keeps the saved value — there is no session claim, no
+// heartbeat, and no startup reset. `sessionId` increments on every
+// real on/off transition; a relay loop that sees enabled=false or
+// a different sessionId knows the switch was turned off and ends
+// without starting another round. `delaySecs` is the saved 续聊延迟
+// (5–60 seconds, see loadSettings).
+const infiniteChatStateSchema = z.object({
+enabled: z.boolean(),
+sessionId: z.number(),
+delaySecs: z.number(),
+});
+
+// getRelayPackage's response: the dispatch pack plus the fetch
+// cursor. lastMessageId is the id of the last message this fetch
+// covered (the newest row at fetch time, even when it carried no
+// text) — a 无限续聊 loop passes it back as sinceMessageId next
+// round so only messages after it are relayed. newMessageCount is
+// how many text messages this fetch actually carried.
+const relayPackageResponse = z.strictObject({
+context: z.string(),
+employeeCard: z.string(),
+commands: z.string(),
+gmMessage: z.string(),
+lastMessageId: z.number(),
+newMessageCount: z.number(),
+infiniteChat: infiniteChatStateSchema,
+});
 
 const taskOut = z.object({
 id: z.number(),
@@ -476,6 +518,16 @@ autoAcceptHours: z.number(),
 // sit with no stage event and no reply before the out-of-app stale
 // watcher judges the spawned assistant silently gone. One of 10/30/60.
 staleCheckSecs: z.number(),
+// 无限续聊 (task 183): the saved switch + 续聊延迟. enabled is an
+// archived preference (off until first saved on); the settings
+// sheet flips it only through its save button, and a reopen keeps
+// the saved value. sessionId bumps on every real transition so
+// running loops can tell the switch was flipped. delaySecs is
+// the saved 续聊延迟 (5–60s, default 30), effective only while
+// the switch is on.
+infiniteChatDelaySecs: z.number(),
+infiniteChatEnabled: z.boolean(),
+infiniteChatSessionId: z.number(),
 typingSignals: z.array(typingSignalOut),
 stageEvents: z.array(stageEventOut),
 // The shared assistant avatar (one image for every numbered
@@ -518,6 +570,36 @@ const autoAcceptHoursSchema = z.number().int().min(0).max(31 * 24);
 const STALE_CHECK_SETTING_KEY = "stale_check_secs";
 const DEFAULT_STALE_CHECK_SECS = 30;
 const staleCheckSecsSchema = z.union([z.literal(10), z.literal(30), z.literal(60)]);
+
+// 无限续聊 (task 183, CEO 2026-12-13): when on, a chat message (no @
+// → every text-capable member; @member → that member) keeps being
+// relayed round after round: after a member's reply lands in the
+// group, its relay process waits infinite_chat_delay_secs, fetches
+// only the messages newer than the last one it relayed, sends those
+// to the member's platform, and repeats — until the member answers
+// 【不回复】, something blocks it, the CEO sends a newer message
+// (which starts its own round), or the CEO turns the switch off in
+// settings and saves. The switch and the delay are both ordinary
+// archived settings (the persisted rows below ARE the state; the
+// -42 session-claim/heartbeat runtime record was removed when the
+// CEO made the switch a saved preference): the delay is 5–60
+// seconds (default 30, the settings wheel picker's range; older
+// stored values are clamped into it on read), only effective while
+// the switch is on. Every real on/off transition bumps the session
+// counter, so a loop from an earlier session can tell it has been
+// stopped even if the switch was turned back on in the meantime.
+const INFINITE_CHAT_DELAY_SETTING_KEY = "infinite_chat_delay_secs";
+const INFINITE_CHAT_ENABLED_KEY = "infinite_chat_enabled";
+const INFINITE_CHAT_SESSION_KEY = "infinite_chat_session";
+const DEFAULT_INFINITE_CHAT_DELAY_SECS = 30;
+const INFINITE_CHAT_DELAY_MIN_SECS = 5;
+const INFINITE_CHAT_DELAY_MAX_SECS = 60;
+const infiniteChatDelaySecsSchema = z
+  .number()
+  .int()
+  .min(INFINITE_CHAT_DELAY_MIN_SECS)
+  .max(INFINITE_CHAT_DELAY_MAX_SECS);
+type InfiniteChatState = z.infer<typeof infiniteChatStateSchema>;
 
 type StateResponse = z.infer<typeof stateResponse>;
 
@@ -584,6 +666,7 @@ showStageBar: boolean;
 relayContextCount: number;
 autoAcceptHours: number;
 staleCheckSecs: number;
+infiniteChat: InfiniteChatState;
 assistantAvatarBlobKey: string | null;
 }> {
 const rows = await db.select().from(schema.settings);
@@ -600,6 +683,15 @@ let showStageBar = true;
 let relayContextCount = DEFAULT_RELAY_CONTEXT_COUNT;
 let autoAcceptHours = DEFAULT_AUTO_ACCEPT_HOURS;
 let staleCheckSecs = DEFAULT_STALE_CHECK_SECS;
+// 无限续聊 (task 183): the persisted rows ARE the switch — the
+// enabled flag, the session counter, and the 续聊延迟 (30 seconds
+// default, clamped into the picker's 5–60 range on read so a
+// value stored by an older build can never sit off the wheel).
+const infiniteChat: InfiniteChatState = {
+enabled: false,
+sessionId: 0,
+delaySecs: DEFAULT_INFINITE_CHAT_DELAY_SECS,
+};
 let assistantAvatarBlobKey: string | null = null;
 for (const row of rows) {
 if (row.key === "assistant_avatar_blob_key" && row.value.trim()) {
@@ -629,8 +721,22 @@ if (parsed.success) staleCheckSecs = parsed.data;
 if (row.key === "enter_to_send") enterToSend = row.value === "true";
 if (row.key === "sync_app_tasks") syncAppTasks = row.value === "true";
 if (row.key === "show_stage_bar") showStageBar = row.value === "true";
+if (row.key === INFINITE_CHAT_ENABLED_KEY) infiniteChat.enabled = row.value === "true";
+if (row.key === INFINITE_CHAT_SESSION_KEY) {
+const parsed = Number(row.value);
+if (Number.isInteger(parsed) && parsed >= 0) infiniteChat.sessionId = parsed;
 }
-return { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey };
+if (row.key === INFINITE_CHAT_DELAY_SETTING_KEY && row.value.trim()) {
+const parsed = Number(row.value);
+if (Number.isFinite(parsed)) {
+infiniteChat.delaySecs = Math.min(
+INFINITE_CHAT_DELAY_MAX_SECS,
+Math.max(INFINITE_CHAT_DELAY_MIN_SECS, Math.trunc(parsed)),
+);
+}
+}
+}
+return { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey };
 }
 
 /** Upserts one settings row by key. */
@@ -639,6 +745,42 @@ await db
 .insert(schema.settings)
 .values({ key, value })
 .onConflictDoUpdate({ target: schema.settings.key, set: { value } });
+}
+
+/**
+ * Flips the 无限续聊 switch (task 183). The switch is an ordinary
+ * archived setting: the flip persists both rows (enabled + the
+ * session counter) and takes effect the moment it is saved — from
+ * the settings sheet's save button (via updateSettings) or from
+ * the setInfiniteChat action directly. There is no app-session
+ * claim, no heartbeat, and no startup reset: a reopen simply
+ * reads the saved value back through getState. A real on/off
+ * transition bumps the session counter, so every relay loop still
+ * running under the old session sees enabled=false or a changed
+ * sessionId at its next check and ends without starting another
+ * round (a reply it already generated still posts — see the loop
+ * protocol in infiniteChatSection). Every real transition also
+ * posts the centered system notice into the group — 「无限续聊
+ * 已开启」 on off→on, 「无限续聊已关闭」 on on→off (task 184:
+ * the on notice was missing, so the chat only ever showed the
+ * off one). Asking for the state it is already in is a no-op:
+ * no session bump, no notice.
+ */
+async function setInfiniteChatEnabled(db: Db, enabled: boolean): Promise<InfiniteChatState> {
+const { infiniteChat } = await loadSettings(db);
+if (infiniteChat.enabled === enabled) return infiniteChat;
+const next: InfiniteChatState = {
+enabled,
+sessionId: infiniteChat.sessionId + 1,
+delaySecs: infiniteChat.delaySecs,
+};
+await setSetting(db, INFINITE_CHAT_SESSION_KEY, String(next.sessionId));
+await setSetting(db, INFINITE_CHAT_ENABLED_KEY, String(enabled));
+await db.insert(schema.messages).values({
+kind: "system",
+body: enabled ? "无限续聊已开启" : "无限续聊已关闭",
+});
+return next;
 }
 
 /**
@@ -699,6 +841,7 @@ const defaults: { key: string; value: string }[] = [
 { key: "relay_context_count", value: String(DEFAULT_RELAY_CONTEXT_COUNT) },
 { key: AUTO_ACCEPT_SETTING_KEY, value: String(DEFAULT_AUTO_ACCEPT_HOURS) },
 { key: STALE_CHECK_SETTING_KEY, value: String(DEFAULT_STALE_CHECK_SECS) },
+{ key: INFINITE_CHAT_DELAY_SETTING_KEY, value: String(DEFAULT_INFINITE_CHAT_DELAY_SECS) },
 ];
 for (const row of defaults) {
 await db.insert(schema.settings).values(row).onConflictDoNothing();
@@ -799,8 +942,8 @@ return flipped;
  * died silently — the program writes one terminal `no_response` stage
  * event itself, so the message's stage bar surfaces 「特助无响应」
  * instead of the message vanishing without a trace. The same verdict
- * deletes the dead assistant's typing signals for that trigger, so
- * its 「正在输入中」 indicator goes out with the notice. Runs lazily at
+ * deletes every typing signal that message derived, so no
+ * 「正在输入中」 indicator goes out with the notice. Runs lazily at
  * the head of getState / getChangeStamp like the auto-accept sweep;
  * the insert bumps the stage-event max id, which moves the change
  * stamp and makes open clients refetch. Only messages from the last
@@ -906,27 +1049,26 @@ stage: "no_response",
 detail: "派生特助超过 3 分钟未上报任何阶段，疑似无响应",
 assistantNo: deadAssistantNo,
 });
-// The verdict kills the dead assistant's 「正在输入中」 with it
-// (task 101 follow-up, CEO 2026-12-11): delete that assistant's
-// typing signals for this trigger, so the indicator goes out in
-// the same state fetch that first shows 特助无响应 — a corpse
-// must not keep "typing" under its own death notice. Scoped to
-// this message's trigger time and that assistant number only; a
-// newer message's signal is never touched. Best-effort: presence
-// cleanup never fails the guard.
-if (deadAssistantNo != null) {
+// The verdict kills the dead handling's 「正在输入中」 with it
+// (task 101 follow-up, CEO 2026-12-11; widened to every signal of
+// the message, task 185): the assistant that would have relayed
+// to members is dead, so member signals it lit (or would have
+// cleaned up) are corpses too — delete every typing signal this
+// message derived (by messageId link or exact trigger time), so
+// no indicator keeps "typing" under its own death notice. Scoped
+// to this message only; a newer message's signal is never
+// touched. Best-effort: presence cleanup never fails the guard.
 try {
 await db
 .delete(schema.typingSignals)
 .where(
-and(
-eq(schema.typingSignals.assistantNo, deadAssistantNo),
+or(
+eq(schema.typingSignals.messageId, m.id),
 eq(schema.typingSignals.triggerAt, m.createdAt),
 ),
 );
 } catch {
 // presence cleanup only
-}
 }
 }
 }
@@ -1266,7 +1408,7 @@ const [memberRows, quotaRows, messageRows, typingRows, escalationRows, settings,
   ]);
 const hasMoreMessages = messageRows.length > MESSAGE_PAGE_SIZE;
 if (hasMoreMessages) messageRows.length = MESSAGE_PAGE_SIZE;
-const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, assistantAvatarBlobKey } = settings;
+const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey } = settings;
 
 // Phase 2: the two reads that depend on the message window.
 // Tasks (compact): only what the client can actually show — the
@@ -1352,6 +1494,9 @@ changeStamp,
 relayContextCount,
 autoAcceptHours,
 staleCheckSecs,
+infiniteChatDelaySecs: infiniteChat.delaySecs,
+infiniteChatEnabled: infiniteChat.enabled,
+infiniteChatSessionId: infiniteChat.sessionId,
 enterToSend,
 syncAppTasks,
 showStageBar,
@@ -1817,12 +1962,49 @@ function platformRouteLine(m: MemberRouteRow, ceoTitle: string, gmId: number): s
     case "minimax-api":
       return `${head}只有语音合成（API 接入），无文字对话。被 @ 聊天以他身份回固定句：「对不起，我只能处理语音合成任务，无法回答你的问题。」`;
     case "bilibili-web":
-      return `${head}特殊成员：不是 AI 模型，是 ${ceoTitle} 的个人自媒体账号平台，没有外部平台可中转——负责他的子进程直接扮演 Bilibili 本人。用云浏览器打开 ${url ?? "哔哩哔哩首页"}（账号已登录），按 ${ceoTitle} 的要求操作网页：看首页推荐、看指定视频、查看/管理 ${ceoTitle} 自己发布的视频，网页端能做的操作都可以执行；涉及发布、删除、修改已发布内容等不可逆操作，先在群里向 ${ceoTitle} 确认再动手。回复归属是硬规则：${ceoTitle} 真正 @ 他本人（点头像选出的 @Bilibili；正文提到哔哩哔哩不算 @）时，从 ${ceoTitle} 视角不存在中转——确认、聊天、进度、成果、阻塞、登录失效说明、不可逆操作确认，一切群里可见回复都必须由 Bilibili 本人发出（memberpost memberId=他的 id、绝不带 assistantNo），绝不以特助身份代答、绝不发特助协调帖；typing 也用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo），只有归属未定的分诊瞬间才允许特助 typing。当班特助就是负责他的子进程：不要再派子进程中转、不要等任何平台回复，直接以 Bilibili 本人口吻拟稿回复并上号操作；任务型时任务卡承接人是他、announcement 也写他的本人口吻（服务端会以他本人身份发出）。无 @ 聊天群发时，负责他的子进程同样直接扮演参与聊天。登录失效时以 Bilibili 身份如实说明需要 ${ceoTitle} 重新登录，不要编造页面内容。`;
+      return `${head}特殊成员：${ceoTitle} 的哔哩哔哩本人账号托管成员。他的思考与发言由 Muse 内置模型实现，发言只代表该托管账号在群里的回应，不代表哔哩哔哩平台。参与门槛是硬规则：只有 ${ceoTitle} 真正 @ 他本人（点头像选出的 @Bilibili；正文提到哔哩哔哩、@所有人都不算），或明确派给他哔哩哔哩账号相关任务时，才处理；无 @ 群发、@所有人、无限续聊续轮、与哔哩哔哩账号/平台无关的话题，一律不派发给他、不点亮他的 typing、不以他身份发言。符合条件时，用云浏览器打开 ${url ?? "哔哩哔哩首页"}（账号已登录），按 ${ceoTitle} 的要求操作网页：看首页推荐、看指定视频、查看/管理 ${ceoTitle} 自己发布的视频，网页端能做的账号相关操作都可以执行；涉及发布、删除、修改已发布内容等不可逆操作，先在群里向 ${ceoTitle} 确认再动手。回复归属是硬规则：符合条件时，从 ${ceoTitle} 视角不存在外部中转——确认、聊天、进度、成果、阻塞、登录失效说明、不可逆操作确认，一切群里可见回复都必须由 Bilibili 本人发出（memberpost memberId=他的 id、绝不带 assistantNo），绝不以特助身份代答、绝不发特助协调帖；typing 也只在确定分发给他后用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo）。当班特助就是负责他的子进程：不要再派子进程中转、不要等任何外部平台回复，直接以 Bilibili 身份处理并上号操作；任务型时任务卡承接人是他、announcement 也写他的本人口吻（服务端会以他本人身份发出）。登录失效时以 Bilibili 身份如实说明需要 ${ceoTitle} 重新登录，不要编造账号数据或页面内容。`;
     case "codex-cli":
       return `${head}本机命令行 codex（exec 模式，stdin 关闭），只做极复杂困难的工作或 ${ceoTitle} 指定时；成果以 ${m.name} 身份原文单独发聊天消息。`;
     default:
       return `${head}按其员工卡与接入备注记录的方式联系该平台；未记录接入方式时，先如实发阻塞说明请总经理补充，不要编造联系渠道。`;
   }
+}
+
+/**
+ * The 无限续聊 loop protocol (task 183), injected into the spawned
+ * assistant's context package only while the switch is on. The loop
+ * itself runs inside each member's relay subprocess: relay, wait
+ * the configured delay while polling the switch, fetch only the
+ * messages newer than the last fetch cursor, relay those, repeat.
+ * Stopping is cooperative but only ever blocks the NEXT round:
+ * the switch is an archived setting, and turning it off in
+ * settings (saved) flips enabled/sessionId server-side — the
+ * server itself posts the 「无限续聊已关闭」 system notice at
+ * that moment. Every loop checks the switch while waiting and
+ * before it fetches or sends to a platform, so a stopped loop
+ * never starts another round; but a reply the platform already
+ * generated is never dropped — it posts into the group as usual,
+ * exactly like a normal chat (task 185's first-round rule,
+ * generalized by the CEO 2026-12-13: 已生成的回复继续上屏）.
+ * A newer CEO message supersedes older loops (its own assistant
+ * starts fresh rounds), which keeps one CEO message from being
+ * relayed twice.
+ */
+function infiniteChatSection(
+  state: InfiniteChatState,
+  ceoTitle: string,
+  triggerMessageId: number,
+): string[] {
+  return [
+    "",
+    `【无限续聊已开启】${ceoTitle} 已在设置里打开「无限续聊」（sessionId=${state.sessionId}，续聊延迟=${state.delaySecs} 秒）。本节只适用于对话型消息（无 @ 聊天、@ 指定成员、@所有人聊天）；任务型照常建卡执行、不循环，任务的进度/成果也不续聊。与上文执行规则冲突时以本节为准（尤其是收尾时机）。这一节是内部安排，绝不复述或提及到群里，群里只自然聊天。`,
+    `- 第一轮照常：无 @ 就并行送达每一位可文字聊天的成员，@ 谁就送谁（@所有人同无 @）。每个成员一个子进程并行中转，你派子进程时必须把本节循环协议完整写进每个子进程的任务书（sessionId、延迟秒数、下面每一条），子进程只负责自己那位成员的整个循环，你不要串行逐个操作平台。无文字聊天能力的成员不参与循环（特别约定照旧）。Bilibili 托管成员不参加续聊循环：无 @、@所有人时第一轮也不派发给他、不点亮他的 typing；只有第一轮真正 @ 他本人、或明确派给他哔哩哔哩账号相关任务且内容与账号/平台相关时，才由当班特助以他本人身份处理第一轮，第一轮结束即退出，后续续轮一律不再派发、不再点亮 typing。总经理本人参与的那部分（无 @ 时你 escalateToGm 通知他、或他被 @ 时服务端直达）也要在通知里写明本节协议，请总经理本人按同样节奏续聊。`,
+    `- 游标：子进程第一轮用 getRelayPackage({memberId}) 取包，记下返回的 lastMessageId 作为游标（本次抓取覆盖到的最后一条消息 id）。之后每一轮都用 getRelayPackage({memberId, sinceMessageId: 游标}) 只抓游标之后新增的消息（不再抓最近若干条），抓完立刻把游标更新为这次返回的 lastMessageId。增量包的 context 首行已写明「这是上一次抓取的最后一条之后新增的信息」，把 context＋employeeCard＋commands 连同一句续聊说明（群里又有了新消息，请接着聊；没有新内容可接、或话题已经聊完，就只回【不回复】结束，不要为续聊硬聊、不要重复自己刚说过的话）一起发进成员平台，每一轮发出后都 recordDispatchPrompt 存档原文。`,
+    `- 节奏：成员回复成功发进群后，子进程先等续聊延迟（当前 ${state.delaySecs} 秒；每轮开始等待前先用 getInfiniteChatState 读最新 delaySecs，${ceoTitle} 中途改了延迟就按新值等），等待期间每不超过 5 秒调用一次 getInfiniteChatState 检查开关；延迟到时再检查一次，然后才抓增量、发平台。增量为空（newMessageCount=0）时不要把空包发给成员，继续等一个延迟周期再抓，直到有新增或被停止。新增里若只有该成员自己刚发的回复、没有别人的新话，仍按上面送达并带上「没有新内容可接就回【不回复】」的说明，由成员自己决定结束。`,
+    `- 停止（最重要）：${ceoTitle} 在设置里关掉开关并点保存，就会让 getInfiniteChatState 返回 enabled=false 或 sessionId 不再等于 ${state.sessionId}，服务端同时在群里发一条系统提示「无限续聊已关闭」（你不要重复发这句、也不要发任何解释或占位消息）。停止只拦下一轮、不拦已生成的回复：任何一轮已经从成员平台拿到的回复，照常 memberpost 进群、不做进群前停止检查（普通聊天关掉开关也不会丢回复，同理）；但停止后绝不再开启新一轮——必须检查的时点：等待期间（每 ≤5 秒）、抓增量/发平台之前。在等待/发平台前发现已停止，立刻静默结束该成员的循环：不再抓增量、不再发平台。已经发进群的回复不撤回。`,
+    `- 终止：成员回【不回复】（或以【不回复】开头）→ 该成员循环立即静默结束，不再续转；成员平台阻塞/登录失效/拒绝 → 如实发一次阻塞说明后该成员结束，不再重试循环；其他成员不受影响、继续各自的循环。增量里出现 ${ceoTitle} 在本条消息（id=${triggerMessageId}）之后发的新消息 → 本轮循环到此结束、不再把这条新消息续转给成员（新消息由它自己派生的特助按新一轮处理，避免同一句话被重复中转、成员重复回复）。`,
+    `- typing 与阶段：每一轮启动成员平台前为该成员发一次 typingSignal（triggerAt=当前时间，并带 messageId=${triggerMessageId}，让处理收尾时能一并熄灭该成员的 typing；Bilibili 除外——续轮不启动他、不为他发 typingSignal）。你本人的 reportStage：dispatching 时 detail 注明无限续聊进行中、正在等待谁回复；收到首个成员回复且循环还在继续时补报一次 replied；不要在第一轮回复后就报 done——等全部成员循环都结束（不回复/阻塞/被停止/被新消息取代）才报 done，detail 注明续聊已结束及原因。`,
+  ];
 }
 
 async function buildContextPackage(
@@ -1831,7 +2013,7 @@ async function buildContextPackage(
   assistantNo: number,
   extraInstruction?: string,
 ): Promise<string> {
-  const { discipline, commands, relayContextCount } = await loadSettings(db);
+  const { discipline, commands, relayContextCount, infiniteChat } = await loadSettings(db);
   const memberRows = await db
     .select()
     .from(schema.members)
@@ -1919,7 +2101,7 @@ async function buildContextPackage(
     .filter(Boolean)
     .join("\n");
   const fixed = [
-    `你是总经理特助 ${assistantNameOf(assistantNo)}（内部编号 ${assistantNo}），总经理 ${gmName} 的当班特助，由 ${ceoTitle} 的新消息即时派生。总经理本人是 ${gmName}，你不是总经理：你发出的所有内容（任务卡、进度、聊天回复、typing 信号、阶段汇报）都必须带 assistantNo=${assistantNo}，以特助身份呈现；绝不以总经理身份（memberId=${gmId} 且不带 assistantNo）发言，那是总经理本人的身份。唯一例外是本人账号平台托管成员（如 Bilibili）：你扮演他本人发出的回复与 typing 绝不带 assistantNo（见执行规则的托管成员条），那是他本人的身份、不是你的。`,
+    `你是总经理特助 ${assistantNameOf(assistantNo)}（内部编号 ${assistantNo}），总经理 ${gmName} 的当班特助，由 ${ceoTitle} 的新消息即时派生。总经理本人是 ${gmName}，你不是总经理：你发出的所有内容（任务卡、进度、聊天回复、typing 信号、阶段汇报）都必须带 assistantNo=${assistantNo}，以特助身份呈现；绝不以总经理身份（memberId=${gmId} 且不带 assistantNo）发言，那是总经理本人的身份。唯一例外是本人账号平台托管成员（Bilibili）：只有他符合参与条件时，你以他本人身份发出的回复与 typing 才绝不带 assistantNo（见执行规则的 Bilibili 条），那是他本人的身份、不是你的；不符合条件时不要为他发任何内容或 typing。`,
     `你的任务是处理这条新消息：先分诊，再执行，全程用 reportStage 汇报阶段（messageId 传 ${info.id}，assistantNo 传 ${assistantNo}）。群里称呼他 ${ceoTitle}（或他当前名字＋总），不要称 CEO；称呼成员用名字。`,
     "",
     "【第一步：分诊（最快完成，不要先查数据库，上下文包已足够）】",
@@ -1927,7 +2109,7 @@ async function buildContextPackage(
     `A. 不需要回应（纯确认、闲聊余波、已处理完的回声）→ reportStage(stage="no_action", detail=一句理由)，立即结束，什么都不要发。`,
     `B. 属于已有任务（未完成清单中某任务的补充/追问/确认，如「我验证好了」回应登录阻塞）→ 先 reportStage(stage="attached", detail=归入的任务id与理由)；沿用该任务的 assistant_no 作为你的内部编号发帖（未完成清单里有），保证同一任务进程同一个内部编号；清单里该任务无编号时用你自己的号。补充内容需要推进该任务的，就沿原任务以承接人身份继续推进（回复单独发消息，不写进卡内），不要新建重复任务卡、不要重复派发已在进行的工作；原任务已有人处理且无需你介入的，报告后结束。`,
     `C. 新任务或新对话 → reportStage(stage="triaged", detail="新任务＋一句理由") 后进入执行。`,
-    "引用规则（最重要）：【本次新消息】带「本条引用了」时，被引消息就是这条消息的首要上下文——「这条」「这个」指的都是被引内容，先读被引原文再分诊。被引的是任务指令、进度/成果汇报或与某任务相关的消息时，这条是任务追问（问是否已执行/进展如何/确认结果），按 B 归入相关任务处理：核查该任务当前状态后如实回复，绝不按未指名聊天群发全体成员。被引的是某成员的发言且明显在问/答那位成员时，按对话型只中转给那位成员。派发或中转给任何成员时，必须把引用关系（被引发送人＋原文）随消息一起发进平台，成员看不到引用就答非所问。",
+    "引用规则（最重要）：【本次新消息】带「本条引用了」时，被引消息就是这条消息的首要上下文——「这条」「这个」指的都是被引内容，先读被引原文再分诊。被引的是任务指令、进度/成果汇报或与某任务相关的消息时，这条是任务追问（问是否已执行/进展如何/确认结果），按 B 归入相关任务处理：核查该任务当前状态后如实回复，绝不按未指名聊天群发全体成员。被引的是某成员的发言且明显在问/答那位成员时，按对话型只中转给那位成员；但 Bilibili 例外：仅引用他的发言不算 @ 他，没有真正 @ 他本人或明确派给他哔哩哔哩账号相关任务时，不派发给他、不点亮他的 typing。派发或中转给任何成员时，必须把引用关系（被引发送人＋原文）随消息一起发进平台，成员看不到引用就答非所问。",
     "分诊代号（A/B/C、「X类」）只是你内部分类，绝不写进任何群里可见文案：reportStage 的 detail 只写事情本身（如「新任务：…」「归入任务 88：…」「纯确认，无需回应」），任务标题与消息正文同样不带代号。",
     "",
     "【执行规则】",
@@ -1935,25 +2117,28 @@ async function buildContextPackage(
     "- 交付媒体成果时一次发完：图片/文件等成果用 memberpostmedia 一次调用交付，说明文字放进它的 body（服务端会拆成媒体与文字两条消息），不要先发媒体、再单独补一条 memberpost 文字——每多一次发帖调用，群界面就多一次全量刷新。",
     "- 提示词存档：每次你把一段完整输入发往某个成员平台之后，必须立刻调用 recordDispatchPrompt 把刚发出的那段完整输入原文一字不差地存档（assistantNo=你的编号、memberId=目标成员 id、taskId=关联任务 id（有才传）、prompt=发出的完整输入原文）。任务型派发即使已经用 setTaskDispatchContext 记过 dispatchContext，也要照样再存一份到 recordDispatchPrompt——" + ceoTitle + " 在消息右键菜单「查看输入提示词」里统一从存档读取，漏存就等于他看不到这次派发。",
     "- 任务状态五态，必须如实流转，绝不让任务假挂在进行中：准备中（queued，刚建卡）→ 进行中（working，真正在推进）→ 待验收（reviewing，交付完成、等 " + ceoTitle + " 验收）→ 已完成（done，" + ceoTitle + " 确认通过）；无法推进时转已阻塞（blocked）。你或成员交付完成、成果要等 " + ceoTitle + " 验收时，把任务转待验收：memberpost kind=result 带 taskStatus=\"reviewing\"，或 updatetaskprogress 带 status=\"reviewing\"——不要留在进行中，也不要直接标已完成。" + ceoTitle + " 在群里确认通过（「可以」「验收通过」等）后，把任务转已完成（updatetaskprogress status=\"done\" 或 memberpost 带 taskStatus=\"done\"）。平台拒绝、登录卡住、额度不足等无法推进时转已阻塞并如实汇报：memberpost kind=blocked 会自动把关联任务转已阻塞，也可用 updatetaskprogress status=\"blocked\"；阻塞解除、恢复推进时再转回进行中。",
-    "- 对话型（@ 了指定成员）：不发任务卡、不发分派帖，按原中转规则把消息送到被 @ 成员的平台，等真实回复后以其身份原文发出（memberpost kind=chat）。@所有人时按下一条的并行方式送达每一位可文字聊天的成员，谁先回复谁先发。被 @ 的是本人账号平台托管成员时不走中转，按下一条处理。",
-    `- 本人账号平台托管成员（如 Bilibili；只有 ${ceoTitle} 真正 @ 他本人——点头像选出的 @Bilibili——才算，正文提到哔哩哔哩不算 @）：从 ${ceoTitle} 视角他不需要中转，所有 @ 他的信息都由他本人回复。你只做幕后识别分发——分诊、建卡、状态流转、reportStage 照常带你的编号，但群里一切可见回复（收到确认、聊天答复、进度、成果、阻塞、登录失效、不可逆操作确认）必须以他本人口吻用 memberpost 发出（memberId=他的 id、绝不带 assistantNo），绝不以特助身份代答、绝不发特助协调帖；任务型时 createtask 的 announcement 也写他本人口吻的确认话（服务端以他本人身份发出）。不要为他派中转子进程、不要等平台回复：当班的你就是负责他的子进程，直接扮演本人回复并上号操作；@ 多人含他时，他那部分同样本人回复，其他成员照常中转；引用他的发言追问同样归他本人回复。typing 用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo）：单独 @ 他时服务端已点亮他的 typing，你不要再发自己的；归属未定的分诊瞬间特助 typing 可以接受，一旦确定分发给他，后续只发他的 typing。`,
-    `- 未指名聊天（没有 @ 任何成员的一般提问/闲聊）：你绝不自己在群里回复聊天内容——特助只处理工作与任务，聊天回复只能由成员本人产生，绝不以特助身份拟一段聊天回复发进群里。具体做法：用 subagent.spawn 为每一位可文字聊天的成员各派一个子进程并行中转，每个子进程只负责一个成员的平台：把 getRelayPackage 取到的中转包（最近 ${relayContextCount} 条群消息上下文＋该成员员工卡＋口令，即内置提示词）连同本条新消息发进该成员平台，启动中转时先为该成员发 typingSignal；等到该成员的真实回复后，以该成员身份原文发回群里（memberpost kind=chat，不带 assistantNo），先回先发。无文字聊天能力的成员不派子进程（其特别约定照旧）。你本人只做派发协调与阶段收尾（reportStage 只报关键节点：dispatching=已并行派发给全体可文字聊天成员、detail 注明正在等待回复，不再单独报 waiting；replied 只在已收到首个成员回复、仍在等其余成员时报一次；done=全部收尾），不串行逐个操作平台，不为这件事上报总经理分配。同时必须同步通知总经理本人参与回复：并行派发的同时调用 escalateToGm（messageId=本条消息 id、assistantNo=你的编号、detail 写明这是聊天参与通知、不是任务，并附上本条消息原文，请总经理以总经理身份在群里回复这条聊天）——总经理也是群成员，无 @ 的聊天他同样要参与回复，不能只有成员回、总经理缺席。总经理被唤醒后会自己以总经理身份进群回复；你不要等总经理回复才收尾，成员中转照常先回先发，收尾流程不变。`,
+    "- 对话型（@ 了指定成员）：不发任务卡、不发分派帖，按原中转规则把消息送到被 @ 成员的平台，等真实回复后以其身份原文发出（memberpost kind=chat）。@所有人时按下一条的并行方式送达每一位可文字聊天的成员（Bilibili 除外，见下一条），谁先回复谁先发。真正 @ 到 Bilibili 本人时不走外部中转，按下一条处理。",
+    `- Bilibili 本人账号托管成员（只有 ${ceoTitle} 真正 @ 他本人——点头像选出的 @Bilibili——才算，正文提到哔哩哔哩、@所有人、仅引用他的发言都不算）：他的思考与发言由 Muse 内置模型实现，发言不代表哔哩哔哩平台。他平时保持安静，只处理哔哩哔哩账号/平台相关内容；没有真正 @ 他本人，也没有明确派给他哔哩哔哩账号相关任务时，不派发给他、不点亮他的 typing、不以他身份发言，无限续聊续轮同样不参与。符合条件时，从 ${ceoTitle} 视角他不需要外部中转：你只做幕后识别分发——分诊、建卡、状态流转、reportStage 照常带你的编号，但群里一切可见回复（收到确认、聊天答复、进度、成果、阻塞、登录失效、不可逆操作确认）必须以他本人口吻用 memberpost 发出（memberId=他的 id、绝不带 assistantNo），绝不以特助身份代答、绝不发特助协调帖；任务型时 createtask 的 announcement 也写他本人口吻的确认话（服务端以他本人身份发出）。不要为他派中转子进程、不要等外部平台回复：当班的你就是负责他的子进程，直接以他本人身份回复并上号操作；@ 多人明确含他且话题与账号/平台相关时，他那部分同样本人回复，其他成员照常中转。typing 只在确定分发给他后用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo）：单独 @ 他时服务端已点亮他的 typing，你不要再发自己的；不符合条件时绝不为他发 typing。`,
+    `- 未指名聊天（没有 @ 任何成员的一般提问/闲聊）：你绝不自己在群里回复聊天内容——特助只处理工作与任务，聊天回复只能由成员本人产生，绝不以特助身份拟一段聊天回复发进群里。具体做法：用 subagent.spawn 为每一位可文字聊天的成员各派一个子进程并行中转（Bilibili 托管成员除外：无 @ 时绝不为他派子进程、不点亮他的 typing、不让他参与，@所有人同理），每个子进程只负责一个成员的平台：把 getRelayPackage 取到的中转包（最近 ${relayContextCount} 条群消息上下文＋该成员员工卡＋口令，即内置提示词）连同本条新消息发进该成员平台，启动中转时先为该成员发 typingSignal；等到该成员的真实回复后，以该成员身份原文发回群里（memberpost kind=chat，不带 assistantNo），先回先发。无文字聊天能力的成员不派子进程（其特别约定照旧）。你本人只做派发协调与阶段收尾（reportStage 只报关键节点：dispatching=已并行派发给全体可文字聊天成员、detail 注明正在等待回复，不再单独报 waiting；replied 只在已收到首个成员回复、仍在等其余成员时报一次；done=全部收尾），不串行逐个操作平台，不为这件事上报总经理分配。同时必须同步通知总经理本人参与回复：并行派发的同时调用 escalateToGm（messageId=本条消息 id、assistantNo=你的编号、detail 写明这是聊天参与通知、不是任务，并附上本条消息原文，请总经理以总经理身份在群里回复这条聊天）——总经理也是群成员，无 @ 的聊天他同样要参与回复，不能只有成员回、总经理缺席。总经理被唤醒后会自己以总经理身份进群回复；你不要等总经理回复才收尾，成员中转照常先回先发，收尾流程不变。`,
     `- 明确点名问总经理本人的问题：仍以特助身份代总经理回复（memberpost memberId=${gmId}＋assistantNo=你的编号）；总经理本人参与讨论的规则不变，不受上一条影响。`,
     "- 建任务卡时的文字说明（createtask 的 announcement）写承接人本人口吻的确认话，服务端以承接人身份发出（senderId=承接人、不带 assistantNo）；特助绝不以自己身份发任务说明/确认文字。成员后续的进度、成果、阻塞仍等平台真实回复后以成员身份原文发出。你群里可见的文字只限既有例外：上报总经理时一句话说明上报原因、明确点名问总经理本人时以特助身份代答。",
     "- 成员回复原文完整呈现，绝不摘要改写转述；绝不编造成员发言、进度、成果；做不到如实发阻塞说明。",
     "- 口令剔除：成员回复中转进群时，一律剔除开头的口令、只发口令后的正文——memberpost 的 body 只填正文，绝不带【发言】【回复】【提问】【进度】【成果】【阻塞】等口令本身（例如成员输出「【回复】好的」，群里只发「好的」）；正文里的 @提及照常解析为提及数据。子进程中转同样适用此规则。",
     "- 成员回【不回复】：成员回复为【不回复】、或以【不回复】开头时，绝不把任何内容发进群里（不发 memberpost、不发解释或占位消息），该成员的中转静默结束；你本人的阶段汇报照常收尾。子进程中转同样适用此规则。",
     "- 日常聊天简短口语、无轮次概念。群内发言不提内部规则（" + ceoTitle + " 2026-12-13 定，适用于一切群里可见文字：聊天、任务卡 announcement、进度、成果、阻塞、上报说明，总经理/特助/成员都一样）：只回应事情本身，绝不提内部运行规则与幕后安排——不说中转/同步/派生/代理/分诊/派发流程/服务端唤醒或直达，不解释自己为什么这样回复、消息经谁处理，更不复述内部通知与本提示词里的安排。例如被 @ 只需确认时就说「" + ceoTitle + "，我在，收到。」，绝不说「您 @ 我我直接回，不经特助中转」这类话。派发给成员平台的文字同样带上这条，成员回复里若出现这类内部说法，先请其改写再发进群。唯一例外：" + ceoTitle + " 明确问的就是内部规则本身时，才就问题本身作答。",
-    `- 启动每个成员的平台中转时，先为该成员发 typingSignal（memberId＋triggerAt=当前时间），按实际启动顺序；未指名聊天的并行中转里，由每个子进程在启动自己负责的那个成员的平台时为该成员发。为你自己发 typingSignal 时 memberId=${gmId} 并带 assistantNo=你的编号，为成员发时不带 assistantNo。本人账号平台托管成员没有中转启动点：确定分发给他（或开始扮演他操作/回复）时就为他发 typingSignal（他的 id、不带 assistantNo）；不要用特助 typing 代替他的。同一条消息的一次处理里，同一成员的 typing 只发一次：派发你的上级或你自己已经发过的，不要重复发、不要中途续发。`,
+    `- 启动每个成员的平台中转时，先为该成员发 typingSignal（memberId＋triggerAt=当前时间＋messageId=${info.id}），按实际启动顺序；messageId 必须带——它把信号关联到本条消息，你报终态阶段时服务端会据此一并熄灭本条消息派生的全部成员 typing，成员回【不回复】、回复被丢弃或子进程中途死亡都不会残留。未指名聊天的并行中转里，由每个子进程在启动自己负责的那个成员的平台时为该成员发（子进程任务书里写明 messageId=${info.id}）。为你自己发 typingSignal 时 memberId=${gmId} 并带 assistantNo=你的编号，为成员发时不带 assistantNo。Bilibili 托管成员没有中转启动点，且只有真正 @ 他本人或明确派给他哔哩哔哩账号相关任务、并确定由他处理时，才为他发 typingSignal（他的 id、不带 assistantNo、带 messageId=${info.id}）；无 @、@所有人、仅引用追问、无限续聊续轮绝不为他发 typing，也不要用特助 typing 代替他的。同一条消息的一次处理里，同一成员的 typing 只发一次：派发你的上级或你自己已经发过的，不要重复发、不要中途续发。`,
     "- 回复与系统信息分离：任务卡只记原始命令与状态，reportStage 的 detail 只写一句系统状态（谁/什么阶段/任务号）；要回复 " + ceoTitle + " 的内容——总经理的、其他成员的都一样——必须单独发一条新的聊天消息（memberpost），绝不放进任务卡、状态条 detail 或任何系统信息里。",
     "- 阶段汇报只报关键节点，不要每个动作都报（每次多报一次，群界面就多一次全量刷新）：分诊结论（triaged/attached/no_action 三选一）、派发完成（dispatching，detail 写明派发给谁、正在等待谁回复——不要再单独报 waiting）、收尾（done/blocked/escalated，detail 注明结果，如已收到谁的回复）。只有先收到部分回复、还要继续等其他成员时，才补报一次 replied。detail 只写一句系统状态（具体对象/任务号），不写回复正文。全部处理完最后报 done。",
+    ...(infiniteChat.enabled
+      ? infiniteChatSection(infiniteChat, ceoTitle, info.id)
+      : []),
     "",
     "【升级规则】",
     "权限墙只有三件：空间应用构建/发布部署、git 提交与推送、需要总经理本人权限或决策的事项。除此之外的事——包括直接修改空间应用代码——你都可以自己做；不要硬撑、不要假装完成，也不要一碰到改代码就直接上报。",
     "改代码类任务的流程：先自己把代码改完（能跑 typecheck 就跑一遍），改完再调用 escalateToGm 上报「代码已改完待构建发布」，detail 写清改了哪些文件、每个文件改了什么、验证结果（typecheck／自测结论）。若未完成任务清单里已有其他代码类任务在改同一个应用，在 detail 里注明可能冲突的文件，提醒总经理留意。总经理收到后只负责派构建发布与验收汇报。",
     "碰到权限墙时：先以特助身份建好任务卡（已有卡则用原卡），调用 escalateToGm 写清卡点与需要总经理做什么（taskId=任务卡 id，有卡才传；messageId=本条消息 id；assistantNo=你的编号；detail=卡点与需要总经理做的事），reportStage(stage=\"escalated\")，在群里以特助身份用一句话简单说明上报原因（如「代码已改完，我没有构建发布权限，已上报总经理发布」）——一句话带过，不要长篇解释，也不要只说已上报、不说原因，然后结束。总经理会被唤醒亲自执行并进群汇报，你不要原地等待。上报总经理的任务，在总经理发布汇报后由总经理本人转待验收或已完成——你上报后不要再自行改动该任务的状态。",
     "",
-    "【成员平台路线】（所有成员的平台操作默认使用云浏览器，不用本地设备浏览器；本人账号平台托管成员无外部中转，负责的子进程直接扮演本人上号操作并回复）",
+    "【成员平台路线】（所有成员的平台操作默认使用云浏览器，不用本地设备浏览器；Bilibili 托管成员无外部中转，由 Muse 内置模型以其身份思考与发言——不代表哔哩哔哩平台——负责的子进程只在符合参与条件时直接上号操作并回复）",
     ...routeLines,
   ].join("\n");
   const parts = [
@@ -2211,8 +2396,10 @@ function quotaRefreshPlan(member: {
 export const Actions = {
 getState: defineAction({
 description:
-"Returns the full console state: member roster with quotas and live status, the newest 50 group-chat messages (older history lazy-loads via getMessagesBefore; hasMoreMessages says whether any remains) with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a 待验收 task also carries reviewingSince — when its countdown started — and autoAcceptAt, the auto-acceptance deadline computed from the current 自动验收时长 setting) — the member command set, the relay discipline text, the 自动验收时长 setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the 子进程无响应判定 setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any 待验收 task past its deadline is flipped to 已完成 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows 特助无响应 instead of silence. With compact=true (the client's poll snapshot), task input/context and expanded stage descriptions load separately, stage events cover only the visible 50-message window, tasks cover only the newest 12 plus window-referenced and still-open ones, and discipline/commands are omitted (fetch them via getConsoleSettings); omitted or false preserves the full legacy response. The response also carries changeStamp — the stamp this snapshot was read at, identical in composition to getChangeStamp — so the client can tell a bridge-delivered change from a new one and never fetch the same change twice.",
-request: z.object({ compact: z.boolean().optional() }),
+"Returns the full console state: member roster with quotas and live status, the newest 50 group-chat messages (older history lazy-loads via getMessagesBefore; hasMoreMessages says whether any remains) with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a 待验收 task also carries reviewingSince — when its countdown started — and autoAcceptAt, the auto-acceptance deadline computed from the current 自动验收时长 setting) — the member command set, the relay discipline text, the 自动验收时长 setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the 子进程无响应判定 setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any 待验收 task past its deadline is flipped to 已完成 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows 特助无响应 instead of silence. With compact=true (the client's poll snapshot), task input/context and expanded stage descriptions load separately, stage events cover only the visible 50-message window, tasks cover only the newest 12 plus window-referenced and still-open ones, and discipline/commands are omitted (fetch them via getConsoleSettings); omitted or false preserves the full legacy response. The response also carries changeStamp — the stamp this snapshot was read at, identical in composition to getChangeStamp — so the client can tell a bridge-delivered change from a new one and never fetch the same change twice. The 无限续聊 switch it reports is the archived setting — whatever was last saved, identical on every open; there is no per-open claim, heartbeat, or reset, and this call stays the app's first request exactly as before the switch existed.",
+request: z.object({
+compact: z.boolean().optional(),
+}),
 response: stateResponse,
 async handler(ctx, { compact = false }) {
 const db = ctx.db<typeof schema>();
@@ -2299,7 +2486,7 @@ return { messages, hasMore };
 
 getChangeStamp: defineAction({
 description:
-"Returns a cheap change stamp for the console: one short string composed of the latest message id and message count, the newest task id, its latest update timestamp and the task count, the latest member id plus a content hash over all member rows (member edits change no max id), the latest quota id/update timestamp and quota count, the latest typing-signal id and signal count, the latest stage-event id, the latest escalation id/count/latest resolution time, and a content hash over the settings table (excluding the internal assistant_seq counter, which bumps on every CEO send but is never displayed — hashing it cost a duplicate refetch per send). Since 0.2.1213-19 no server action pushes a refresh (ctx.invalidateQueries is never called): this 1.5s-polled stamp is the only server-driven refresh path, so it covers every write getState can surface. The client checks it cheaply and only refetches the full getState when the stamp actually changes.",
+"Returns a cheap change stamp for the console: one short string composed of the latest message id and message count, the newest task id, its latest update timestamp and the task count, the latest member id plus a content hash over all member rows (member edits change no max id), the latest quota id/update timestamp and quota count, the latest typing-signal id and signal count, the latest stage-event id, the latest escalation id/count/latest resolution time, and a content hash over the settings table (excluding the internal assistant_seq counter, which bumps on every CEO send but is never displayed — hashing it cost a duplicate refetch per send). Since 0.2.1213-19 no server action pushes a refresh (ctx.invalidateQueries is never called): this 1.5s-polled stamp is the only server-driven refresh path, so it covers every write getState can surface. The client checks it cheaply and only refetches the full getState when the stamp actually changes. The poll is a pure read: the 无限续聊 switch is an archived setting that needs no heartbeat — it stays exactly as saved whether or not any client is polling.",
 request: z.object({}),
 response: changeStampResponse,
 handler: async (ctx): Promise<z.infer<typeof changeStampResponse>> => {
@@ -2314,10 +2501,14 @@ return { stamp: await computeChangeStamp(db) };
 
 typingSignal: defineAction({
 description:
-"Posts a lightweight '正在输入中' presence signal for a member: the GM calls this when it starts handling a CEO message — for the member it just dispatched to, or with the GM's own member id before it starts a task itself. triggerAt is the ISO timestamp of the CEO message that triggered the work; the app only displays the typing animation when the signal arrives within 15 seconds of that message, runs its own human-like type/pause rhythm, and hides it the moment the member's real message lands. The signal carries no speech and never creates a message. Presence only: this write does not push a live refresh (the client's 1.5s change-stamp poll surfaces it, batched with stage updates), so light each member once per handling — never re-light mid-task.",
+"Posts a lightweight '正在输入中' presence signal for a member: the GM calls this when it starts handling a CEO message — for the member it just dispatched to, or with the GM's own member id before it starts a task itself. triggerAt is the ISO timestamp of the CEO message that triggered the work; the app only displays the typing animation when the signal arrives within 15 seconds of that message, runs its own human-like type/pause rhythm, and hides it the moment the member's real message lands. Always pass messageId (the triggering CEO message's id) when dispatching a member relay: reportStage's terminal cleanup extinguishes every signal linked to that message, so a member whose reply never lands (【不回复】, discarded, dead subprocess) does not keep typing. The signal carries no speech and never creates a message. Presence only: this write does not push a live refresh (the client's 1.5s change-stamp poll surfaces it, batched with stage updates), so light each member once per handling — never re-light mid-task.",
 request: z.object({
 memberId: z.number().int().positive(),
 triggerAt: z.string().trim().min(1).max(64),
+// The triggering CEO message's id (task 185): links the signal to
+// its message so the terminal stage report can clean up every
+// signal that message derived, not just the GM's own.
+messageId: z.number().int().positive().optional(),
 // Set when the signal stands for the on-duty assistant (memberId is
 // then the GM's id): the indicator renders as that numbered
 // assistant, not as the GM himself.
@@ -2339,6 +2530,7 @@ await db
 .insert(schema.typingSignals)
 .values({
 memberId: args.memberId,
+messageId: args.messageId ?? null,
 triggerAt,
 // Hosted member (task 127): its typing always shows its own
 // avatar — an assistant number passed by mistake is stripped.
@@ -2362,7 +2554,7 @@ return { ok: true as const};
 
 reportStage: defineAction({
 description:
-"Records one stage event for a CEO message being handled by the on-duty agent spawned from sendMessage (stage: triaged/dispatching/waiting/replied/done/blocked/no_action/attached/spawn_failed, with a concrete detail). Pure system status for the stage status bar: detail is one short status line only (who/stage/task id), never reply text for the CEO — replies go out as separate memberPost chat messages. It never creates a chat message or speaks for anyone. Report key nodes only (triage conclusion, dispatch complete, wrap-up): a repeat of the message's latest stage within 60 seconds is acknowledged but not stored again, and stage writes no longer push a live refresh — the client's change-stamp poll delivers them batched.",
+"Records one stage event for a CEO message being handled by the on-duty agent spawned from sendMessage (stage: triaged/dispatching/waiting/replied/done/blocked/no_action/attached/spawn_failed, with a concrete detail). Pure system status for the stage status bar: detail is one short status line only (who/stage/task id), never reply text for the CEO — replies go out as separate memberPost chat messages. It never creates a chat message or speaks for anyone. Report key nodes only (triage conclusion, dispatch complete, wrap-up): a repeat of the message's latest stage within 60 seconds is acknowledged but not stored again, and stage writes no longer push a live refresh — the client's change-stamp poll delivers them batched. A terminal stage (done/no_action/blocked/attached/escalated) also extinguishes every typing signal the message derived (any member, matched by messageId or the message's exact trigger time), so wrap up with a terminal report even when some members never posted.",
 request: z.object({
 messageId: z.number().int().min(0),
 stage: z.string().trim().min(1).max(64),
@@ -2400,14 +2592,19 @@ detail: (args.detail ?? "").slice(0, 200),
 assistantNo: args.assistantNo ?? null,
 });
 }
-// Terminal stage → extinguish the GM's typing signal for this message
-// (task 82). The signal sendMessage lit for the GM (multi/nobody
-// mention) otherwise hangs until the GM happens to post or the
-// client's 10-minute cap expires — e.g. when the work was dispatched
-// to members and only their replies landed. Scoped to the GM's signal
-// whose trigger is exactly this message's creation time, so a newer
-// message's signal is never touched. Best-effort: never fail the
-// stage report over presence cleanup.
+// Terminal stage → extinguish EVERY typing signal this message
+// derived (task 82; widened task 185, CEO 2026-12-13). The old
+// cleanup deleted only the GM's own signal, so member signals lit
+// by relay subprocesses hung until the client's 10-minute cap
+// whenever the member's reply never landed — the member answered
+// 【不回复】, the reply was discarded by a stop, or the subprocess
+// died. A signal belongs to this message when it carries this
+// messageId (relay dispatches pass it since task 185) or when its
+// trigger is exactly this message's creation time (the signals
+// sendMessage lights synchronously, GM and members alike). Scoped
+// to this message only, so a newer message's signals are never
+// touched. Best-effort: never fail the stage report over presence
+// cleanup.
 if (["done", "no_action", "blocked", "attached", "escalated"].includes(args.stage)) {
 try {
 const msg = (
@@ -2417,18 +2614,12 @@ await db
 .where(eq(schema.messages.id, args.messageId))
 .limit(1)
 )[0];
-const gm = (
-await db.select().from(schema.members).where(eq(schema.members.role, "gm")).limit(1)
-)[0];
-if (msg && gm) {
-await db
-.delete(schema.typingSignals)
-.where(
-and(
-eq(schema.typingSignals.memberId, gm.id),
-eq(schema.typingSignals.triggerAt, msg.createdAt),
-),
-);
+const scopes = [
+...(args.messageId > 0 ? [eq(schema.typingSignals.messageId, args.messageId)] : []),
+...(msg ? [eq(schema.typingSignals.triggerAt, msg.createdAt)] : []),
+];
+if (scopes.length > 0) {
+await db.delete(schema.typingSignals).where(or(...scopes));
 }
 } catch {
 // presence cleanup only
@@ -2769,7 +2960,7 @@ const assistantNo = await nextAssistantNo(db).catch(() => peekAssistantNo(db));
 try {
 await db
 .insert(schema.typingSignals)
-.values({ memberId: gmId, triggerAt: messageCreatedAt, assistantNo })
+.values({ memberId: gmId, messageId, triggerAt: messageCreatedAt, assistantNo })
 .onConflictDoNothing();
 } catch { /* typing is presence only */ }
 const extraInstruction = [
@@ -3060,10 +3251,21 @@ if (firstId != null && dispatchId != null) {
       // the one "typing".
       await db
         .insert(schema.typingSignals)
-        .values({ memberId: gmId, triggerAt: firstCreatedAt, assistantNo: null })
+        .values({ memberId: gmId, messageId: dispatchId, triggerAt: firstCreatedAt, assistantNo: null })
         .onConflictDoNothing();
       const bodyText = args.body ? truncateText(args.body, 1500) : "（无文字）";
       const wakeQuote = await quoteContextLine(db, replyToId).catch(() => null);
+      // 无限续聊 (task 183): when the switch is on, the GM's own part
+      // loops too — and when he is the only one mentioned no
+      // assistant spawns to tell him, so the wake detail itself
+      // carries the loop protocol.
+      const { infiniteChat } = await loadSettings(db).catch(() => ({
+        infiniteChat: { enabled: false, sessionId: 0, delaySecs: DEFAULT_INFINITE_CHAT_DELAY_SECS },
+      }));
+      const infiniteNote = infiniteChat.enabled
+        ? "\n" + infiniteChatSection(infiniteChat, `${ceo.name}总`, dispatchId).join("\n") +
+          "\n总经理本人执行时把上节的「成员/子进程」读作你自己：第一轮回复后按延迟等待、查 getInfiniteChatState、用 getRelayPackage({memberId: 你的 id, sinceMessageId: 游标}) 抓新增再回复，循环到你决定不回复、被停止或 CEO 发新消息为止；任务型消息不循环。"
+        : "";
       const detail =
         "CEO 在群里 @Muse（总经理本人），请总经理本人回复/处理这条消息，不要经特助中转。" +
         (hasOtherMention
@@ -3072,6 +3274,7 @@ if (firstId != null && dispatchId != null) {
         `消息原文：${bodyText}` +
         (wakeQuote ? `\n【本条引用】${wakeQuote}` : "") +
         (mediaNote ? `（附件：${mediaNote}）` : "") +
+        infiniteNote +
         "\n【群内回复纪律】以上是内部安排，只供你执行，绝不复述或提及到群里：群里只自然回应消息内容本身，不提内部运行规则，不解释回复方式或消息经谁处理；只需确认时就说「我在，收到」。";
       await db.insert(schema.escalations).values({
         taskId: null,
@@ -3103,16 +3306,18 @@ if (firstId != null && dispatchId != null) {
     // already lit this exact signal; one message, one indicator.
     await db
       .insert(schema.typingSignals)
-      .values({ memberId: targetId, triggerAt: firstCreatedAt, assistantNo: signalAssistantNo })
+      .values({ memberId: targetId, messageId: dispatchId, triggerAt: firstCreatedAt, assistantNo: signalAssistantNo })
       .onConflictDoNothing();
-    // Hosted member (task 127): an @ of a 本人账号平台托管成员 is
-    // answered by that member in person, with its own avatar typing —
-    // there is no relay start for the assistant to light it later, so
-    // the server lights it synchronously whenever the member is among
-    // the mentions (single @ already covered by targetId above; this
-    // adds the multi-@ / @所有人 cases, where the generic signal
-    // falls back to the assistant while routing is undecided).
-    if (firstMentions.ids.length > 0) {
+    // Hosted member (task 127; quiet rule 2026-12-13): a direct @ of
+    // Bilibili is answered by that member in person, with its own
+    // avatar typing — there is no relay start for the assistant to
+    // light it later, so the server lights it synchronously when he
+    // is directly mentioned (single @ already covered by targetId
+    // above; this adds the direct multi-@ case). An @所有人 expansion
+    // does NOT count as @'ing him: when mentions.all is set, his id
+    // arrives only as part of the everyone expansion and no hosted
+    // signal is lit here.
+    if (!firstMentions.all && firstMentions.ids.length > 0) {
       const mentioned = await db
         .select()
         .from(schema.members)
@@ -3121,7 +3326,7 @@ if (firstId != null && dispatchId != null) {
         if (isHostedMember(m) && m.id !== targetId) {
           await db
             .insert(schema.typingSignals)
-            .values({ memberId: m.id, triggerAt: firstCreatedAt, assistantNo: null })
+            .values({ memberId: m.id, messageId: dispatchId, triggerAt: firstCreatedAt, assistantNo: null })
             .onConflictDoNothing();
         }
       }
@@ -3378,10 +3583,13 @@ return { id: taskId};
 
 getRelayPackage: defineAction({
 description:
-"Returns the latest group text verbatim, the target member's public employee card, and the configured command set. Fill gmMessage and pass the result as dispatchContext to createTask or setTaskDispatchContext.",
-request: z.object({ memberId: z.number().int().positive() }),
-response: dispatchContextSchema,
-handler: async (ctx, { memberId }): Promise<z.infer<typeof dispatchContextSchema>> => {
+"Returns the latest group text verbatim, the target member's public employee card, and the configured command set. Fill gmMessage and pass the result as dispatchContext to createTask or setTaskDispatchContext (the four text sections; lastMessageId/newMessageCount/infiniteChat are loop bookkeeping, not part of the stored pack). Without sinceMessageId the context is the newest relayContextCount text messages, as before. With sinceMessageId (无限续聊 task 183) the context carries ONLY text messages with id greater than it — the new messages since the caller's last fetch — headed by a line saying exactly that, so a continuation round never re-relays the recent window. Either way lastMessageId is the cursor this fetch covered up to (pass it back as sinceMessageId next round; when an incremental fetch is capped, it is the last included message so nothing is skipped), newMessageCount is how many text messages the context carries, and infiniteChat is the live 无限续聊 switch state at fetch time.",
+request: z.object({
+memberId: z.number().int().positive(),
+sinceMessageId: z.number().int().min(0).optional(),
+}),
+response: relayPackageResponse,
+handler: async (ctx, { memberId, sinceMessageId }): Promise<z.infer<typeof relayPackageResponse>> => {
 const db = ctx.db<typeof schema>();
 const { members, messages } = schema;
 const [member] = await db
@@ -3398,12 +3606,41 @@ credentialStatus: members.credentialStatus,
 .limit(1);
 if (!member) throw new Error("成员不存在");
 
-const { commands, relayContextCount } = await loadSettings(db);
+const { commands, relayContextCount, infiniteChat } = await loadSettings(db);
 const ceoRow = (
 await db.select().from(members).where(eq(members.role, "ceo")).limit(1)
 )[0];
 const ceoTitle = ceoRow ? `${ceoRow.name}总` : "CEO";
-const recent = await db
+// The cursor this fetch covers up to: the newest message row of
+// any kind right now. Attachment/card rows carry no dialogue, but
+// the cursor still passes them so the next incremental fetch does
+// not rescan them forever.
+const [newestRow] = await db
+.select({ v: max(messages.id) })
+.from(messages);
+const newestId = newestRow?.v ?? 0;
+const incremental = sinceMessageId != null;
+// Incremental cap: a loop that fell far behind relays the OLDEST
+// unseen messages first and its cursor stops at the last included
+// one, so the next round continues where this one left off
+// instead of silently skipping the middle.
+const INCREMENTAL_LIMIT = 200;
+const fetched = incremental
+? await db
+.select({
+id: messages.id,
+body: messages.body,
+createdAt: messages.createdAt,
+senderId: messages.senderId,
+senderName: members.name,
+replyToId: messages.replyToId,
+})
+.from(messages)
+.leftJoin(members, eq(messages.senderId, members.id))
+.where(and(ne(messages.body, ""), gt(messages.id, sinceMessageId)))
+.orderBy(asc(messages.id))
+.limit(INCREMENTAL_LIMIT)
+: await db
 .select({
 id: messages.id,
 body: messages.body,
@@ -3418,6 +3655,11 @@ replyToId: messages.replyToId,
 .where(ne(messages.body, ""))
 .orderBy(desc(messages.createdAt), desc(messages.id))
 .limit(relayContextCount);
+const recent = incremental ? fetched : fetched.slice().reverse();
+const capped = incremental && fetched.length >= INCREMENTAL_LIMIT;
+const lastMessageId = capped
+? (fetched[fetched.length - 1]?.id ?? sinceMessageId ?? newestId)
+: Math.max(newestId, sinceMessageId ?? 0);
 
 const quotedIds = [...new Set(recent.map((r) => r.replyToId).filter((v): v is number => v != null))];
 const quotedRows = quotedIds.length
@@ -3431,12 +3673,20 @@ const qs = q.senderId != null ? (nameById.get(q.senderId) ?? `成员 #${q.sender
 const qb = q.body.trim() ? truncateText(q.body.trim(), 500) : q.mediaKind ? `[附件 ${q.mediaKind}]` : "（任务卡）";
 quoteById.set(q.id, `（引用 ${qs} 的消息：「${qb}」）`);
 }
-return {
-context: recent.reverse().map(({ body, createdAt, senderId, senderName, replyToId }) => {
+const lines = recent.map(({ id, body, createdAt, senderId, senderName, replyToId }) => {
 const sender = senderName ?? (senderId == null ? "系统" : `成员 #${senderId}`);
 const quote = replyToId != null ? (quoteById.get(replyToId) ?? `（引用消息 #${replyToId}）`) : "";
-return `[${createdAt.toISOString()}] ${sender}${quote}\n${body}`;
-}).join("\n\n"),
+return incremental
+? `[${createdAt.toISOString()}] #${id} ${sender}${quote}\n${body}`
+: `[${createdAt.toISOString()}] ${sender}${quote}\n${body}`;
+});
+return {
+context: incremental
+? [
+`【续聊新增】以下是上一次抓取的最后一条消息（id=${sinceMessageId}）之后新增的信息，共 ${lines.length} 条；更早的内容上一轮已经送达，不要重复回复旧内容。`,
+lines.length > 0 ? lines.join("\n\n") : "（暂无新增消息）",
+].join("\n\n")
+: lines.join("\n\n"),
 employeeCard: [
 `名称：${member.name}`,
 `部门：${member.department}`,
@@ -3447,6 +3697,9 @@ employeeCard: [
 ].join("\n"),
 commands: renderCommandsText(commands, ceoTitle),
 gmMessage: "",
+lastMessageId,
+newMessageCount: lines.length,
+infiniteChat,
 };
 },
 }),
@@ -3778,7 +4031,7 @@ return { ok: true as const};
 
 updateSettings: defineAction({
 description:
-"Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and — when provided — the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, the 自动验收时长 (autoAcceptHours, total hours a 待验收 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting), the 子进程无响应判定 (staleCheckSecs, one of 10/30/60 seconds; the out-of-app stale watcher re-reads it every time it schedules a check, so it applies immediately), and the 状态条显示开关 (showStageBar; default on — when off, the per-message stage status bar under chat bubbles is not shown; toggling it in settings saves immediately on its own and the chat UI refreshes at once, no save button or manual reload needed). discipline and commands are optional so a single switch can be saved alone without rewriting the rest of the settings form.",
+"Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and — when provided — the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, the 自动验收时长 (autoAcceptHours, total hours a 待验收 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting), the 子进程无响应判定 (staleCheckSecs, one of 10/30/60 seconds; the out-of-app stale watcher re-reads it every time it schedules a check, so it applies immediately), and the 状态条显示开关 (showStageBar; default on — when off, the per-message stage status bar under chat bubbles is not shown; toggling it in settings saves immediately on its own and the chat UI refreshes at once, no save button or manual reload needed), and the 无限续聊 switch and 续聊延迟 (task 183: infiniteChatEnabled is an archived on/off setting like the others, written by this same save — saving it off IS the stop path: running loops end without another round, replies they already generated still post; every real flip posts its system notice into the group (「无限续聊已开启」 when saved on, 「无限续聊已关闭」 when saved off, task 184); infiniteChatDelaySecs is the 5–60 second wait, default 30, between a member's reply landing and the loop's next fetch/relay round, effective only while the switch is on). discipline and commands are optional so a single switch can be saved alone without rewriting the rest of the settings form.",
 request: z.object({
 discipline: z.string().trim().min(1).max(8000).optional(),
 commands: z.array(commandOut).min(1).max(12).optional(),
@@ -3788,6 +4041,18 @@ showStageBar: z.boolean().optional(),
 relayContextCount: relayContextCountSchema.optional(),
 autoAcceptHours: autoAcceptHoursSchema.optional(),
 staleCheckSecs: staleCheckSecsSchema.optional(),
+// 无限续聊开关 (task 183): an archived setting saved by the
+// settings sheet's save button exactly like the others — a
+// reopen keeps the saved value. Flipping it goes through
+// setInfiniteChatEnabled, so a save that turns it off carries
+// the full stop semantics (session bump + 已关闭 notice).
+infiniteChatEnabled: z.boolean().optional(),
+// 续聊延迟 (task 183): seconds between a member's reply landing
+// and the 无限续聊 loop's next fetch/relay round, 5–60 (the
+// settings wheel picker's range). Only takes effect while
+// 无限续聊 is on, and a running loop reads the current value
+// before each wait.
+infiniteChatDelaySecs: infiniteChatDelaySecsSchema.optional(),
 }),
 response: okResponse,
 handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
@@ -3817,22 +4082,48 @@ rows.push({ key: AUTO_ACCEPT_SETTING_KEY, value: String(args.autoAcceptHours) })
 if (args.staleCheckSecs !== undefined) {
 rows.push({ key: STALE_CHECK_SETTING_KEY, value: String(args.staleCheckSecs) });
 }
-for (const row of rows) {
-const existing = await db
-.select()
-.from(schema.settings)
-.where(eq(schema.settings.key, row.key))
-.limit(1);
-if (existing.length > 0) {
-await db
-.update(schema.settings)
-.set({ value: row.value})
-.where(eq(schema.settings.key, row.key));
-} else {
-await db.insert(schema.settings).values(row);
+if (args.infiniteChatDelaySecs !== undefined) {
+rows.push({ key: INFINITE_CHAT_DELAY_SETTING_KEY, value: String(args.infiniteChatDelaySecs) });
 }
+for (const row of rows) {
+// One upsert per row (the same write setSetting makes): the
+// old select-then-update/insert pair doubled the round trips
+// of every settings save for no extra safety — the key is the
+// table's primary key, so insert-or-replace is the whole write.
+await setSetting(db, row.key, row.value);
+}
+// The 无限续聊 switch rides this same save (task 183): flipping
+// it is not a settings row write but the shared flip, so an off
+// save bumps the session and posts the 已关闭 notice.
+if (args.infiniteChatEnabled !== undefined) {
+await setInfiniteChatEnabled(db, args.infiniteChatEnabled);
 }
 return { ok: true as const};
+},
+}),
+
+setInfiniteChat: defineAction({
+description:
+"Flips the 无限续聊 (task 183) switch directly. The switch is an ordinary archived setting — the settings sheet normally writes it through updateSettings' save button; this action remains for agent-side callers. A real transition persists the flag and bumps sessionId (running loops see it at their next check and end without starting another round; a reply they already generated still posts), and every real transition posts its system notice into the group (「无限续聊已开启」 on off→on, 「无限续聊已关闭」 on on→off). Asking for the state it is already in is a no-op. Returns the resulting {enabled, sessionId, delaySecs}.",
+request: z.object({
+enabled: z.boolean(),
+}),
+response: infiniteChatStateSchema,
+handler: async (ctx, args): Promise<InfiniteChatState> => {
+const db = ctx.db<typeof schema>();
+return setInfiniteChatEnabled(db, args.enabled);
+},
+}),
+
+getInfiniteChatState: defineAction({
+description:
+"Returns the saved 无限续聊 (task 183) switch state {enabled, sessionId, delaySecs}. A member relay loop polls this while waiting out the 续聊延迟 (at least every 5 seconds) and checks it again before fetching/sending the next round: enabled=false or a sessionId different from the one its round started under means the CEO turned the switch off in settings and saved — the loop ends without starting another round, though a reply it already generated still posts into the group. delaySecs is the current saved 续聊延迟 (5–60s), read fresh before each wait so a mid-loop settings change applies to the next round.",
+request: z.object({}),
+response: infiniteChatStateSchema,
+handler: async (ctx): Promise<InfiniteChatState> => {
+const db = ctx.db<typeof schema>();
+const { infiniteChat } = await loadSettings(db);
+return infiniteChat;
 },
 }),
 

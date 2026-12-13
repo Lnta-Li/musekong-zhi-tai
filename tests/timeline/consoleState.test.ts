@@ -29,7 +29,7 @@ function stateWithUrls(sig: string, changeStamp = "1"): State {
     }],
     hasMoreMessages: false, tasks: [], commands: [], discipline: "",
     enterToSend: false, syncAppTasks: false, showStageBar: true,
-    relayContextCount: 20, autoAcceptHours: 24, staleCheckSecs: 30,
+    relayContextCount: 20, autoAcceptHours: 24, staleCheckSecs: 30, infiniteChatDelaySecs: 30, infiniteChatEnabled: false, infiniteChatSessionId: 0,
     typingSignals: [], stageEvents: [],
     assistantAvatarUrl: `https://x/assistant?sig=${sig}`,
     assistantAvatarBlobKey: "assistant",

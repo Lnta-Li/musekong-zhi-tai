@@ -21,10 +21,12 @@ Muse控制台的数据模型（SQLite，迁移在 `drizzle/`）。
   显示规则见 README；数字由总经理按已验明读法维护。
 - `settings`：键值设置。回车发送、同步App私聊任务（默认关）、中转上下文条数、
   自动验收时长、状态条显示开关 `show_stage_bar`（默认开，关掉后气泡下不渲染状态条）、子进程无响应判定 `stale_check_secs`（10/30/60 秒，默认 30，
-  应用外无回复看守每次调度现读、改完即时生效）、纪律全文、口令集、特助头像、
+  应用外无回复看守每次调度现读、改完即时生效）、无限续聊开关 `infinite_chat_enabled` 与续聊延迟 `infinite_chat_delay_secs`（5–60 秒，均普通存档设置、点保存生效；
+  会话号 `infinite_chat_session` 每次真实翻转递增，关开关落库时服务端在群里发「无限续聊已关闭」系统提示）、纪律全文、口令集、特助头像、
   特助编号计数器等。
 - `stage_events`：阶段状态事件，挂触发消息下方渲染状态条。
-- `typing_signals`：「正在输入中」信号（成员或特助）。
+- `typing_signals`：「正在输入中」信号（成员或特助）；`message_id` 关联触发
+  消息（迁移 0036），reportStage 终态时按它一并清理该消息派生的全部成员信号。
 - `escalations`：特助升级记录（pending/done），应用外监听 hook 据此唤醒总经理。
   任务 103 起，群里 @ 总经理本人（@Muse，含 @所有人）时由 `sendMessage` 服务端
   直写一条 pending 记录唤醒总经理（detail 附消息原文），并点亮总经理本人 typing、

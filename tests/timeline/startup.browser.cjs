@@ -28,7 +28,7 @@ const messages = Array.from({ length: 50 }, (_, i) => ({
 const snapshot = {
   members, messages, tasks: [], stageEvents: [], typingSignals: [], escalations: [], commands: [],
   discipline: 'fixture', hasMoreMessages: false, enterToSend: false, syncAppTasks: false,
-  showStageBar: true, relayContextCount: 20, autoAcceptHours: 24, staleCheckSecs: 30, assistantAvatarUrl: null,
+  showStageBar: true, relayContextCount: 20, autoAcceptHours: 24, staleCheckSecs: 30, infiniteChatDelaySecs: 30, infiniteChatEnabled: false, infiniteChatSessionId: 0, assistantAvatarUrl: null,
 };
 const fresh = { ...snapshot, messages: [{ ...messages[0], body: messages[0].body + '\n\nFresh snapshot' }, ...messages.slice(1)] };
 const payload = JSON.stringify({ data: fresh });
