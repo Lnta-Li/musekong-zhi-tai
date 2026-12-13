@@ -16,6 +16,17 @@ type FormEvent,
 type ReactNode
 } from "react";
 import { fetchChangeStamp, fetchConsoleState, noteChangeStamp, shareConsoleState } from "./timeline/consoleState";
+import {
+  DIAG_TOGGLE_EVENT,
+  isDiagEnabled,
+  recordDiagMount,
+  recordDiagPush,
+  recordDiagRender,
+  setDiagEnabled,
+  startDiagLongTaskObserver,
+  stopDiagLongTaskObserver,
+} from "./diagnostics";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { scheduleMarkdown } from "./timeline/markdownQueue";
 import { createPortal } from "react-dom";
 import { marked } from "marked";
@@ -34,7 +45,6 @@ CircleCheck,
 CircleHelp,
 Coins,
 Copy,
-Download,
 Eye,
 FileText,
 Globe,
@@ -66,10 +76,10 @@ import { api, type ApiResponse } from "./api";
 import { useMessages } from "./timeline/useMessages";
 import { createDraft, DraftFields } from "./timeline/draft";
 import { TimelineViewport } from "./timeline/viewport";
-import { attachChatOverscroll } from "./chatOverscroll";
 import { clipboardFiles } from "./clipboardFiles";
 import { prepareMemberImage } from "./memberImage";
 import { resolveCachedImage, useCachedImageSrc } from "./imageCache";
+import { makeChatThumbnail } from "./chatThumbnail";
 import { APP_VERSION } from "../../server/src/version";
 import type { Actions } from "../../server/src/actions";
 import logoMuse from "./assets/logo-muse.svg";
@@ -460,6 +470,19 @@ function playSendSound() {
   tone(ctx, 1180, 1320, t + 0.05, 0.1, 0.028);
 }
 
+// Task 166: a new row first slides the stream up to make room, then
+// the bubble pops in this many ms later; the receive chime is
+// scheduled for the pop, so sound and appearance land together.
+const MESSAGE_POP_DELAY_MS = 140;
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
 /** Warm two-note chime when a new message from someone else arrives. */
 function playReceiveSound() {
   const ctx = ensureAudio();
@@ -845,313 +868,27 @@ function useLongPress(
   return { handlers, consumeLongPressClick };
 }
 
-/* --------------------- viewer image long-press menu ---------------------- */
-// In the media viewer — which always shows the complete original, both
-// for a plain image tap and for the 「查看原图」 entry — a ~500ms press
-// opens the app's context menu at the press point, carrying the
-// 「下载原图」 item (see MediaViewer). Gesture arbitration: moving more
-// than the tolerance cancels the press (a pan or scroll wins), a
-// second finger cancels it outright (pinch zoom wins), and once the
-// press has fired, the click the finger lift leaves behind is
-// swallowed so it cannot also close the viewer or trigger anything
-// underneath. Desktop mice keep their existing behaviour (the native
-// right-click menu is untouched); the press is touch-driven, with the
-// same phone-width mouse simulation the context-menu long press
-// allows.
-function useViewerImageLongPress(onFire: (x: number, y: number) => void) {
-  const timerRef = useRef<number | null>(null);
-  const startRef = useRef<{ x: number; y: number } | null>(null);
-  const pointersRef = useRef(new Set<number>());
-  const firedAtRef = useRef(0);
-  const callbackRef = useRef(onFire);
-  callbackRef.current = onFire;
-
-  const cancel = useCallback(() => {
-    if (timerRef.current != null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    startRef.current = null;
-  }, []);
-
-  useEffect(() => cancel, [cancel]);
-
-  const start = useCallback((x: number, y: number, pointerType: string) => {
-    if (
-      pointerType === "mouse" &&
-      typeof window !== "undefined" &&
-      window.innerWidth >= 1024
-    ) {
-      return;
-    }
-    if (timerRef.current != null) return;
-    startRef.current = { x, y };
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null;
-      const s = startRef.current;
-      startRef.current = null;
-      if (!s) return;
-      firedAtRef.current = Date.now();
-      try {
-        window.getSelection()?.removeAllRanges();
-      } catch {
-        /* selection cleanup is best-effort */
-      }
-      try {
-        navigator.vibrate?.(10);
-      } catch {
-        /* haptics are best-effort */
-      }
-      callbackRef.current(s.x, s.y);
-    }, LONG_PRESS_MS);
-  }, []);
-
-  const move = useCallback(
-    (x: number, y: number) => {
-      const s = startRef.current;
-      if (!s || timerRef.current == null) return;
-      if (Math.hypot(x - s.x, y - s.y) > LONG_PRESS_TOLERANCE) cancel();
-    },
-    [cancel],
-  );
-
-  const pressHandlers = {
-    onPointerDown: (e: RPointerEvent) => {
-      pointersRef.current.add(e.pointerId);
-      // A second finger means a pinch: the zoom gesture wins outright.
-      if (pointersRef.current.size > 1) {
-        cancel();
-        return;
-      }
-      start(e.clientX, e.clientY, e.pointerType);
-    },
-    onPointerMove: (e: RPointerEvent) => {
-      move(e.clientX, e.clientY);
-    },
-    onPointerUp: (e: RPointerEvent) => {
-      pointersRef.current.delete(e.pointerId);
-      cancel();
-    },
-    onPointerCancel: (e: RPointerEvent) => {
-      pointersRef.current.delete(e.pointerId);
-      cancel();
-    },
-    onPointerLeave: (e: RPointerEvent) => {
-      pointersRef.current.delete(e.pointerId);
-      cancel();
-    },
-    onTouchStart: (e: RTouchEvent) => {
-      if (e.touches.length > 1) {
-        cancel();
-        return;
-      }
-      const t = e.touches[0];
-      if (t) start(t.clientX, t.clientY, "touch");
-    },
-    onTouchMove: (e: RTouchEvent) => {
-      if (e.touches.length > 1) {
-        cancel();
-        return;
-      }
-      const t = e.touches[0];
-      if (t) move(t.clientX, t.clientY);
-    },
-    onTouchEnd: () => cancel(),
-    onTouchCancel: () => cancel(),
-  };
-
-  // Capture-phase click guard for the whole viewer: when the long
-  // press just fired, swallow the click the finger lift produces
-  // before it can reach the close button or anything else.
-  const guardClickCapture = (e: React.MouseEvent) => {
-    if (firedAtRef.current !== 0 && Date.now() - firedAtRef.current < 500) {
-      e.preventDefault();
-      e.stopPropagation();
-      firedAtRef.current = 0;
-    }
-  };
-
-  return { pressHandlers, guardClickCapture };
-}
-
-// Saves an original chat image through the browser's own save
-// capability (task 137, CEO 2026-12-11: 「下载原图」 in the chat
-// image's right-click / long-press menu and a download button beside
-// the viewer's close button, working on desktop and mobile alike).
-// The right mechanism differs per platform, so the save branches:
-//  - iPhone / iPad (Safari and every iOS browser, all WebKit):
-//    a[download] does not save to Photos there, so the primary path
-//    is the Web Share API with a File — the system share sheet
-//    offers the native 「保存图像 / 存储到相册」 entry. iPadOS reports
-//    a desktop Macintosh UA, so it is told apart by touch points.
-//  - Desktop (Chrome / Edge / Firefox / Safari) and Android
-//    browsers: a[download] on the fetched File's object URL is a
-//    real download with the original filename — even where the
-//    share API exists (desktop Safari/Chrome), a download request
-//    must download, not open a share sheet.
-//  - If the bytes cannot be fetched at all (expired URL, CORS,
-//    offline), the original's direct URL opens in a new tab as the
-//    last resort, with a hint for saving from there.
-// navigator.share must be invoked from inside the user-gesture
-// task, so callers prefetch the File before the tap lands
-// (MediaViewer on open, the message menu on open) and hand the
-// ready File straight in — no await sits between the tap and the
-// share call on the iOS path. Every outcome is reported honestly
-// through onNotify — a cancelled share sheet stays silent, and a
-// failure says so.
-type FileShareNavigator = Navigator & {
-  canShare?: (data: { files: File[] }) => boolean;
-  share?: (data: { files: File[] }) => Promise<void>;
-};
-
-function isAppleTouchDevice(): boolean {
-  if (typeof navigator === "undefined") return false;
-  const ua = navigator.userAgent;
-  return (
-    /iP(hone|ad|od)/.test(ua) ||
-    // iPadOS 13+ masquerades as desktop Safari on a Mac.
-    (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
-  );
-}
-
-const IMAGE_EXT_BY_MIME: Record<string, string> = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/gif": "gif",
-  "image/webp": "webp",
-  "image/avif": "avif",
-  "image/svg+xml": "svg",
-  "image/bmp": "bmp",
-  "image/heic": "heic",
-  "image/heif": "heif",
-};
-
-// The saved file keeps the original name; when that name carries no
-// extension (some generated images arrive bare), one is derived
-// from the actual bytes' type so the download opens as an image
-// everywhere instead of an extensionless mystery file.
-function originalImageFileName(media: Media, blobType: string): string {
-  const name = (media.name || "image").trim() || "image";
-  if (/\.[A-Za-z0-9]{2,5}$/.test(name)) return name;
-  const ext =
-    IMAGE_EXT_BY_MIME[blobType] ??
-    IMAGE_EXT_BY_MIME[media.mime ?? ""] ??
-    "png";
-  return `${name}.${ext}`;
-}
-
-async function fetchImageFile(media: Media): Promise<File | null> {
-  if (!media.url) return null;
+// Original-image URL helper. Task 163 (CEO 2026-12-13) removed
+// every in-app download entry — the chat menu's 「下载原图」 and
+// the viewer's download button — along with the share/prefetch
+// machinery behind them; saving now happens only through the
+// preview image's browser-native menu (task 160续2), and the
+// preview <img> points at the original's own (relative) URL, which
+// the browser resolves in-document for both display and save.
+// What remains: absoluteOriginalUrl absolutizes the relative
+// "./blobs/<key>" path ctx.blobs.getUrl signs against
+// document.baseURI, for the file viewer's 「打开文件」 anchor —
+// that link is opened by the shell outside this document, where a
+// relative href lands on about:blank (task 160续).
+function absoluteOriginalUrl(url: string): string {
   try {
-    // Bytes come from the blob-key image cache when present (the
-    // thumbnail already cached them); resolveCachedImage falls
-    // back to the signed URL, fetched force-cache as before.
-    const cached = await resolveCachedImage(media.blobKey, media.url);
-    const res = await fetch(cached ?? media.url, { cache: "force-cache" });
-    if (!res.ok) return null;
-    const blob = await res.blob();
-    const type = blob.type || media.mime || "image/png";
-    return new File([blob], originalImageFileName(media, type), { type });
+    const abs = new URL(url, document.baseURI);
+    return abs.protocol === "http:" || abs.protocol === "https:"
+      ? abs.href
+      : url;
   } catch {
-    return null;
+    return url;
   }
-}
-
-function canShareImageFile(file: File): boolean {
-  const nav = navigator as FileShareNavigator;
-  try {
-    return (
-      typeof nav.canShare === "function" &&
-      typeof nav.share === "function" &&
-      nav.canShare({ files: [file] })
-    );
-  } catch {
-    return false;
-  }
-}
-
-// Invokes the system share sheet for the image file (the iOS save
-// path). Returns true when the sheet was invoked; a non-abort
-// failure falls back to a plain download of the same File.
-function shareImageFile(
-  file: File,
-  onNotify?: (text: string) => void,
-): boolean {
-  if (!canShareImageFile(file)) return false;
-  const nav = navigator as FileShareNavigator;
-  void nav.share!({ files: [file] }).then(
-    () => onNotify?.("已保存"),
-    (err: unknown) => {
-      // The user dismissed the sheet — not a failure, stay silent.
-      if (err instanceof DOMException && err.name === "AbortError") return;
-      downloadImageFile(file, onNotify);
-    },
-  );
-  return true;
-}
-
-// a[download] hand-off for a ready File (desktop + Android path,
-// and the fallback when file sharing is unavailable or itself
-// fails). The object URL lives a while after the click: some
-// browsers (Safari especially) resolve the download lazily, and
-// revoking too early can abort the save.
-function downloadImageFile(file: File, onNotify?: (text: string) => void) {
-  try {
-    const objectUrl = URL.createObjectURL(file);
-    const a = document.createElement("a");
-    a.href = objectUrl;
-    a.download = file.name || "image";
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
-    onNotify?.("已开始下载");
-  } catch {
-    onNotify?.("保存失败，请重试");
-  }
-}
-
-// The 「下载原图」 action shared by the chat menu item, the viewer
-// download button and the viewer's long-press menu. With the
-// prefetched File ready, the platform branch runs synchronously
-// inside the click task, keeping the gesture chain the Web Share
-// API requires on iOS; if the fetch is somehow still in flight it
-// is awaited first (a cached same-URL fetch lands well inside the
-// browser's transient-activation window).
-function saveOriginalImage(
-  media: Media,
-  readyFile: File | null,
-  pendingFile: Promise<File | null> | null,
-  onNotify?: (text: string) => void,
-) {
-  const deliver = (file: File) => {
-    if (isAppleTouchDevice() && shareImageFile(file, onNotify)) return;
-    downloadImageFile(file, onNotify);
-  };
-  if (readyFile) {
-    deliver(readyFile);
-    return;
-  }
-  void (async () => {
-    const file =
-      (pendingFile ? await pendingFile : null) ?? (await fetchImageFile(media));
-    if (!file) {
-      if (media.url) {
-        window.open(media.url, "_blank", "noopener,noreferrer");
-        onNotify?.(
-          isAppleTouchDevice() ||
-            window.matchMedia("(pointer: coarse)").matches
-            ? "已打开原图，长按图片可保存"
-            : "已打开原图，可右键另存为",
-        );
-      } else {
-        onNotify?.("保存失败，请重试");
-      }
-      return;
-    }
-    deliver(file);
-  })();
 }
 
 /* --------------------------------- avatar --------------------------------- */
@@ -1172,6 +909,10 @@ function Avatar({
   if (member.avatarUrl) {
     return (
       <img
+        // Task 159: marks the disc itself, so opening the profile
+        // card can capture the avatar circle (not the whole sidebar
+        // cell / row rectangle) as the expand origin.
+        data-member-avatar=""
         src={cachedAvatar ?? undefined}
         alt={member.name}
         draggable={false}
@@ -1192,6 +933,7 @@ function Avatar({
   if (src) {
     return (
       <span
+        data-member-avatar=""
         className="long-press-target flex shrink-0 select-none items-center justify-center overflow-hidden rounded-full"
         style={{
           width: size,
@@ -1216,6 +958,7 @@ function Avatar({
   return (
     <div
       aria-hidden
+      data-member-avatar=""
       className="long-press-target flex shrink-0 select-none items-center justify-center rounded-full font-semibold text-white"
       style={{
         width: size,
@@ -1227,6 +970,127 @@ function Avatar({
     >
       {member.initials}
     </div>
+  );
+}
+
+// Task 159 (CEO, 2026-12-13): the avatar face that rides inside the
+// profile panel while it morphs out of / back into the sidebar avatar
+// disc. It fills the whole panel box as an SVG stretched with
+// preserveAspectRatio="none": the panel's expand transform scales
+// non-uniformly (disc size / panel size per axis), which exactly
+// cancels the stretch, so at the disc end the face is pixel-identical
+// to the avatar in the sidebar — same crop, same logo letterbox, same
+// initials — and it crossfades with the card content as the shape
+// grows from circle to popup (and back), instead of a plain white
+// rectangle shrinking into the avatar area. Rendered only during the
+// expand/shrink (Sheet's expandMorph overlay, opacity 0 at rest).
+function AvatarMorphFace({ member }: { member: Member }) {
+  const cachedAvatar = useCachedImageSrc(member.avatarBlobKey, member.avatarUrl);
+  const logoSrc = member.avatarKey ? AVATAR_IMAGES[member.avatarKey] : undefined;
+  return (
+    <svg
+      viewBox="0 0 100 100"
+      preserveAspectRatio="none"
+      className="absolute inset-0 h-full w-full select-none"
+      aria-hidden
+    >
+      {member.avatarUrl ? (
+        <>
+          <rect width="100" height="100" fill="var(--surface-2)" />
+          {cachedAvatar && (
+            <image
+              href={cachedAvatar}
+              width="100"
+              height="100"
+              preserveAspectRatio="xMidYMid slice"
+            />
+          )}
+        </>
+      ) : logoSrc ? (
+        <>
+          <rect width="100" height="100" fill="#ffffff" />
+          <image
+            href={logoSrc}
+            x="14"
+            y="14"
+            width="72"
+            height="72"
+            preserveAspectRatio="xMidYMid meet"
+          />
+        </>
+      ) : (
+        <>
+          <defs>
+            <linearGradient id="avatar-morph-gradient" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={member.color} />
+              <stop offset="100%" stopColor={`${member.color}cc`} />
+            </linearGradient>
+          </defs>
+          <rect width="100" height="100" fill="url(#avatar-morph-gradient)" />
+          <text
+            x="50"
+            y="50"
+            textAnchor="middle"
+            dominantBaseline="central"
+            fill="#ffffff"
+            fontSize="42"
+            fontWeight="600"
+          >
+            {member.initials}
+          </text>
+        </>
+      )}
+    </svg>
+  );
+}
+
+// Task 159 follow-up (CEO, 2026-12-13): the grid's last cell
+// (拉入新成员) gets the same treatment as a member avatar — its
+// sheet pops out of the dashed disc itself and shrinks back into
+// it, instead of growing/shrinking as the whole cell rectangle
+// (name capsule included) in plain white. This is that disc's
+// face, riding inside the add-member panel exactly like
+// AvatarMorphFace rides inside the profile panel: an SVG stretched
+// with preserveAspectRatio="none" so the panel's non-uniform
+// expand scale cancels the stretch and the disc end matches the
+// sidebar disc — window background, dashed accent ring, UserPlus
+// glyph at the grid cell's 20px-in-54px proportion (the list
+// layout's 44px disc is near enough) — crossfading with the sheet
+// content on the way out and back. Glyph paths are lucide's
+// user-plus, the same icon the disc renders.
+function AddMemberMorphFace() {
+  return (
+    <svg
+      viewBox="0 0 100 100"
+      preserveAspectRatio="none"
+      className="absolute inset-0 h-full w-full select-none"
+      aria-hidden
+    >
+      <rect width="100" height="100" fill="var(--window-bg)" />
+      <circle
+        cx="50"
+        cy="50"
+        r="48.6"
+        fill="none"
+        stroke="color-mix(in srgb, var(--accent) 55%, transparent)"
+        strokeWidth="2.8"
+        strokeDasharray="7.5 5.5"
+      />
+      <svg x="31.5" y="31.5" width="37" height="37" viewBox="0 0 24 24">
+        <g
+          fill="none"
+          stroke="var(--accent)"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+          <circle cx="9" cy="7" r="4" />
+          <line x1="19" x2="19" y1="8" y2="14" />
+          <line x1="22" x2="16" y1="11" y2="11" />
+        </g>
+      </svg>
+    </svg>
   );
 }
 
@@ -1268,7 +1132,7 @@ function ChatAvatar({
       onClick={(e) => {
         e.stopPropagation();
         if (e.detail > 0 && suppressClick.current) return;
-        onOpen(member, captureExpandOrigin(e.currentTarget));
+        onOpen(member, captureAvatarExpandOrigin(e.currentTarget));
       }}
       onContextMenu={(e) => {
         suppressClick.current = true;
@@ -1548,7 +1412,7 @@ export type MenuItem = {
   label: string;
   icon?: ReactNode;
   danger?: boolean;
-  onSelect: () => void;
+  onSelect?: () => void;
 };
 
 export type MenuState = { x: number; y: number; items: MenuItem[] } | null;
@@ -1599,27 +1463,40 @@ function ContextMenu({
           transformOrigin: `${menu.x - left}px ${menu.y - top}px`,
         }}
       >
-        {menu.items.map((item, i) => (
-          <button
-            key={i}
-            type="button"
-            role="menuitem"
-            className="pressable flex w-full items-center gap-2.5 px-3.5 text-left text-[15px]"
-            style={{
-              minHeight: 42,
-              color: item.danger ? "var(--red)" : "var(--text)",
-            }}
-            onClick={() => {
-              onClose();
-              item.onSelect();
-            }}
-          >
-            <span className="flex w-5 shrink-0 items-center justify-center" style={{ color: item.danger ? "var(--red)" : "var(--dim-2)" }}>
-              {item.icon}
-            </span>
-            {item.label}
-          </button>
-        ))}
+        {menu.items.map((item, i) => {
+          const itemClassName =
+            "pressable flex w-full items-center gap-2.5 px-3.5 text-left text-[15px]";
+          const itemStyle: React.CSSProperties = {
+            minHeight: 42,
+            color: item.danger ? "var(--red)" : "var(--text)",
+            textDecoration: "none",
+            boxSizing: "border-box",
+          };
+          const itemContent = (
+            <>
+              <span className="flex w-5 shrink-0 items-center justify-center" style={{ color: item.danger ? "var(--red)" : "var(--dim-2)" }}>
+                {item.icon}
+              </span>
+              {item.label}
+            </>
+          );
+          const handleSelect = () => {
+            onClose();
+            item.onSelect?.();
+          };
+          return (
+            <button
+              key={i}
+              type="button"
+              role="menuitem"
+              className={itemClassName}
+              style={itemStyle}
+              onClick={handleSelect}
+            >
+              {itemContent}
+            </button>
+          );
+        })}
       </div>
     </div>
   );
@@ -1832,6 +1709,42 @@ function TaskActionRow({ task, onRework }: {
 // when auto-acceptance is off (or the task is not reviewing)
 // autoAcceptAt is null and nothing renders. Task 101: rendered ONLY
 // in the task details window — never on the card itself.
+// On-demand surfaces (task board, prompt-archive sheet, task
+// details) fetch once when they open and are NOT part of the polled
+// getState snapshot — they used to stay stale for as long as they
+// were open (CEO-noted cost of the poll-only refresh, 2026-12-13).
+// This hook observes the shared ["changeStamp"] query that App
+// polls every 1.5s (a disabled observer still receives its cache
+// updates, so this adds no extra requests) and invalidates the
+// given query key whenever the stamp moves past the value seen when
+// the surface mounted — an open surface quietly refetches on real
+// changes only, never on a timer of its own.
+function useRefreshOnChangeStamp(queryKey: readonly unknown[]) {
+  const queryClient = useQueryClient();
+  const stampQuery = useQuery({
+    queryKey: ["changeStamp"],
+    queryFn: () => fetchChangeStamp(),
+    enabled: false,
+  });
+  const keyJson = JSON.stringify(queryKey);
+  const seenStampRef = useRef<string | null>(null);
+  useEffect(() => {
+    const stamp = stampQuery.data?.stamp;
+    if (stamp == null) return;
+    if (seenStampRef.current == null) {
+      // First stamp seen is the baseline: the surface just fetched
+      // its own data at (or after) this point.
+      seenStampRef.current = stamp;
+      return;
+    }
+    if (stamp === seenStampRef.current) return;
+    seenStampRef.current = stamp;
+    void queryClient.invalidateQueries({
+      queryKey: JSON.parse(keyJson) as unknown[],
+    });
+  }, [stampQuery.data, queryClient, keyJson]);
+}
+
 function useNowTick(active: boolean, intervalMs = 30_000): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -2022,6 +1935,77 @@ function captureExpandOrigin(el: Element | null | undefined): ExpandOrigin | nul
   };
 }
 
+// Task 159 (CEO, 2026-12-13): the profile card must pop out of the
+// avatar disc itself — a circle — not out of the rectangular sidebar
+// cell / row that was tapped (that rectangle, name capsule included,
+// is what the panel used to grow from and shrink back into as a plain
+// white box). Capture the disc inside the tapped container; its live
+// element rides along so the close can re-measure the disc's current
+// rect (hover scale gone by then) and land exactly on it.
+function captureAvatarExpandOrigin(
+  container: Element | null | undefined,
+): ExpandOrigin | null {
+  if (!container) return null;
+  const disc = container.querySelector("[data-member-avatar]") ?? container;
+  return captureExpandOrigin(disc);
+}
+
+// Task 159 follow-up: same for the 拉入新成员 entry (grid cell and
+// list row alike) — capture its dashed disc, not the whole
+// cell/row rectangle, so the add-member sheet pops out of the
+// circle and lands back on it (live element re-measured on close,
+// as with the avatar disc).
+function captureAddMemberExpandOrigin(
+  container: Element | null | undefined,
+): ExpandOrigin | null {
+  if (!container) return null;
+  const disc = container.querySelector("[data-add-member-disc]") ?? container;
+  return captureExpandOrigin(disc);
+}
+
+// Task 174 (CEO, 2026-12-13): task-card and member-profile popups
+// used to open first and load after — the task detail/dispatch text
+// is fetched on demand (compact state omits it) and the profile's
+// cover/avatar bytes resolve through the image cache, so the panel
+// animated in at one size and then grew when the missing content
+// landed. Clicking now loads everything the popup will show BEFORE
+// it opens, so the entrance animation already runs at the final
+// size. The wait is capped: a hung fetch must not swallow the
+// click — past the cap the popup opens anyway and shows its usual
+// loading/error state, exactly as before.
+const POPUP_PRELOAD_TIMEOUT_MS = 5_000;
+
+function settleWithin(promise: Promise<unknown>): Promise<void> {
+  return Promise.race([
+    promise.then(
+      () => undefined,
+      () => undefined,
+    ),
+    new Promise<void>((resolve) =>
+      window.setTimeout(resolve, POPUP_PRELOAD_TIMEOUT_MS),
+    ),
+  ]);
+}
+
+// Resolve (memory -> Cache Storage -> network) AND decode one popup
+// image, so its first painted frame is the finished picture rather
+// than a placeholder that swaps in mid-animation.
+async function preloadPopupImage(
+  key: string | null | undefined,
+  url: string | null | undefined,
+): Promise<void> {
+  const src = await resolveCachedImage(key, url);
+  if (!src) return;
+  const img = new Image();
+  img.src = src;
+  try {
+    await img.decode();
+  } catch {
+    // Broken/undecodable image: the popup renders its placeholder,
+    // same as before — never block the open on it.
+  }
+}
+
 function expandFrames(
   panel: HTMLElement,
   origin: ExpandOrigin,
@@ -2132,6 +2116,14 @@ function useExpandAnimation(
   origin: ExpandOrigin | null | undefined,
   closing: boolean,
   slideFromBottom = false,
+  // Task 159: optional morph face inside the panel (the member
+  // profile's avatar face). When present it crossfades complementarily
+  // with the content — same delay, duration and easing, opposite
+  // opacity — so the growing circle is the avatar itself dissolving
+  // into the card, and the shrinking card gradually becomes the
+  // avatar again, never a plain white box. Its resting opacity is 0
+  // (inline); the animations below are the only thing that shows it.
+  morphRef?: RefObject<HTMLElement | null>,
 ) {
   const animations = useRef<Animation[]>([]);
   useLayoutEffect(() => {
@@ -2142,6 +2134,12 @@ function useExpandAnimation(
       ? bottomSlideFrames()
       : expandFrames(panel, origin!);
     if (!frames) return;
+    const morph = !slideFromBottom ? morphRef?.current : null;
+    // With a morph face the crossfade starts earlier than the plain
+    // content fade: the avatar face is fully opaque while the shape
+    // is still the disc, then dissolves as the card content emerges.
+    const fadeDelay = morph ? 60 : Math.round(150 / 1.5);
+    const fadeDuration = morph ? 160 : Math.round(200 / 1.5);
     animations.current = [
       panel.animate(frames, {
         duration: slideFromBottom ? SHEET_SLIDE_OPEN_MS : EXPAND_OPEN_MS,
@@ -2150,9 +2148,22 @@ function useExpandAnimation(
       ...(!slideFromBottom && contentRef.current
         ? [
             contentRef.current.animate([{ opacity: 0 }, { opacity: 1 }], {
-              delay: Math.round(150 / 1.5),
-              duration: Math.round(200 / 1.5),
+              delay: fadeDelay,
+              duration: fadeDuration,
               easing: "ease-out",
+              fill: "backwards" as FillMode,
+            }),
+          ]
+        : []),
+      ...(morph
+        ? [
+            morph.animate([{ opacity: 1 }, { opacity: 0 }], {
+              delay: fadeDelay,
+              duration: fadeDuration,
+              easing: "ease-out",
+              // Backwards fill holds the avatar face opaque from the
+              // first frame until the crossfade starts; afterwards it
+              // falls back to its resting opacity 0.
               fill: "backwards" as FillMode,
             }),
           ]
@@ -2167,9 +2178,27 @@ function useExpandAnimation(
     const panel = panelRef.current;
     if (!panel || (!origin && !slideFromBottom)) return;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    // Task 159: land on the origin element's CURRENT rect when it is
+    // still on screen — the sidebar avatar's hover scale is gone once
+    // the backdrop covers it, so the disc the card shrinks into is
+    // its resting size, not the hover-enlarged size it grew from.
+    // Off-screen / unmounted origins keep the captured rect.
+    let closeOrigin = origin;
+    if (!slideFromBottom && origin?.el?.isConnected) {
+      const live = captureExpandOrigin(origin.el);
+      if (
+        live &&
+        live.top + live.height > 0 &&
+        live.top < window.innerHeight &&
+        live.left + live.width > 0 &&
+        live.left < window.innerWidth
+      ) {
+        closeOrigin = live;
+      }
+    }
     const frames = slideFromBottom
       ? bottomSlideFrames()
-      : expandFrames(panel, origin!);
+      : expandFrames(panel, closeOrigin!);
     if (!frames) return;
     const current = getComputedStyle(panel);
     const start = {
@@ -2181,9 +2210,20 @@ function useExpandAnimation(
     const contentOpacity = contentRef.current
       ? getComputedStyle(contentRef.current).opacity
       : "1";
+    const morph = !slideFromBottom ? morphRef?.current : null;
+    const morphOpacity = morph ? getComputedStyle(morph).opacity : "0";
     animations.current.forEach((animation) => animation.cancel());
     const reverseFrames = [...frames].reverse();
     reverseFrames[0] = start;
+    // With a morph face, content and avatar face crossfade over the
+    // same window (a short hold first, so the card starts shrinking
+    // as itself, then gradually becomes the avatar; the face is fully
+    // opaque for the final settle into the disc). Closing mid-open,
+    // the face is already partly visible — start from its current
+    // opacity with no hold so nothing pops.
+    const morphMidOpen = Number.parseFloat(morphOpacity) > 0.05;
+    const fadeDelay = morph && !morphMidOpen ? 40 : 0;
+    const fadeDuration = morph ? 130 : Math.round(120 / 1.5);
     animations.current = [
       panel.animate(reverseFrames, {
         duration: slideFromBottom ? SHEET_SLIDE_CLOSE_MS : EXPAND_CLOSE_MS,
@@ -2194,8 +2234,26 @@ function useExpandAnimation(
         ? [
             contentRef.current.animate(
               [{ opacity: contentOpacity }, { opacity: 0 }],
-              { duration: Math.round(120 / 1.5), fill: "forwards" as FillMode },
+              {
+                delay: fadeDelay,
+                duration: fadeDuration,
+                easing: morph ? "ease-in-out" : undefined,
+                fill: "both" as FillMode,
+              },
             ),
+          ]
+        : []),
+      ...(morph
+        ? [
+            morph.animate([{ opacity: morphOpacity }, { opacity: 1 }], {
+              delay: fadeDelay,
+              duration: fadeDuration,
+              easing: "ease-in-out",
+              // Both fills: hold the starting opacity through the
+              // delay, then hold the avatar face opaque until the
+              // sheet unmounts on the disc.
+              fill: "both" as FillMode,
+            }),
           ]
         : []),
     ];
@@ -2270,7 +2328,17 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
   const details = useQuery({
     queryKey: ["taskDetails", task.id, task.updatedAt],
     queryFn: () => api.getTaskDetails({ taskId: task.id }),
+    // Task 174: openTaskDetails prefetches this exact key before the
+    // window mounts; without a stale window the mount would refetch
+    // at once (a second identical request per open). Live updates
+    // still land through useRefreshOnChangeStamp's invalidation
+    // below, which refetches regardless of staleness.
+    staleTime: 60_000,
   });
+  // Linked messages / stage events can land while this window is
+  // open without moving task.updatedAt (the key above) — ride the
+  // change stamp so the open window refreshes on its own.
+  useRefreshOnChangeStamp(["taskDetails"]);
   const detail = details.data?.detail ?? task.detail;
   const dispatch = details.data?.dispatchContext ?? task.dispatchContext;
   const detailStatus = details.isPending ? "正在加载…" : details.isError ? "详情加载失败" : null;
@@ -2456,11 +2524,15 @@ const TypingIndicator = memo(function TypingIndicator({
   member,
   assistantAvatarUrl,
   assistantAvatarKey,
+  exiting = false,
+  onExited,
 }: {
   signal: TypingSignal;
   member: Member;
   assistantAvatarUrl: string | null;
   assistantAvatarKey?: string | null;
+  exiting?: boolean;
+  onExited?: (id: number) => void;
 }) {
   // A signal carrying an assistant number (memberId is the GM's) is
   // the assistant typing, and renders with the shared assistant
@@ -2473,6 +2545,128 @@ const TypingIndicator = memo(function TypingIndicator({
       ? `${ASSISTANT_DEPARTMENT} ${ASSISTANT_TITLE}`
       : `${member.department} ${member.title}`;
   const [phase, setPhase] = useState<"typing" | "paused">("typing");
+  // Entrance/exit (task 171, CEO 2026-12-13): the indicator used to
+  // snap into the stream at full height with only a fade — the
+  // viewport pinned to the new bottom in the same commit, so the
+  // whole interface teleported up by the row's height and the
+  // typing row appeared in the space it had just vacated. Now it
+  // opens like a new message row: height 0 → natural (pinned to 0
+  // synchronously in this layout effect, task 171's rule — a WAAPI
+  // fill alone bites a frame late, after the pin), the viewport's
+  // resize reconcile slides the stream up frame by frame while
+  // following, and the avatar/name/bubble fade-rise in a beat
+  // later. Leaving is the mirror image: TimelineRows keeps a
+  // removed signal mounted as `exiting`, the row collapses to 0,
+  // and only then unmounts — a reply landing (or a terminal stage
+  // extinguishing the signal) no longer drops the stream by the
+  // row's height in one frame either.
+  // The root is a real timeline row (data-row-id, same shell
+  // treatment as MessageRowShell): TimelineViewport.commit()
+  // collects and individually observes it, so its growth reconciles
+  // through the same anchor/follow machinery as a message row —
+  // including the rAF smooth follow — instead of only surfacing as
+  // an anonymous content resize. The key is namespaced so it can
+  // never collide with a message row key.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
+  const enterAnimRef = useRef<Animation | null>(null);
+  useLayoutEffect(() => {
+    const el = rootRef.current;
+    // Never replay the entrance on the exiting copy: TimelineRows
+    // re-mounts a removed signal as `exiting` (it leaves the active
+    // list for a commit first), so this mount effect runs again on
+    // the way out — pressing the height to 0 here made the exit
+    // effect below measure 0 and unmount instantly, and the smooth
+    // collapse never played (task 171, CEO report 2026-12-13:
+    // typing vanished in the same poll the task card + reply
+    // landed). The exiting row starts at natural height and the
+    // exit effect collapses it.
+    if (exiting || !el || prefersReducedMotion() || typeof el.animate !== "function") return;
+    const height = el.getBoundingClientRect().height;
+    if (!(height > 0)) return;
+    el.style.overflow = "hidden";
+    el.style.height = "0px";
+    const grow = el.animate(
+      [{ height: "0px" }, { height: `${height}px` }],
+      {
+        duration: Math.round(Math.min(520, Math.max(300, 260 + height * 0.35))),
+        easing: "cubic-bezier(0.32, 0.72, 0.24, 1)",
+        fill: "backwards",
+      },
+    );
+    enterAnimRef.current = grow;
+    grow.onfinish = () => {
+      if (enterAnimRef.current === grow) enterAnimRef.current = null;
+      el.style.overflow = "";
+      el.style.height = "";
+    };
+    const rise = innerRef.current?.animate(
+      [
+        { opacity: 0, transform: "translateY(10px)" },
+        { opacity: 1, transform: "translateY(0px)" },
+      ],
+      {
+        duration: 380,
+        delay: MESSAGE_POP_DELAY_MS,
+        easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+        fill: "backwards",
+      },
+    );
+    return () => {
+      grow.cancel();
+      rise?.cancel();
+      el.style.overflow = "";
+      el.style.height = "";
+    };
+    // Mount only: a signal's entrance plays once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useLayoutEffect(() => {
+    if (!exiting) return;
+    const el = rootRef.current;
+    const done = () => onExited?.(signal.id);
+    if (!el || prefersReducedMotion() || typeof el.animate !== "function") {
+      done();
+      return;
+    }
+    enterAnimRef.current?.cancel();
+    enterAnimRef.current = null;
+    const height = el.getBoundingClientRect().height;
+    if (!(height > 0)) {
+      done();
+      return;
+    }
+    el.style.overflow = "hidden";
+    el.style.height = `${height}px`;
+    const shrink = el.animate(
+      [{ height: `${height}px` }, { height: "0px" }],
+      {
+        duration: 320,
+        easing: "cubic-bezier(0.32, 0.72, 0.24, 1)",
+        fill: "forwards",
+      },
+    );
+    const fade = innerRef.current?.animate(
+      [{ opacity: 1 }, { opacity: 0 }],
+      { duration: 200, easing: "ease-out", fill: "forwards" },
+    );
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      done();
+    };
+    shrink.onfinish = settle;
+    // A cancelled animation (hidden page, unmount race) must not
+    // strand the exiting row in the stream.
+    const timer = window.setTimeout(settle, 450);
+    return () => {
+      window.clearTimeout(timer);
+      shrink.cancel();
+      fade?.cancel();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exiting]);
 
   useEffect(() => {
     let timer: number | undefined;
@@ -2496,7 +2690,8 @@ const TypingIndicator = memo(function TypingIndicator({
   }, [signal.id]);
 
   return (
-    <div className="fade-in flex justify-start px-3 py-[3px]">
+    <div ref={rootRef} data-row-id={`typing-${signal.id}`} style={timelineRowStyle}>
+    <div ref={innerRef} className="flex justify-start px-3 py-[3px]">
       <div className="mr-2 w-9 shrink-0">
         {assistantNo != null ? (
           <AssistantAvatar url={assistantAvatarUrl} cacheKey={assistantAvatarKey} size={36} />
@@ -2527,9 +2722,11 @@ const TypingIndicator = memo(function TypingIndicator({
         </div>
       </div>
     </div>
+    </div>
   );
 }, (previous, next) =>
   previous.signal === next.signal &&
+  previous.exiting === next.exiting &&
   previous.member.id === next.member.id &&
   previous.member.name === next.member.name &&
   previous.member.department === next.member.department &&
@@ -2600,6 +2797,15 @@ function mediaBox(
 function useTimelineImage(media: Media) {
   const ref = useRef<HTMLButtonElement>(null);
   const [nearViewport, setNearViewport] = useState(false);
+  // Task 162: the bubble renders the stored compressed WebP
+  // thumbnail, never the original bytes; media.url/blobKey (the
+  // original) are only for the preview / copy paths. Thumbnails are
+  // made once at send time and stored beside the original — opening
+  // the chat only reads them, with no scan/backfill (CEO 2026-12-13,
+  // performance). An image stored without one renders its original.
+  const hasThumb = !!media.thumbBlobKey && !!media.thumbUrl;
+  const bubbleKey = hasThumb ? media.thumbBlobKey : media.blobKey;
+  const bubbleUrl = hasThumb ? media.thumbUrl : media.url;
   useEffect(() => {
     if (!media.blobKey || !media.url || nearViewport) return;
     const element = ref.current;
@@ -2616,8 +2822,11 @@ function useTimelineImage(media: Media) {
     observer.observe(element);
     return () => observer.disconnect();
   }, [media.blobKey, media.url, nearViewport]);
-  const src = useCachedImageSrc(media.blobKey, !media.blobKey || nearViewport ? media.url : null);
-  return { ref, src };
+  const cachedSrc = useCachedImageSrc(
+    bubbleKey,
+    !bubbleKey || nearViewport ? bubbleUrl : null,
+  );
+  return { ref, src: cachedSrc };
 }
 
 function ImageMedia({
@@ -2627,7 +2836,11 @@ function ImageMedia({
   media: Media;
   onOpen: (media: Media, origin?: ExpandOrigin | null) => void;
 }) {
-  const sizeKey = media.blobKey ?? media.url;
+  // The bubble renders the thumbnail (task 162): its natural size
+  // is the thumbnail's, recorded under the thumbnail's own key —
+  // never under the original's, or the preview would pin its box
+  // to thumbnail dimensions. Aspect ratio is identical either way.
+  const sizeKey = media.thumbBlobKey ?? media.blobKey ?? media.url;
   const [natural, setNatural] = useState<NaturalSize | null>(() =>
     sizeKey ? (naturalSizeCache.get(sizeKey) ?? null) : null,
   );
@@ -3023,6 +3236,79 @@ const StageBar = memo(function StageBar({
   // while this bar is on screen plays the entrance (and the box
   // extension that comes with it). A remount therefore never replays.
   const [initialIds] = useState(() => new Set(events.map((ev) => ev.id)));
+  // Entrance (task 169, CEO 2026-12-13): the bar used to snap into
+  // existence under the bubble the moment its first stage landed.
+  // Now, when it appears live, it unfolds out from under the bubble
+  // — the root height opens 0 → natural on the same quint-style
+  // ease as the fold, the frame fades/rises the last few pixels —
+  // so the stream below slides down to make room instead of
+  // jumping (the viewport's resize reconcile pins a reader at the
+  // bottom through the growth, exactly like a new row's entrance).
+  // "Live" is judged by the first event's age at mount: a bar whose
+  // first stage just landed animates; a bar mounted from history
+  // (first paint, an older page prepended, the 显示状态条 switch
+  // flipped back on over old messages, returning from background
+  // long after the stage landed) renders settled and never replays.
+  const [enterLive] = useState(() => {
+    const firstMs = Math.min(...events.map((ev) => new Date(ev.createdAt).getTime()));
+    const age = Date.now() - firstMs;
+    return Number.isFinite(age) && age >= -2000 && age < 12_000;
+  });
+  const frameRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!enterLive || prefersReducedMotion()) return;
+    const root = rootRef.current;
+    const frame = frameRef.current;
+    if (!root || typeof root.animate !== "function") return;
+    // Task 171: collapse the detail region BEFORE measuring. Its own
+    // mount effect (declared below) runs after this one, so the root
+    // still carried the region's full natural height here — the
+    // entrance animated 0 → header + detail list, overshot the
+    // settled collapsed height by the whole detail block, then
+    // snapped back down when the animation landed.
+    const region = root.querySelector<HTMLElement>(".stage-region");
+    if (region) region.style.height = "0px";
+    const height = root.getBoundingClientRect().height;
+    if (!(height > 0)) return;
+    // Task 171: pin the root to 0 synchronously, in this layout
+    // effect. A WAAPI height animation with fill backwards does not
+    // affect layout until the next frame, so the viewport commit in
+    // this same commit measured the bar at natural height and pinned
+    // the stream to that bottom; a frame later the animation's 0px
+    // shrank the content, the browser clamped scrollTop down, and
+    // the viewport read that clamp as the reader scrolling away —
+    // it dropped out of following mode and the growing bar pushed
+    // the newest message below the fold for good (most visible on
+    // 已归入已有任务： terminal, typing extinguishes in the same
+    // poll, and no reply ever arrives to re-pin). Inline height 0
+    // makes the shrink part of this commit, so the pin, the clamp
+    // and the growth all agree on one bottom.
+    root.style.overflow = "hidden";
+    root.style.height = "0px";
+    const grow = root.animate(
+      [{ height: "0px" }, { height: `${height}px` }],
+      { duration: 480, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" },
+    );
+    const rise = frame?.animate(
+      [
+        { opacity: 0, transform: "translateY(-8px)" },
+        { opacity: 1, transform: "translateY(0px)" },
+      ],
+      { duration: 480, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" },
+    );
+    grow.onfinish = () => {
+      root.style.overflow = "";
+      root.style.height = "";
+    };
+    return () => {
+      grow.cancel();
+      rise?.cancel();
+      root.style.overflow = "";
+      root.style.height = "";
+    };
+    // Mount only: the entrance plays once, when the bar first appears.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const sorted = useMemo(() => [...events].sort((a, b) => a.id - b.id), [events]);
   const first = sorted[0];
   const last = sorted[sorted.length - 1];
@@ -3237,6 +3523,7 @@ const StageBar = memo(function StageBar({
             --stage-bg/--stage-border carry the light/dark variants
             (dark = low-opacity blue, never glaring). */}
         <div
+          ref={frameRef}
           className="px-3"
           style={{
             background: "var(--stage-bg)",
@@ -3759,7 +4046,8 @@ const MessageRow = memo(function MessageRow({
         (key) => previousRest[key] === nextRest[key],
       ) &&
       previous.message.media.kind === next.message.media?.kind &&
-      previous.message.media.name === next.message.media?.name
+      previous.message.media.name === next.message.media?.name &&
+      previous.message.media.thumbBlobKey === next.message.media?.thumbBlobKey
     ) {
       previousProps.message = nextProps.message;
     }
@@ -4027,13 +4315,11 @@ const ImageGridRow = memo(function ImageGridRow({
 function MediaViewer({
   media,
   onClose,
-  onNotify,
   closing = false,
   expandOrigin = null,
 }: {
   media: Media;
   onClose: () => void;
-  onNotify?: (text: string) => void;
   closing?: boolean;
   // Task 137 (CEO 2026-12-11): rect of the chat image/video that was
   // tapped. With it, the preview grows out of that thumbnail and
@@ -4043,106 +4329,92 @@ function MediaViewer({
   // Opened from a menu (no tapped element) it keeps viewer-in/out.
   expandOrigin?: ExpandOrigin | null;
 }) {
-  // Prefetch the original as a File the moment the viewer opens an
-  // image, so 「下载原图」 (the button beside 关闭, and the long-press
-  // menu item) can hand it to the system share sheet synchronously
-  // inside its click — the gesture chain the Web Share API
-  // requires on iOS (see saveOriginalImage).
-  const cachedImageSrc = useCachedImageSrc(
-    media.kind === "image" ? media.blobKey : null,
-    media.kind === "image" ? media.url : null,
+  // Task 162 follow-up (CEO 2026-12-13, real-device report: every
+  // original failed to open, preview showed only the filename):
+  // since bubbles render the compressed thumbnail, the original
+  // bytes are no longer in the image cache when the preview opens,
+  // and the old viewer gated display on fetching them through the
+  // byte cache, then preloaded the absolute URL as a second full
+  // download to swap src for the native menu — display waited on
+  // that whole chain and could sit blank. Now the preview shows
+  // the already-stored thumbnail immediately (expand animation
+  // never waits, never blank), preloads the original exactly once
+  // via its in-document URL, and swaps src to the original when it
+  // arrives. The native menu then saves the original the <img>
+  // points at (task 160续2 exemptions below still apply). If the
+  // original cannot load, the thumbnail stays and the filename
+  // line says so instead of a blank preview.
+  const thumbImageSrc =
+    media.kind === "image" && media.thumbUrl ? media.thumbUrl : null;
+  const [viewerImageSrc, setViewerImageSrc] = useState<string | null>(
+    media.kind === "image" ? (thumbImageSrc ?? media.url) : null,
   );
-  const fileRef = useRef<File | null>(null);
-  const filePromiseRef = useRef<Promise<File | null> | null>(null);
+  const [originalFailed, setOriginalFailed] = useState(false);
+  const [originalLoaded, setOriginalLoaded] = useState(false);
+  // Task 165 (CEO 2026-12-13): while only the thumbnail is on
+  // screen and the original is still loading, say so — a floating
+  // 「原图加载中」 pill with an indeterminate progress bar over the
+  // image's bottom edge, gone the moment the original swaps in —
+  // so the thumbnail is never mistaken for the original. Shown
+  // only if loading outlasts a short grace period, so a cached /
+  // fast original never flashes the pill. No real percentage
+  // exists (an Image preload reports no progress), hence the
+  // indeterminate bar instead of a fabricated number. The pill
+  // is an overlay: no layout shift when it appears or leaves,
+  // and pointer-events-none keeps the native image menu (task
+  // 160续2) reachable everywhere except the pill itself.
+  const originalLoading =
+    media.kind === "image" && !!media.url && !originalLoaded && !originalFailed;
+  const [showOriginalLoading, setShowOriginalLoading] = useState(false);
   useEffect(() => {
-    fileRef.current = null;
-    filePromiseRef.current = null;
-    if (media.kind !== "image" || !media.url) return;
-    const pending = fetchImageFile(media);
-    filePromiseRef.current = pending;
-    void pending.then((file) => {
-      if (filePromiseRef.current === pending) fileRef.current = file;
-    });
-  }, [media]);
-
-  // The viewer's own context menu (the same ContextMenu component and
-  // styling as the message/member menus), carrying the single
-  // 「下载原图」 item. It is rendered inside the viewer's stacking
-  // context so it sits above the viewer's backdrop, and it closes
-  // through the same ~200ms fade as every other menu. Desktop
-  // right-click keeps the native browser menu — no app menu is forced
-  // there.
-  const [imgMenu, setImgMenu] = useState<MenuState>(null);
-  const [imgMenuClosing, setImgMenuClosing] = useState(false);
-  const imgMenuTimerRef = useRef<number | null>(null);
-  const closeImgMenu = useCallback(() => {
-    setImgMenuClosing(true);
-    if (imgMenuTimerRef.current != null) {
-      window.clearTimeout(imgMenuTimerRef.current);
+    if (!originalLoading) {
+      setShowOriginalLoading(false);
+      return;
     }
-    imgMenuTimerRef.current = window.setTimeout(() => {
-      setImgMenu(null);
-      setImgMenuClosing(false);
-    }, 200);
-  }, []);
-  useEffect(
-    () => () => {
-      if (imgMenuTimerRef.current != null) {
-        window.clearTimeout(imgMenuTimerRef.current);
+    const timer = window.setTimeout(() => setShowOriginalLoading(true), 150);
+    return () => window.clearTimeout(timer);
+  }, [originalLoading]);
+  useEffect(() => {
+    if (media.kind !== "image" || !media.url || !thumbImageSrc) return;
+    let cancelled = false;
+    const preload = new Image();
+    preload.onload = () => {
+      if (!cancelled) {
+        setOriginalLoaded(true);
+        setViewerImageSrc(media.url);
       }
-    },
-    [],
-  );
-  const openImgMenu = useCallback(
-    (x: number, y: number) => {
-      if (imgMenuTimerRef.current != null) {
-        window.clearTimeout(imgMenuTimerRef.current);
-      }
-      setImgMenuClosing(false);
-      setImgMenu({
-        x,
-        y,
-        items: [
-          {
-            label: "下载原图",
-            icon: <Download size={16} />,
-            onSelect: () =>
-              saveOriginalImage(
-                media,
-                fileRef.current,
-                filePromiseRef.current,
-                onNotify,
-              ),
-          },
-        ],
-      });
-    },
-    [media, onNotify],
-  );
-  // Long-pressing the image (~500ms) opens that menu at the press
-  // point; see useViewerImageLongPress for the gesture rules.
-  const imageLongPress = useViewerImageLongPress(openImgMenu);
+    };
+    preload.onerror = () => {
+      if (!cancelled) setOriginalFailed(true);
+    };
+    preload.src = media.url;
+    return () => {
+      cancelled = true;
+    };
+  }, [media.kind, media.url, thumbImageSrc]);
 
   // Task 137 expand: the image/video element itself grows out of
   // the tapped thumbnail's rect (position, non-uniform scale and
   // corner radius on the one non-linear easing, exactly like
   // expandFrames for the sheets — minus the panel shadow, which a
   // bare image does not have) and shrinks back into it on close.
-  // The chrome (download / close buttons, filename) fades in once
+  // The chrome (close button, filename) fades in once
   // the media is mostly grown, like sheet content does. Audio and
   // file previews keep the plain viewer-in/out entrance.
   const expandable =
     expandOrigin != null &&
     !!media.url &&
     (media.kind === "image" || media.kind === "video");
-  const panelRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const mediaElRef = useRef<HTMLElement | null>(null);
   const expandAnimations = useRef<Animation[]>([]);
   // When the chat thumbnail already measured the natural size, pin
   // the preview's box to that aspect up front: the expand's target
   // rect is then final on the first frame, instead of depending on
   // the image/video bytes arriving mid-animation and shifting it.
-  const natural = media.url ? (naturalSizeCache.get(media.url) ?? null) : null;
+  const natural =
+    (media.blobKey ? naturalSizeCache.get(media.blobKey) : null) ??
+    (media.url ? (naturalSizeCache.get(media.url) ?? null) : null);
   const mediaBoxStyle: React.CSSProperties | undefined = natural
     ? {
         // Images never upscale past their natural width (as before);
@@ -4176,7 +4448,7 @@ function MediaViewer({
     expandAnimations.current = [
       el.animate(frames, { duration: EXPAND_OPEN_MS, easing: EXPAND_EASING }),
       ...Array.from(
-        panelRef.current?.querySelectorAll<HTMLElement>("[data-viewer-chrome]") ??
+        rootRef.current?.querySelectorAll<HTMLElement>("[data-viewer-chrome]") ??
           [],
       ).map((chrome) =>
         chrome.animate([{ opacity: 0 }, { opacity: 1 }], {
@@ -4221,7 +4493,7 @@ function MediaViewer({
         fill: "forwards",
       }),
       ...Array.from(
-        panelRef.current?.querySelectorAll<HTMLElement>("[data-viewer-chrome]") ??
+        rootRef.current?.querySelectorAll<HTMLElement>("[data-viewer-chrome]") ??
           [],
       ).map((chrome) =>
         chrome.animate(
@@ -4234,7 +4506,10 @@ function MediaViewer({
   }, [closing]);
 
   return (
-    <div className="fixed inset-0 z-[80] flex items-center justify-center p-4">
+    <div
+      ref={rootRef}
+      className="fixed inset-0 z-[80] flex items-center justify-center p-4"
+    >
       <button
         type="button"
         aria-label="关闭预览"
@@ -4242,75 +4517,90 @@ function MediaViewer({
         style={{ background: "rgba(0,0,0,0.82)", backgroundImage: "none" }}
         onClick={onClose}
       />
-      <div
-        ref={panelRef}
-        className={`${expandable ? "" : closing ? "viewer-out" : "viewer-in"} relative flex max-h-[92dvh] w-full max-w-3xl flex-col items-center`}
-        onClickCapture={imageLongPress.guardClickCapture}
+      {/* Task 163 (CEO 2026-12-13): no download button in the
+          viewer, and the close icon sits at the top-right corner
+          of the preview interface itself (absolute in the outer
+          full-screen container, safe-area aware) — never overlaid
+          on the image. It lives outside the panel so the panel's
+          expand/viewer-in transform can never re-anchor it; the
+          chrome fade animations query [data-viewer-chrome] from
+          the root container, so it still fades with the rest. */}
+      <button
+        type="button"
+        aria-label="关闭"
+        data-viewer-chrome=""
+        onClick={onClose}
+        className="absolute z-10 flex items-center justify-center rounded-full text-white"
+        style={{
+          top: "calc(env(safe-area-inset-top, 0px) + 16px)",
+          right: "calc(env(safe-area-inset-right, 0px) + 16px)",
+          width: 36,
+          height: 36,
+          background: "rgba(255,255,255,0.18)",
+        }}
       >
-        {media.kind === "image" && media.url && (
-          <button
-            type="button"
-            aria-label="下载原图"
-            title="下载原图"
-            data-viewer-chrome=""
-            onClick={() =>
-              saveOriginalImage(
-                media,
-                fileRef.current,
-                filePromiseRef.current,
-                onNotify,
-              )
-            }
-            className="absolute -top-1 z-10 flex items-center justify-center rounded-full text-white"
-            style={{
-              right: 44,
-              width: 36,
-              height: 36,
-              background: "rgba(255,255,255,0.18)",
-            }}
-          >
-            <Download size={18} />
-          </button>
-        )}
-        <button
-          type="button"
-          aria-label="关闭"
-          data-viewer-chrome=""
-          onClick={onClose}
-          className="absolute -top-1 right-0 z-10 flex items-center justify-center rounded-full text-white"
-          style={{ width: 36, height: 36, background: "rgba(255,255,255,0.18)" }}
-        >
-          <X size={18} />
-        </button>
+        <X size={18} />
+      </button>
+      <div
+        className={`${expandable ? "" : closing ? "viewer-out" : "viewer-in"} relative flex max-h-[92dvh] w-full max-w-3xl flex-col items-center`}
+      >
         {media.kind === "image" && media.url && (
           <img
             ref={(el) => {
               mediaElRef.current = el;
             }}
-            src={cachedImageSrc ?? undefined}
+            src={viewerImageSrc ?? undefined}
             alt={media.name}
             draggable={false}
-            className="long-press-target max-h-[86dvh] w-auto max-w-full select-none rounded-xl object-contain"
-            style={{ WebkitTouchCallout: "none", ...mediaBoxStyle }}
+            // Task 160续2: browser-default context menu / long-press
+            // callout on this image, every device (see above).
+            data-native-context-menu=""
+            className="viewer-native-image max-h-[86dvh] w-auto max-w-full rounded-xl object-contain"
+            style={mediaBoxStyle}
             onLoad={(e) => {
-              if (media.url) {
-                rememberNaturalSize(media.url, {
-                  w: e.currentTarget.naturalWidth,
-                  h: e.currentTarget.naturalHeight,
-                });
+              // Only the original's own size is recorded (not the
+              // thumbnail placeholder's), keyed by the stable blob
+              // key so the next open pins the box up front.
+              if (viewerImageSrc === media.url) {
+                setOriginalLoaded(true);
+                if (media.blobKey) {
+                  rememberNaturalSize(media.blobKey, {
+                    w: e.currentTarget.naturalWidth,
+                    h: e.currentTarget.naturalHeight,
+                  });
+                }
               }
             }}
-            {...imageLongPress.pressHandlers}
-            onContextMenu={(e) => {
-              // Touch devices get no system callout/menu here — the
-              // long press opens the app's own menu instead. A fine
-              // pointer (desktop mouse) keeps its usual right-click
-              // menu.
-              if (window.matchMedia("(pointer: coarse)").matches) {
-                e.preventDefault();
+            onError={() => {
+              if (thumbImageSrc && viewerImageSrc !== thumbImageSrc) {
+                setViewerImageSrc(thumbImageSrc);
+                setOriginalFailed(true);
+              } else if (!thumbImageSrc && viewerImageSrc === media.url) {
+                setOriginalFailed(true);
               }
             }}
           />
+        )}
+        {showOriginalLoading && (
+          <div
+            data-viewer-chrome=""
+            role="status"
+            aria-live="polite"
+            className="fade-in pointer-events-none absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full px-3.5 py-2 text-xs font-medium text-white shadow-lg"
+            style={{ bottom: 42, background: "rgba(0,0,0,0.58)" }}
+          >
+            <span className="whitespace-nowrap">原图加载中…</span>
+            <span
+              aria-hidden="true"
+              className="block h-1 w-24 overflow-hidden rounded-full"
+              style={{ background: "rgba(255,255,255,0.28)" }}
+            >
+              <span
+                className="viewer-original-progress-bar block h-full rounded-full"
+                style={{ width: "40%", background: "#fff" }}
+              />
+            </span>
+          </div>
         )}
         {media.kind === "video" && media.url && (
           <video
@@ -4347,7 +4637,7 @@ function MediaViewer({
             <p className="mt-2 break-all text-sm font-medium">{media.name}</p>
             {media.url ? (
               <a
-                href={media.url}
+                href={absoluteOriginalUrl(media.url)}
                 target="_blank"
                 rel="noreferrer"
                 className="mt-4 inline-block rounded-full px-5 py-2 text-sm font-semibold text-white"
@@ -4368,12 +4658,10 @@ function MediaViewer({
             className="mt-3 max-w-full truncate text-xs text-white/70"
           >
             {media.name}
+            {originalFailed ? "（原图加载失败，当前显示小图）" : ""}
           </p>
         )}
       </div>
-      {imgMenu && (
-        <ContextMenu menu={imgMenu} onClose={closeImgMenu} closing={imgMenuClosing} />
-      )}
     </div>
   );
 }
@@ -4434,7 +4722,8 @@ function MemberRow({
   return (
     <button
       type="button"
-      onClick={(e) => onOpen(member, captureExpandOrigin(e.currentTarget))}
+      // Task 159: grow out of the avatar disc, not the whole row.
+      onClick={(e) => onOpen(member, captureAvatarExpandOrigin(e.currentTarget))}
       onContextMenu={(e) => onMenu(e, member)}
       onPointerDown={(e) => onPressStart(e, member)}
       aria-label={`${member.name}，点击查看资料，长按拖动调整顺序`}
@@ -4451,24 +4740,15 @@ function MemberRow({
 // last cell is the add-member entry. Each cell is the Gemini scheme:
 // circular avatar with a floating name capsule below it, status dot
 // before the name inside the capsule, no department/status text.
-function MemberGridContent({
-  member,
-  bouncing = false,
-  onBounceEnd,
-}: {
-  member: Member;
-  bouncing?: boolean;
-  onBounceEnd?: () => void;
-}) {
+function MemberGridContent({ member }: { member: Member }) {
   return (
     <span className="flex flex-col items-center">
       {/* Task 156: hover scales only this avatar wrapper (theme.css
-          .member-grid-avatar); a click adds .is-bouncing for one
-          shrink-and-recover bounce. */}
-      <span
-        className={`member-grid-avatar${bouncing ? " is-bouncing" : ""}`}
-        onAnimationEnd={onBounceEnd}
-      >
+          .member-grid-avatar). Task 159: a click no longer plays the
+          shrink-and-recover bounce here — the avatar itself pops out
+          into the profile card, which replaces that feedback (the
+          add-member cell likewise pops its disc out into its sheet). */}
+      <span className="member-grid-avatar">
         <Avatar member={member} size={54} />
       </span>
       <span
@@ -4476,7 +4756,9 @@ function MemberGridContent({
         style={{
           background: "var(--surface)",
           border: "1px solid var(--border)",
-          boxShadow: "0 2px 8px rgba(0,0,0,0.12)",
+          // Task 172 (CEO 2026-12-13): capsule shadow softened
+          // (was 0 2px 8px rgba(0,0,0,0.12)).
+          boxShadow: "0 1px 4px rgba(0,0,0,0.06)",
         }}
       >
         <StatusDot status={member.status} size={6} />
@@ -4501,56 +4783,45 @@ function MemberGridCell({
   ) => void;
   onPressStart: (e: RPointerEvent<HTMLButtonElement>, m: Member) => void;
 }) {
-  // Task 156: one shrink-and-recover bounce per click; the class is
-  // dropped on animationend so the next click replays it.
-  const [bouncing, setBouncing] = useState(false);
   return (
     <button
       type="button"
-      onClick={(e) => {
-        setBouncing(true);
-        onOpen(member, captureExpandOrigin(e.currentTarget));
-      }}
+      // Task 159: the card pops out of the avatar disc (circle),
+      // not the whole cell rectangle with its name capsule.
+      onClick={(e) => onOpen(member, captureAvatarExpandOrigin(e.currentTarget))}
       onContextMenu={(e) => onMenu(e, member)}
       onPointerDown={(e) => onPressStart(e, member)}
       aria-label={`${member.name}，点击查看资料，长按拖动调整顺序`}
       className="member-grid-cell long-press-target flex w-full select-none flex-col items-center px-1 pb-2 pt-3"
     >
-      <MemberGridContent
-        member={member}
-        bouncing={bouncing}
-        onBounceEnd={() => setBouncing(false)}
-      />
+      <MemberGridContent member={member} />
     </button>
   );
 }
 
 // Task 156: the grid's last cell (拉入新成员) shares the member
 // cells' hover treatment — no grey wash, its dashed disc scales on
-// hover and bounces once on click, same as a member avatar.
+// hover. Task 159 follow-up: like a member cell, a click no longer
+// bounces the disc — the disc itself pops out into the add-member
+// sheet (captureAddMemberExpandOrigin takes the circle, not the
+// whole cell rectangle) and the sheet shrinks back into it.
 function MemberGridAddCell({
   onAddMember,
 }: {
   onAddMember: (origin?: ExpandOrigin | null) => void;
 }) {
-  const [bouncing, setBouncing] = useState(false);
   return (
     <button
       type="button"
-      onClick={(e) => {
-        setBouncing(true);
-        onAddMember(captureExpandOrigin(e.currentTarget));
-      }}
+      onClick={(e) => onAddMember(captureAddMemberExpandOrigin(e.currentTarget))}
       aria-label="拉入新成员"
       className="member-grid-cell flex w-full select-none flex-col items-center px-1 pb-2 pt-3"
       style={{ color: "var(--accent)" }}
     >
       <span className="flex flex-col items-center">
-        <span
-          className={`member-grid-avatar${bouncing ? " is-bouncing" : ""}`}
-          onAnimationEnd={() => setBouncing(false)}
-        >
+        <span className="member-grid-avatar">
           <span
+            data-add-member-disc=""
             className="flex items-center justify-center rounded-full"
             style={{
               width: 54,
@@ -4566,7 +4837,8 @@ function MemberGridAddCell({
           style={{
             background: "var(--surface)",
             border: "1px solid var(--border)",
-            boxShadow: "0 2px 8px rgba(0,0,0,0.12)",
+            // Task 172: same softened capsule shadow as member cells.
+            boxShadow: "0 1px 4px rgba(0,0,0,0.06)",
           }}
         >
           <span className="truncate text-[11px] font-medium leading-none">拉入新成员</span>
@@ -4594,6 +4866,26 @@ function MemberGridAddCell({
 function VersionCapsule() {
   const [remoteVersion, setRemoteVersion] = useState<string | null>(null);
   const [updateState, setUpdateState] = useState<"idle" | "requesting" | "requested">("idle");
+  // 诊断开关入口之二（任务 166）：长按版本号 800ms 切换性能诊断
+  // 面板，与设置页开关等价，状态持久化在 diagnostics 模块。
+  const versionPressTimer = useRef<number | null>(null);
+  const versionLongPressProps = {
+    onPointerDown: () => {
+      if (versionPressTimer.current != null) window.clearTimeout(versionPressTimer.current);
+      versionPressTimer.current = window.setTimeout(() => {
+        versionPressTimer.current = null;
+        setDiagEnabled(!isDiagEnabled());
+      }, 800);
+    },
+    onPointerUp: () => {
+      if (versionPressTimer.current != null) window.clearTimeout(versionPressTimer.current);
+      versionPressTimer.current = null;
+    },
+    onPointerLeave: () => {
+      if (versionPressTimer.current != null) window.clearTimeout(versionPressTimer.current);
+      versionPressTimer.current = null;
+    },
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -4617,8 +4909,9 @@ function VersionCapsule() {
       <span
         className="flex items-center rounded-full px-3.5 text-[13px] font-medium tabular-nums"
         style={{ background: "var(--surface-2)", color: "var(--dim-2)", height: 34 }}
-        title={`当前版本 v${APP_VERSION}`}
-        aria-label={`当前版本 ${APP_VERSION}`}
+        title={`当前版本 v${APP_VERSION}（长按开启/关闭 debug窗口）`}
+        aria-label={`当前版本 ${APP_VERSION}，长按切换 debug窗口`}
+        {...versionLongPressProps}
       >
         v{APP_VERSION}
       </span>
@@ -4640,8 +4933,9 @@ function VersionCapsule() {
       }}
       className="pressable flex items-center gap-1.5 rounded-full px-3.5 text-[13px] font-semibold text-white tabular-nums"
       style={{ background: "var(--accent)", height: 34, opacity: updateState === "idle" ? 1 : 0.75 }}
-      title={`发现新版本 v${remoteVersion}（当前 v${APP_VERSION}），点击更新`}
-      aria-label={`更新到新版本 ${remoteVersion}`}
+      title={`发现新版本 v${remoteVersion}（当前 v${APP_VERSION}），点击更新，长按切换 debug窗口`}
+      aria-label={`更新到新版本 ${remoteVersion}，长按切换 debug窗口`}
+      {...versionLongPressProps}
     >
       <RefreshCw size={14} className={updateState === "requesting" ? "animate-spin" : undefined} />
       {updateState === "requested" ? "更新中…" : "更新"}
@@ -5068,11 +5362,14 @@ const Sidebar = memo(function Sidebar({
         {!gridLayout && (
           <button
             type="button"
-            onClick={(e) => onAddMember(captureExpandOrigin(e.currentTarget))}
+            // Task 159 follow-up: grow out of the dashed disc, not
+            // the whole row rectangle (same as the grid cell).
+            onClick={(e) => onAddMember(captureAddMemberExpandOrigin(e.currentTarget))}
             className="pressable flex w-full items-center gap-3 px-4 py-2.5 text-left"
             style={{ minHeight: 52, color: "var(--accent)" }}
           >
             <span
+              data-add-member-disc=""
               className="flex items-center justify-center rounded-full"
               style={{
                 width: 44,
@@ -5208,16 +5505,31 @@ const Sidebar = memo(function Sidebar({
 // manual order survives release, refresh and later progress posts —
 // it used to snap back because only cross-column drops were saved.
 //
-// Dragging (mouse + touch, Pointer Events): a press that moves past
-// 7px becomes a drag — the card lifts into a fixed overlay that
-// follows the pointer, a dashed placeholder opens at the insertion
-// point of the column under the pointer, and the real cards glide out
-// of its way via FLIP (measure → invert → play), the iOS-home-screen
-// let-way feel. A press without movement is a click and opens the
-// task details, like every other task card. Cards carry
-// touch-action: none so a touch drag never turns into a column
-// scroll; columns still scroll from their headers and gaps, and the
-// hovered list auto-scrolls near its edges mid-drag.
+// Dragging (mouse + touch, Pointer Events): a mouse/pen press that
+// moves past 7px becomes a drag — the card lifts into a fixed overlay
+// that follows the pointer, a dashed placeholder opens at the
+// insertion point of the column under the pointer, and the real cards
+// glide out of its way via FLIP (measure → invert → play), the
+// iOS-home-screen let-way feel. A press without movement is a click
+// and opens the task details, like every other task card.
+//
+// Touch is different (task 175, CEO 2026-12-13): on a phone the same
+// finger both scrolls the board and would drag the card, and every
+// swipe that started on a card used to move the card instead of
+// scrolling. So a touch press must HOLD ~350ms to lift the card (the
+// sidebar member reorder's gesture); moving first is a scroll swipe.
+// Cards keep touch-action: none and the swipe scrolls the board
+// manually (1:1 tracking + momentum on release): touch-action: pan-y
+// would let the browser claim the gesture for native scrolling at
+// press time, and once claimed it fires pointercancel on the first
+// drag move after the long press — the lifted card could never be
+// dragged (verified in Chromium; changing touch-action mid-press
+// does not reclaim the gesture). Once lifted, holding the card near
+// the top/bottom edge auto-scrolls continuously — the whole board
+// body in the narrow portrait layout (one status section per row,
+// so crossing statuses means travelling), the hovered column list
+// on wide layouts — even with the finger held still, re-hit-testing
+// as the content moves under it.
 
 type BoardStatus = "queued" | "working" | "reviewing" | "blocked" | "done" | "cancelled";
 type BoardTask = ApiResponse<typeof api, "listTaskBoard">["tasks"][number];
@@ -5249,6 +5561,27 @@ function boardTransformTy(el: HTMLElement): number {
   const parts = m[1]!.split(",").map((s) => Number.parseFloat(s));
   return Number.isFinite(parts[5]) ? parts[5]! : 0;
 }
+
+type BoardPending = {
+  task: BoardTask;
+  pointerId: number;
+  pointerType: string;
+  startX: number;
+  startY: number;
+  rect: DOMRect;
+  // Touch only: the long-press timer that lifts the card. Moving
+  // before it fires turns the press into a manual board scroll
+  // (task 175): mode flips to "scroll", the timer is cancelled, and
+  // lastY/lastT/velocity track the finger for 1:1 scrolling plus
+  // momentum on release. scroller is the element that swipe moves
+  // (the column list on wide layouts, else the board body).
+  timer: number | null;
+  mode: "press" | "scroll";
+  scroller: HTMLElement | null;
+  lastY: number;
+  lastT: number;
+  velocity: number;
+};
 
 type BoardDrag = {
   task: BoardTask;
@@ -5284,12 +5617,22 @@ function TaskBoardSheet({
   // growing out of the 更多 chip; desktop keeps the expand. Decided
   // once at mount so the exit matches the entrance.
   const [slideFromBottom] = useState(() => isBottomSheetViewport());
+  // Task 175 hint wording: finger-first devices drag by long press.
+  const [coarsePointer] = useState(
+    () =>
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(pointer: coarse)").matches,
+  );
   useExpandAnimation(panelRef, contentRef, expandOrigin, closing, slideFromBottom);
   const queryClient = useQueryClient();
   const board = useQuery({
     queryKey: ["taskBoard"],
     queryFn: async () => await api.listTaskBoard({}),
   });
+  // The board is not part of the polled state snapshot: while it is
+  // open, ride the change stamp so status moves made elsewhere land
+  // here without a close/reopen.
+  useRefreshOnChangeStamp(["taskBoard"]);
   const tasks = useMemo(() => board.data?.tasks ?? [], [board.data]);
   const byColumn = useMemo(() => {
     const map = new Map<BoardStatus, BoardTask[]>(BOARD_COLUMNS.map((c) => [c.status, []]));
@@ -5332,13 +5675,7 @@ function TaskBoardSheet({
   /* ------------------------------ drag core ------------------------------ */
   const [drag, setDrag] = useState<BoardDrag | null>(null);
   const dragRef = useRef<BoardDrag | null>(null);
-  const pendingRef = useRef<{
-    task: BoardTask;
-    pointerId: number;
-    startX: number;
-    startY: number;
-    rect: DOMRect;
-  } | null>(null);
+  const pendingRef = useRef<BoardPending | null>(null);
   const cardEls = useRef(new Map<number, HTMLDivElement>());
   const listEls = useRef(new Map<BoardStatus, HTMLDivElement>());
   // Previous LAYOUT position per card (offsetTop within its column).
@@ -5346,7 +5683,6 @@ function TaskBoardSheet({
   // placeholder-driven layout shift registers as movement — scroll
   // and in-flight FLIP transforms never feed back into the math.
   const prevLayout = useRef(new Map<number, { status: BoardStatus; top: number }>());
-  const lastAutoScrollAt = useRef(0);
 
   const clearCardTransforms = useCallback(() => {
     for (const el of cardEls.current.values()) {
@@ -5390,71 +5726,167 @@ function TaskBoardSheet({
     return { over: status, index };
   }, []);
 
-  const autoScroll = useCallback((x: number, y: number) => {
-    // Time-based, capped speed. The old fixed 14px per pointermove
-    // fired dozens of times a second, so merely crossing a column's
-    // edge zone on the way elsewhere scrolled that column to its end
-    // and its cards vanished (task 121). Only the hovered column's
-    // list scrolls, and only while the pointer is actually inside
-    // it; the board body scrolls only when it is the scroller
-    // (narrow layout), never alongside the column lists.
-    const now = performance.now();
-    const dt = Math.min(50, now - lastAutoScrollAt.current);
-    lastAutoScrollAt.current = now;
-    if (dt <= 0) return;
-    const step = (el: HTMLElement | null) => {
-      if (!el || el.scrollHeight <= el.clientHeight + 4) return;
+  // One auto-scroll step for a held drag (task 175): called every
+  // animation frame while a drag is live, NOT only on pointermove —
+  // holding the card still in the top/bottom edge zone must keep the
+  // board scrolling (portrait phones stack one status section per
+  // row, so reaching another status is a long travel). Time-based,
+  // capped speed (task 121: a fixed step per pointermove scrolled a
+  // column to its end merely for crossing its edge). Only one
+  // scroller moves: the hovered column's list on wide layouts, else
+  // the board body when it is the scroller (narrow layout). The
+  // body's edge zone is taller and reaching past its top/bottom
+  // (into the header / below the panel) still scrolls at full speed,
+  // so the finger never has to leave the card's column to travel.
+  // Returns true when the scroll position actually changed, so the
+  // caller can re-hit-test the drop target under the still finger.
+  const autoScroll = useCallback((x: number, y: number, dtMs: number): boolean => {
+    if (dtMs <= 0) return false;
+    const scrollable = (el: HTMLElement | null): el is HTMLElement => {
+      if (!el || el.scrollHeight <= el.clientHeight + 4) return false;
+      const oy = getComputedStyle(el).overflowY;
+      return oy === "auto" || oy === "scroll";
+    };
+    const step = (el: HTMLElement, edge: number, maxSpeed: number): boolean => {
       const r = el.getBoundingClientRect();
-      if (x < r.left || x > r.right || y < r.top || y > r.bottom) return;
-      const edge = 44;
-      const maxStep = (dt / 1000) * 420;
-      if (y < r.top + edge) el.scrollTop -= maxStep * (1 - (y - r.top) / edge);
-      else if (y > r.bottom - edge) el.scrollTop += maxStep * (1 - (r.bottom - y) / edge);
+      if (x < r.left || x > r.right) return false;
+      const maxStep = (dtMs / 1000) * maxSpeed;
+      const before = el.scrollTop;
+      if (y < r.top + edge) {
+        el.scrollTop -= maxStep * Math.min(1, (r.top + edge - y) / edge);
+      } else if (y > r.bottom - edge) {
+        el.scrollTop += maxStep * Math.min(1, (y - (r.bottom - edge)) / edge);
+      }
+      return el.scrollTop !== before;
     };
     const hit = document.elementFromPoint(x, y);
     const colEl = hit instanceof Element ? hit.closest<HTMLElement>("[data-board-column]") : null;
     const list = colEl
       ? (listEls.current.get(colEl.dataset.boardColumn as BoardStatus) ?? null)
       : null;
-    if (list && list.scrollHeight > list.clientHeight + 4) step(list);
-    else step(bodyRef.current);
+    if (scrollable(list)) return step(list, 48, 420);
+    const body = bodyRef.current;
+    if (scrollable(body)) {
+      const edge = Math.min(88, Math.max(56, body.clientHeight * 0.12));
+      return step(body, edge, 560);
+    }
+    return false;
   }, []);
+
+  // Lift a pending press into a live drag (mouse move past the
+  // threshold, or the touch long-press timer firing).
+  const startDrag = useCallback(
+    (pending: BoardPending, x: number, y: number) => {
+      const col = boardColumnOf(pending.task.status);
+      prevLayout.current = new Map(
+        [...cardEls.current].map(([id, el]) => {
+          const colEl = el.closest<HTMLElement>("[data-board-column]");
+          return [
+            id,
+            {
+              status: (colEl?.dataset.boardColumn as BoardStatus) ?? col,
+              top: el.offsetTop,
+            },
+          ] as const;
+        }),
+      );
+      // Re-measure at lift time: the press rect can be stale if the
+      // board scrolled between press and lift.
+      const rect =
+        cardEls.current.get(pending.task.id)?.getBoundingClientRect() ?? pending.rect;
+      const next: BoardDrag = {
+        task: pending.task,
+        pointerId: pending.pointerId,
+        grabDX: pending.startX - rect.left,
+        grabDY: pending.startY - rect.top,
+        w: rect.width,
+        h: rect.height,
+        x,
+        y,
+        over: col,
+        // Insertion index among the OTHER cards = the dragged
+        // card's own current position in its column.
+        index: (byColumn.get(col) ?? []).indexOf(pending.task),
+      };
+      dragRef.current = next;
+      setDrag(next);
+      pendingRef.current = null;
+    },
+    [byColumn],
+  );
+
+  const cancelPending = useCallback(() => {
+    const pending = pendingRef.current;
+    if (pending?.timer != null) window.clearTimeout(pending.timer);
+    pendingRef.current = null;
+  }, []);
+
+  // Momentum for a manual touch scroll (task 175): the finger's
+  // release velocity keeps the board gliding with exponential decay,
+  // like native scrolling. Any new press on the board stops it.
+  const momentumRef = useRef(0);
+  const cancelMomentum = useCallback(() => {
+    if (momentumRef.current) cancelAnimationFrame(momentumRef.current);
+    momentumRef.current = 0;
+  }, []);
+  const startMomentum = useCallback(
+    (scroller: HTMLElement | null, velocity: number) => {
+      cancelMomentum();
+      if (!scroller || Math.abs(velocity) < 0.08) return;
+      let v = velocity; // finger velocity, px/ms
+      let last = performance.now();
+      const tick = (now: number) => {
+        const dt = Math.min(50, now - last);
+        last = now;
+        const before = scroller.scrollTop;
+        scroller.scrollTop -= v * dt;
+        v *= Math.exp(-dt / 180);
+        if (Math.abs(v) < 0.02 || scroller.scrollTop === before) {
+          momentumRef.current = 0;
+          return;
+        }
+        momentumRef.current = requestAnimationFrame(tick);
+      };
+      momentumRef.current = requestAnimationFrame(tick);
+    },
+    [cancelMomentum],
+  );
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
       const pending = pendingRef.current;
       if (pending && e.pointerId === pending.pointerId) {
-        if (Math.hypot(e.clientX - pending.startX, e.clientY - pending.startY) > 7) {
-          const col = boardColumnOf(pending.task.status);
-          prevLayout.current = new Map(
-            [...cardEls.current].map(([id, el]) => {
-              const colEl = el.closest<HTMLElement>("[data-board-column]");
-              return [
-                id,
-                {
-                  status: (colEl?.dataset.boardColumn as BoardStatus) ?? col,
-                  top: el.offsetTop,
-                },
-              ] as const;
-            }),
-          );
-          const next: BoardDrag = {
-            task: pending.task,
-            pointerId: e.pointerId,
-            grabDX: pending.startX - pending.rect.left,
-            grabDY: pending.startY - pending.rect.top,
-            w: pending.rect.width,
-            h: pending.rect.height,
-            x: e.clientX,
-            y: e.clientY,
-            over: col,
-            // Insertion index among the OTHER cards = the dragged
-            // card's own current position in its column.
-            index: (byColumn.get(col) ?? []).indexOf(pending.task),
-          };
-          dragRef.current = next;
-          setDrag(next);
-          pendingRef.current = null;
+        const dist = Math.hypot(e.clientX - pending.startX, e.clientY - pending.startY);
+        if (pending.pointerType === "touch") {
+          // Task 175: a touch press that moves before the long press
+          // fires is a scroll swipe — scroll the board manually
+          // under the finger; only holding still lifts the card.
+          if (pending.mode === "press" && dist > 10) {
+            if (Math.abs(e.clientY - pending.startY) < Math.abs(e.clientX - pending.startX)) {
+              cancelPending(); // horizontal gesture: not a board scroll
+              return;
+            }
+            if (pending.timer != null) window.clearTimeout(pending.timer);
+            pending.timer = null;
+            pending.mode = "scroll";
+            pending.lastY = pending.startY;
+            pending.lastT = e.timeStamp;
+            pending.velocity = 0;
+          }
+          if (pending.mode === "scroll") {
+            const dy = e.clientY - pending.lastY;
+            const dt = e.timeStamp - pending.lastT;
+            if (pending.scroller) pending.scroller.scrollTop -= dy;
+            if (dt > 0) {
+              const inst = dy / dt;
+              pending.velocity =
+                pending.velocity === 0 ? inst : pending.velocity * 0.7 + inst * 0.3;
+            }
+            pending.lastY = e.clientY;
+            pending.lastT = e.timeStamp;
+          }
+        } else if (dist > 7) {
+          startDrag(pending, e.clientX, e.clientY);
         }
         return;
       }
@@ -5477,14 +5909,22 @@ function TaskBoardSheet({
         } else {
           dragRef.current = { ...active, x: e.clientX, y: e.clientY };
         }
-        autoScroll(e.clientX, e.clientY);
+        // Edge auto-scroll runs on its own rAF loop below, so it
+        // keeps scrolling while the finger is held still.
       }
     };
     const onUp = (e: PointerEvent) => {
       const pending = pendingRef.current;
       if (pending && e.pointerId === pending.pointerId) {
-        pendingRef.current = null;
-        onOpenTask(pending.task.id);
+        cancelPending();
+        if (pending.mode === "scroll") {
+          // A swipe that ended: glide on, never open the task. A
+          // finger held still before release has no momentum.
+          const fresh = e.timeStamp - pending.lastT < 80;
+          startMomentum(pending.scroller, fresh ? pending.velocity : 0);
+        } else {
+          onOpenTask(pending.task.id);
+        }
         return;
       }
       const active = dragRef.current;
@@ -5544,24 +5984,89 @@ function TaskBoardSheet({
         }
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && dragRef.current) {
+    const onCancel = (e: PointerEvent) => {
+      // The browser took the gesture over (touch scroll starting on
+      // a card, task 175) or the pointer was interrupted: cancel
+      // the pending press WITHOUT opening the task, and abort a
+      // live drag without committing the drop.
+      if (pendingRef.current?.pointerId === e.pointerId) cancelPending();
+      if (dragRef.current?.pointerId === e.pointerId) {
         dragRef.current = null;
         setDrag(null);
         clearCardTransforms();
       }
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        cancelPending();
+        if (dragRef.current) {
+          dragRef.current = null;
+          setDrag(null);
+          clearCardTransforms();
+        }
+      }
+    };
+    // Once a touch long press has lifted the card, the drag owns
+    // the finger: block the native scroll the pan-y touch-action
+    // would otherwise start (same guard as member reorder).
+    const onTouchMove = (e: TouchEvent) => {
+      if (dragRef.current || pendingRef.current?.mode === "scroll") e.preventDefault();
+    };
+    const onContextMenu = (e: Event) => {
+      if (dragRef.current || pendingRef.current) e.preventDefault();
+    };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("pointercancel", onCancel);
     window.addEventListener("keydown", onKey);
+    window.addEventListener("touchmove", onTouchMove, { passive: false });
+    window.addEventListener("contextmenu", onContextMenu, true);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("pointercancel", onCancel);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("touchmove", onTouchMove);
+      window.removeEventListener("contextmenu", onContextMenu, true);
     };
-  }, [byColumn, hitTest, autoScroll, move, onOpenTask, queryClient, clearCardTransforms]);
+  }, [byColumn, hitTest, startDrag, cancelPending, startMomentum, move, onOpenTask, queryClient, clearCardTransforms]);
+
+  // Continuous edge auto-scroll while a drag is live (task 175):
+  // every frame, scroll if the pointer sits in the scroller's
+  // top/bottom edge zone, then re-hit-test — the content moving
+  // under a still finger changes the drop column/index, and the
+  // placeholder must follow it.
+  const dragging = drag != null;
+  useEffect(() => {
+    if (!dragging) return;
+    let raf = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      raf = requestAnimationFrame(tick);
+      const dt = Math.min(50, now - last);
+      last = now;
+      const active = dragRef.current;
+      if (!active) return;
+      if (!autoScroll(active.x, active.y, dt)) return;
+      const { over, index } = hitTest(active.x, active.y);
+      if (over !== active.over || index !== active.index) {
+        const next = { ...active, over, index };
+        dragRef.current = next;
+        setDrag(next);
+      }
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [dragging, autoScroll, hitTest]);
+
+  // Unmount with a press still pending: never leave its timer armed.
+  useEffect(
+    () => () => {
+      cancelPending();
+      cancelMomentum();
+    },
+    [cancelPending, cancelMomentum],
+  );
 
   // FLIP let-way: after any render that moved cards while a drag is
   // live (placeholder inserted/moved/removed), each card starts from
@@ -5599,14 +6104,52 @@ function TaskBoardSheet({
 
   const onCardPointerDown = (e: RPointerEvent<HTMLDivElement>, task: BoardTask) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
-    e.preventDefault();
-    pendingRef.current = {
+    if (pendingRef.current || dragRef.current) return;
+    cancelMomentum();
+    // The element a touch swipe starting on this card scrolls: the
+    // column list when it is the scroller (wide layout), else the
+    // board body (narrow portrait layout).
+    const list = listEls.current.get(boardColumnOf(task.status)) ?? null;
+    const listScrolls =
+      list != null &&
+      list.scrollHeight > list.clientHeight + 4 &&
+      ["auto", "scroll"].includes(getComputedStyle(list).overflowY);
+    const pending: BoardPending = {
       task,
       pointerId: e.pointerId,
+      pointerType: e.pointerType,
       startX: e.clientX,
       startY: e.clientY,
       rect: e.currentTarget.getBoundingClientRect(),
+      timer: null,
+      mode: "press",
+      scroller: listScrolls ? list : bodyRef.current,
+      lastY: e.clientY,
+      lastT: e.timeStamp,
+      velocity: 0,
     };
+    if (e.pointerType === "touch") {
+      // Task 175: touch lifts only on a ~350ms hold (same as member
+      // reorder); moving first turns the press into a manual board
+      // scroll (see the header comment for why it is manual).
+      pending.timer = window.setTimeout(() => {
+        if (pendingRef.current !== pending) return;
+        try {
+          navigator.vibrate?.(10);
+        } catch {
+          /* haptics are best-effort */
+        }
+        try {
+          window.getSelection()?.removeAllRanges();
+        } catch {
+          /* selection cleanup is best-effort */
+        }
+        startDrag(pending, pending.startX, pending.startY);
+      }, 350);
+    } else {
+      e.preventDefault();
+    }
+    pendingRef.current = pending;
   };
 
   const renderCard = (t: BoardTask) => {
@@ -5622,11 +6165,15 @@ function TaskBoardSheet({
         }}
         data-board-card={t.id}
         role="button"
-        aria-label={`任务 #${t.id}：${t.title}。点击查看详情，拖动可移动到其他状态列或在同列调换顺序`}
+        aria-label={`任务 #${t.id}：${t.title}。点击查看详情，${coarsePointer ? "长按后拖动" : "拖动"}可移动到其他状态列或在同列调换顺序`}
         className="pressable flex-none select-none rounded-xl px-3 py-2.5"
         style={{
           background: "var(--surface)",
           border: "1px solid var(--border)",
+          // Task 175: touch-action none keeps the whole gesture in
+          // JS — a swipe scrolls the board manually, a long press
+          // lifts the card (pan-y would let the browser claim the
+          // gesture and pointercancel the drag).
           touchAction: "none",
           cursor: "grab",
         }}
@@ -5678,7 +6225,10 @@ function TaskBoardSheet({
         className={`${expandOrigin || slideFromBottom ? "" : closing ? "sheet-out" : "sheet-up"} relative flex w-full flex-col overflow-hidden rounded-t-3xl sm:rounded-3xl`}
         style={{
           background: "var(--surface)",
-          width: "min(1340px, 100%)",
+          // No max-width cap (CEO, 2026-12-13): on large screens the
+          // board fills the available width instead of leaving blank
+          // margins on both sides.
+          width: "100%",
           height: "min(94dvh, 100%)",
           boxShadow: TASK_PANEL_SHADOW,
         }}
@@ -5690,7 +6240,7 @@ function TaskBoardSheet({
           <div className="flex items-baseline gap-2">
             <h3 className="text-lg font-bold">任务管理</h3>
             <span className="text-xs" style={{ color: "var(--dim)" }}>
-              共 {tasks.length} 个任务 · 拖动卡片移动状态或同列调序
+              共 {tasks.length} 个任务 · {coarsePointer ? "长按卡片拖动" : "拖动卡片"}移动状态或同列调序
             </span>
           </div>
           <button
@@ -5708,7 +6258,11 @@ function TaskBoardSheet({
             {moveError}
           </p>
         )}
-        <div ref={bodyRef} className="min-h-0 flex-1 overflow-y-auto lg:overflow-hidden">
+        <div
+          ref={bodyRef}
+          className="min-h-0 flex-1 overflow-y-auto lg:overflow-hidden"
+          onPointerDown={cancelMomentum}
+        >
           {board.isPending ? (
             <p className="px-5 py-10 text-center text-sm" style={{ color: "var(--dim)" }}>
               正在加载任务…
@@ -5848,6 +6402,7 @@ function Sheet({
   closing = false,
   floatingClose = false,
   expandOrigin = null,
+  expandMorph = null,
   mobileBottomSlide = false,
   footer = null,
   children,
@@ -5858,6 +6413,12 @@ function Sheet({
   // Task 119: grow out of the tapped element (settings / add-member /
   // profile entry points); null keeps the plain sheet-up entrance.
   expandOrigin?: ExpandOrigin | null;
+  // Task 159: face shown inside the panel during the expand/shrink
+  // morph (the member profile's avatar face), crossfading with the
+  // content so the panel is the avatar disc at the small end. Only
+  // rendered on the expand path — the mobile bottom slide and the
+  // plain entrance never show it, and at rest it is opacity 0.
+  expandMorph?: ReactNode;
   // Task 129: on mobile this sheet is a bottom drawer, so it slides
   // up from the bottom edge instead of growing out of the tapped
   // button (add-member / settings / member profile, task 140);
@@ -5877,40 +6438,33 @@ function Sheet({
   footer?: ReactNode;
   children: ReactNode;
 }) {
-  // Same edge treatment as the chat stream: with the app-wide overscroll
-  // lock, a sheet scroller dragged past its top or bottom edge used to
-  // sit dead — no bounce, and later swipes stopped scrolling it at all.
-  // The chat bounce helper gives the pull somewhere to go and rebounds.
-  // The scroller's inner structure mirrors the chat stream (see the
-  // message scroller): the translated content sits inside a clipping
-  // wrapper, so a pull never changes the scroller's scrollHeight
-  // mid-gesture — with the content as the scroller's direct child, its
-  // translated overflow grew/shrank the scrollable area, WebKit clamped
-  // scrollTop mid-touch, and the scroller stopped answering later
-  // swipes (the profile-card regression). The wrapper clips with
-  // overflow: hidden, NOT overflow: clip (task 107): the chat stream's
-  // clip wrapper is fine because no scroller lives inside it, but a
-  // sheet can hold nested scrollers (the prompt-archive boxes, the
-  // settings wheel picker), and WebKit drops touch scrolling on a
-  // descendant scroller under an overflow: clip ancestor — the prompt
-  // boxes would not scroll by touch at all. overflow: hidden clips the
-  // translated overflow at the same padding box without that bug.
+  // Edge behavior is the platform's own (task 170, CEO 2026-12-13): no
+  // hand-written rubber-band anywhere — the sheet scroller uses
+  // overscroll-behavior: none contain (below), so dragging past the
+  // top/bottom edge shows each system's native overscroll effect
+  // (iOS rubber-band, Android stretch/glow, desktop browsers per their
+  // own design language) without chaining into the page behind the
+  // sheet. The content wrapper clips with overflow: hidden, NOT
+  // overflow: clip (task 107): a sheet can hold nested scrollers (the
+  // prompt-archive boxes, the settings wheel picker), and WebKit drops
+  // touch scrolling on a descendant scroller under an overflow: clip
+  // ancestor — the prompt boxes would not scroll by touch at all.
   const panelRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const morphRef = useRef<HTMLDivElement>(null);
   // Decided once at mount, so the exit matches the entrance even if
   // the viewport crosses the breakpoint while the sheet is open.
   const [slideFromBottom] = useState(
     () => mobileBottomSlide && isBottomSheetViewport(),
   );
-  useExpandAnimation(panelRef, contentRef, expandOrigin, closing, slideFromBottom);
-  const bindSheetScroller = useCallback((scroller: HTMLDivElement | null) => {
-    if (!scroller) return;
-    const content = scroller.querySelector<HTMLElement>("[data-sheet-scroll-content]");
-    const detach = content && attachChatOverscroll(scroller, content);
-    return () => {
-      detach?.();
-    };
-  }, []);
+  useExpandAnimation(
+    panelRef,
+    contentRef,
+    expandOrigin,
+    closing,
+    slideFromBottom,
+    morphRef,
+  );
   // Task 122: measure the floating footer's layout height so the
   // scroller can reserve the same space at its end (see the footer
   // prop). offsetHeight, not getBoundingClientRect: the expand
@@ -5996,22 +6550,21 @@ function Sheet({
           </div>
         )}
         <div
-          ref={bindSheetScroller}
           className="no-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-6"
-          style={{ touchAction: "pan-y", overscrollBehavior: "none" }}
+          // Native overscroll (task 170): horizontal locked, vertical
+          // handed to the system's own edge effect; contain keeps the
+          // gesture from chaining into the page behind the sheet.
+          style={{ touchAction: "pan-y", overscrollBehavior: "none contain" }}
         >
-          {/* Clip translated overflow to keep scrollHeight stable, same
-              as the chat stream — but with overflow: hidden, never
-              overflow: clip, which kills touch scrolling on nested
-              scrollers inside the sheet (task 107, see above). The
-              horizontal padding lives on this wrapper (not the
-              scroller) so the clip box's padding edge is the sheet's
-              full width: sheet content keeps its 20px inset, and the
-              member cover's -mx-5 bleed reaches exactly the
-              padding-box edge and is not clipped. The relative layer
-              keeps child offsets stable during rebound. */}
+          {/* Padding wrapper (overflow: hidden, never overflow: clip,
+              which kills touch scrolling on nested scrollers inside
+              the sheet — task 107, see above). The horizontal padding
+              lives here (not on the scroller) so the padding edge is
+              the sheet's full width: sheet content keeps its 20px
+              inset, and the member cover's -mx-5 bleed reaches exactly
+              the padding-box edge and is not clipped. */}
           <div className="overflow-hidden px-5">
-            <div className="relative" data-sheet-scroll-content>
+            <div className="relative">
               {children}
               {/* Task 122: bottom reserve for the floating footer —
                   exactly its measured height, so at full scroll the
@@ -6042,6 +6595,22 @@ function Sheet({
           </div>
         )}
         </div>
+        {/* Task 159: morph face overlay, above content and footer,
+            clipped by the panel's animated border radius (circle at
+            the avatar end, popup corners at the card end). Resting
+            opacity 0 and pointer-events-none, so it never covers or
+            blocks the open card; useExpandAnimation drives it only
+            during the expand/shrink. */}
+        {expandMorph != null && expandOrigin != null && !slideFromBottom && (
+          <div
+            ref={morphRef}
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0"
+            style={{ opacity: 0, zIndex: 30 }}
+          >
+            {expandMorph}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -6105,11 +6674,8 @@ function PromptArchiveSection({
         <pre
           // Nested scroller inside the sheet (task 107): touch-pan-y
           // lets vertical touch drags scroll this box itself, and
-          // overscroll-contain keeps the gesture (touch or desktop
-          // wheel) from chaining into the sheet scroller at the box's
-          // edges. data-nested-scroller tells the sheet's overscroll
-          // bounce helper to leave gestures starting here alone.
-          data-nested-scroller
+          // overscroll-contain gives it the system's native edge
+          // effect without chaining into the sheet scroller.
           className="max-h-[38dvh] touch-pan-y overflow-auto overscroll-contain whitespace-pre-wrap break-words rounded-xl p-3 font-mono text-xs leading-relaxed"
           style={{ background: "var(--surface-2)", color: "var(--text)" }}
         >
@@ -6139,6 +6705,13 @@ function PromptArchiveSheet({
     queryKey: ["message-prompt", messageId],
     queryFn: () => api.getMessagePrompt({ messageId }),
   });
+  // A member_dispatch archive can be recorded while this sheet is
+  // open (the assistant sends after the CEO peeked). Archive writes
+  // deliberately stay out of the change stamp, but the dispatch
+  // flow around them (stage events, the member's reply) moves it —
+  // ride the stamp so the sheet refetches as that activity lands
+  // instead of staying frozen until reopened.
+  useRefreshOnChangeStamp(["message-prompt", messageId]);
   const result = prompt.data;
   return (
     <Sheet title="输入提示词" onClose={onClose} closing={closing}>
@@ -6327,6 +6900,13 @@ function MemberSheet({
       closing={closing}
       floatingClose
       expandOrigin={expandOrigin}
+      // Task 159 (CEO, 2026-12-13): desktop expand/shrink morphs
+      // between the avatar disc and the card — the avatar face rides
+      // inside the panel and crossfades with the content, so the
+      // card pops out of the avatar circle and shrinks back into it
+      // as the avatar, not as a white rectangle. Mobile keeps the
+      // task-140 bottom slide (no morph face there).
+      expandMorph={<AvatarMorphFace member={member} />}
       // Task 140 (CEO, 2026-12-12): on mobile the profile card is a
       // bottom drawer like settings — it slides up from the bottom
       // edge (and back down on close) instead of growing out of the
@@ -6756,23 +7336,47 @@ function MemberSheet({
 // Inviting a member is the GM's job: it configures the platform, fills
 // in the employee card, and pulls the member in through the addMember
 // action. The in-app sheet therefore only explains that — there is no
-// self-service configuration form here anymore.
+// self-service configuration form here anymore. Guidance copy (task 167,
+// CEO 2026-12-13): steer people to configure in the Muse App's main
+// conversation first — setup usually needs a few back-and-forth rounds,
+// which is smoother there than waiting on group replies; @-ing the GM
+// in the group still works, just slower, so it stays as the fallback.
 
 function AddMemberSheet({ onClose, closing = false, expandOrigin = null }: { onClose: () => void; closing?: boolean; expandOrigin?: ExpandOrigin | null }) {
   return (
-    <Sheet title="拉入新成员" onClose={onClose} closing={closing} expandOrigin={expandOrigin} mobileBottomSlide>
-      <div className="flex flex-col items-center px-2 pb-2 pt-4 text-center">
+    <Sheet
+      title="拉入新成员"
+      onClose={onClose}
+      closing={closing}
+      expandOrigin={expandOrigin}
+      // Task 159 follow-up (CEO, 2026-12-13): desktop expand/shrink
+      // morphs between the dashed disc and the sheet, exactly like
+      // the member profile — the disc face rides inside the panel
+      // and crossfades with the content, so the sheet pops out of
+      // the circle and shrinks back into it as the icon, not as a
+      // white rectangle. Mobile keeps the bottom slide.
+      expandMorph={<AddMemberMorphFace />}
+      mobileBottomSlide
+    >
+      {/* Task 168 (CEO, 2026-12-13): the copy used to sit in a
+          max-w-xs (320px) centered column inside the max-w-lg sheet,
+          leaving large blank margins on both sides with the
+          full-width button wider than the text. The text now spans
+          the sheet's full content width (the sheet's own px-5 is
+          the only inset), left-aligned for readability; only the
+          icon stays centered. */}
+      <div className="flex flex-col items-center pb-2 pt-2">
         <span
           className="flex items-center justify-center rounded-full"
           style={{ width: 56, height: 56, background: "var(--surface-2)", color: "var(--accent)" }}
         >
           <UserPlus size={26} />
         </span>
-        <p className="mt-4 max-w-xs text-sm leading-relaxed" style={{ color: "var(--dim-2)" }}>
-          邀请新成员请与总经理对话，由总经理完成配置后拉入群。
+        <p className="mt-4 w-full text-left text-sm leading-relaxed" style={{ color: "var(--dim-2)" }}>
+          推荐在 Muse App 的主对话里邀请新成员：直接告诉 Muse 想接入的平台或工具，由 Muse 完成配置后拉入群。
         </p>
-        <p className="mt-2 max-w-xs text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
-          在群里告诉总经理想接入的平台或工具即可，总经理会为它建好员工卡、接入方式与额度记录，再把它拉进群聊。
+        <p className="mt-2 w-full text-left text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+          配置可能需要来回确认几轮，在主对话里沟通更顺畅，不用在群里等回复。Muse 会为新成员建好员工卡、接入方式与额度记录；在群里 @总经理也能办理，只是节奏会慢一些。
         </p>
         <button
           type="button"
@@ -7200,6 +7804,14 @@ function SettingsSheet({
   // 状态条显示开关 (task 109), default on; a pre-109 cached state has
   // no field, which must read as on, not off.
   const [showStageBar, setShowStageBar] = useState(state.showStageBar !== false);
+  // 性能诊断面板开关（任务 166）：纯客户端开关，持久化在
+  // localStorage（diagnostics 模块），不走服务端设置、不需保存。
+  const [diagEnabledUi, setDiagEnabledUi] = useState(() => isDiagEnabled());
+  useEffect(() => {
+    const sync = () => setDiagEnabledUi(isDiagEnabled());
+    window.addEventListener(DIAG_TOGGLE_EVENT, sync);
+    return () => window.removeEventListener(DIAG_TOGGLE_EVENT, sync);
+  }, []);
   const [relayContextCount, setRelayContextCount] = useState(state.relayContextCount);
   const [autoAcceptHours, setAutoAcceptHours] = useState(state.autoAcceptHours);
   const [staleCheckSecs, setStaleCheckSecs] = useState(state.staleCheckSecs);
@@ -7408,6 +8020,28 @@ function SettingsSheet({
         className="mb-6 rounded-2xl px-3.5 py-3"
         style={{ background: "var(--surface-2)" }}
       >
+        <label className="flex min-h-6 cursor-pointer items-center justify-between gap-3 text-sm font-semibold">
+          debug窗口
+          <input
+            type="checkbox"
+            role="switch"
+            className="peer sr-only"
+            checked={diagEnabledUi}
+            onChange={(e) => setDiagEnabled(e.target.checked)}
+          />
+          <span
+            aria-hidden="true"
+            className="relative h-6 w-11 shrink-0 rounded-full bg-[var(--dim)] transition-colors after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform peer-checked:bg-[var(--accent)] peer-checked:after:translate-x-5 peer-focus-visible:outline peer-focus-visible:outline-offset-2"
+          />
+        </label>
+        <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+          性能检测与 debug 工具集中放在这个窗口里：打开时，聊天区右下角悬浮显示挂载次数、getState 抓取次数与耗时、变更戳轮询/变化次数与戳询问往返耗时、渲染提交次数、长任务与最近事件日志。默认关闭；开关状态会存档——打开一次以后每次进入都自动打开，关了以后保持关闭，切换立即生效、无需保存；也可以长按侧边栏版本号开关，窗口内的关闭按钮同样会同步存档。关闭后只保留整数计数，不产生额外开销。
+        </p>
+      </div>
+      <div
+        className="mb-6 rounded-2xl px-3.5 py-3"
+        style={{ background: "var(--surface-2)" }}
+      >
         <p className="text-sm font-semibold">中转上下文条数</p>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
           派发给成员时附带的最近群消息条数，默认 20 条。条数越多，成员看到的上下文越完整；修改后点保存，下一次派发时生效。鼠标滚轮滚一格，数值只加减
@@ -7605,6 +8239,9 @@ type SendVars = {
   reworkTask?: Task | null;
   files?: PendingFile[];
   quoteSnapshot?: Message | null;
+  // Composer staging cleared optimistically at submit (task 162);
+  // carried here so a failed send can restore it exactly.
+  atPicks?: { id: number | null; token: string }[];
   mentions?: { all: boolean; ids: number[] };
 };
 
@@ -7637,6 +8274,118 @@ const noStageEvents: StageEvent[] = [];
 // The wrapper fills the stream width. Keep a bubble's intrinsic width
 // and internal layout from remeasuring older rows when a sibling changes.
 const timelineRowStyle = { contain: "layout inline-size" };
+
+/* --------------------- new-message entrance (task 166) --------------------
+   CEO order 2026-12-13: a new message pops in with an animation —
+   the interface first slides to make room, then the message appears
+   with the existing receive sound. The shell is the timeline row
+   itself (the element TimelineViewport observes): for a genuinely
+   new tail row it animates its own height from 0 to its natural
+   height with the Web Animations API (a CSS grid-rows transition
+   does not animate in the phone WebView — the stage fold learned
+   that), so while following the bottom the viewport's rAF glide
+   (timeline/viewport.ts pinBottom, same easing and duration
+   formula) rolls the stream up as the space opens; while reading history the
+   anchor reconcile holds the reading position instead. The inner
+   wrapper carries the pop (theme.css .message-enter-inner), delayed
+   by MESSAGE_POP_DELAY_MS so the bubble appears after the slide has
+   begun, and the receive chime is scheduled for that same beat.
+   The entering verdict is captured at mount: TimelineRows stops
+   calling the row new on the very next render, and that must not
+   cancel an entrance already playing. The class drops itself once
+   the entrance lands; the shell/inner structure is identical for
+   every row, so nothing remounts when it does. */
+function MessageRowShell({
+  rowId,
+  messageId,
+  order,
+  entering,
+  enterDelayMs,
+  fromEnd,
+  children,
+}: {
+  rowId: number;
+  messageId: number;
+  order?: string;
+  entering: boolean;
+  enterDelayMs: number;
+  fromEnd: boolean;
+  children: ReactNode;
+}) {
+  const [entrance] = useState(() =>
+    entering ? { delayMs: enterDelayMs, fromEnd } : null,
+  );
+  const [entranceDone, setEntranceDone] = useState(false);
+  const shellRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!entrance) return;
+    const el = shellRef.current;
+    let animation: Animation | null = null;
+    if (el && !prefersReducedMotion() && typeof el.animate === "function") {
+      const height = el.getBoundingClientRect().height;
+      if (height > 0) {
+        // Task 171: hold the shell at 0 synchronously (see the
+        // StageBar entrance) — the WAAPI fill alone only bites a
+        // frame later, after the viewport has pinned to the row's
+        // natural height, and the late shrink's scroll clamp then
+        // reads as the reader scrolling away from the bottom.
+        el.style.overflow = "hidden";
+        el.style.height = "0px";
+        animation = el.animate(
+          [{ height: "0px" }, { height: `${height}px` }],
+          {
+            duration: Math.round(Math.min(520, Math.max(300, 260 + height * 0.35))),
+            delay: entrance.delayMs,
+            easing: "cubic-bezier(0.32, 0.72, 0.24, 1)",
+            fill: "backwards",
+          },
+        );
+        animation.onfinish = () => {
+          el.style.overflow = "";
+          el.style.height = "";
+        };
+      }
+    }
+    const timer = window.setTimeout(
+      () => setEntranceDone(true),
+      entrance.delayMs + MESSAGE_POP_DELAY_MS + 500,
+    );
+    return () => {
+      window.clearTimeout(timer);
+      animation?.cancel();
+      if (el) {
+        el.style.overflow = "";
+        el.style.height = "";
+      }
+    };
+    // Mount only: the entrance plays once, whatever later renders say.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return (
+    <div
+      ref={shellRef}
+      data-row-id={rowId}
+      style={timelineRowStyle}
+      data-message-id={messageId}
+      data-message-order={order}
+      className={entrance && !entranceDone ? "message-enter" : undefined}
+    >
+      <div
+        className="message-enter-inner"
+        style={
+          entrance
+            ? {
+                animationDelay: `${entrance.delayMs + MESSAGE_POP_DELAY_MS}ms`,
+                transformOrigin: entrance.fromEnd ? "100% 100%" : "0% 100%",
+              }
+            : undefined
+        }
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
 
 const TimelineRows = memo(function TimelineRows({
   messages, members, tasks, stageEvents, typing, ceoId, rowKeys, flashId,
@@ -7690,6 +8439,210 @@ const TimelineRows = memo(function TimelineRows({
     return replaceEqualDeep(committedStages.current, next);
   }, [stageEvents]);
   useLayoutEffect(() => { committedStages.current = stageEventsByMessage; }, [stageEventsByMessage]);
+
+  // Task-card move animation (task 169, CEO 2026-12-13): a status
+  // change bumps the card to the newest position of the stream; the
+  // card used to vanish from its old bubble spot and reappear at the
+  // bottom in one jump. Now the move is a FLIP in stream space: each
+  // commit records every row's layout offset (offsetTop/Left ignore
+  // transforms, so a running flight never pollutes the record), and
+  // when an assignment row's order stamp changes, the card travels
+  // from its old offset to its new one along a gentle curve (a
+  // slight sideways bow and lift mid-flight, soft landing), while
+  // the rows it jumped over glide up to close the gap instead of
+  // snapping. Working in stream space keeps the flight coherent
+  // with whatever the viewport does next — pinning to the bottom or
+  // holding the reading anchor shifts card and stream together.
+  //
+  // Where the old/new spots sit relative to the viewport decides
+  // the treatment (CEO asked for exactly this analysis):
+  // - old visible (new visible or below the fold): the full curve
+  //   flight. Below the fold is the common following-the-bottom
+  //   case — the pin brings the landing spot into view, so the
+  //   whole flight is seen; reading history, the card simply
+  //   glides down out of sight and the gap closes smoothly.
+  // - old above the fold, new visible: no swoop across screens of
+  //   messages the reader never saw it leave — the card arrives at
+  //   its new spot with the new-message pop, and the visible rows
+  //   it jumped over still glide up to close the gap.
+  // - both off-screen: nothing animates. The viewport anchor holds
+  //   the reading position, so the visible stream does not jump,
+  //   and there is no replay waiting when the reader scrolls there.
+  // A catch-up burst (several cards bumped in one poll, returning
+  // to a busy group) animates at most three flights; the rest land
+  // settled rather than piling up. Reduced motion and a hidden
+  // page skip animation entirely. First paint and history pages
+  // have no previous offset record, so they never animate.
+  const rowLayoutRef = useRef<Map<string, { order?: string; top: number; left: number; height: number }>>(new Map());
+  const rowFlightRef = useRef<Map<string, Animation>>(new Map());
+  useLayoutEffect(() => {
+    const content = document.querySelector<HTMLElement>("[data-message-scroll-content]");
+    if (!content) return;
+    const shells = Array.from(content.children).filter(
+      (row): row is HTMLElement => row instanceof HTMLElement && row.dataset.rowId != null,
+    );
+    const current = new Map<string, { order?: string; top: number; left: number; height: number }>();
+    // A row still playing its task-166 entrance has an animated
+    // (near-zero) layout height at capture time; rows below it
+    // would record tops short by its natural height, and a card
+    // landing below a just-arrived progress message would start
+    // its flight that much too high. Correct by the entering
+    // row's inner (natural) height as we walk down the stream.
+    let entranceCorrection = 0;
+    for (const shell of shells) {
+      const inner = shell.querySelector<HTMLElement>(".message-enter-inner");
+      const naturalHeight = inner ? inner.offsetHeight : shell.offsetHeight;
+      current.set(shell.dataset.rowId!, {
+        order: shell.dataset.messageOrder,
+        top: shell.offsetTop + entranceCorrection,
+        left: shell.offsetLeft,
+        height: naturalHeight,
+      });
+      if (shell.classList.contains("message-enter")) {
+        entranceCorrection += Math.max(0, naturalHeight - shell.offsetHeight);
+      }
+    }
+    const previous = rowLayoutRef.current;
+    rowLayoutRef.current = current;
+    if (previous.size === 0 || prefersReducedMotion()) return;
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    const scroller = content.parentElement?.parentElement;
+    if (!scroller) return;
+    const contentRect = content.getBoundingClientRect();
+    const scrollerRect = scroller.getBoundingClientRect();
+    const viewTop = scrollerRect.top;
+    const viewBottom = scrollerRect.top + scroller.clientHeight;
+    // A layout offset's on-screen top right now (before the viewport
+    // reconcile pins/anchors — close enough to judge visibility,
+    // and the flight itself is transform-based so it stays correct
+    // through that reconcile).
+    const screenTop = (top: number) => contentRect.top + top;
+    const intersectsView = (top: number, height: number) =>
+      screenTop(top) + height > viewTop && screenTop(top) < viewBottom;
+    const moved = shells.filter((shell) => {
+      const before = previous.get(shell.dataset.rowId!);
+      const now = current.get(shell.dataset.rowId!)!;
+      return before?.order != null && now.order != null && before.order !== now.order;
+    });
+    let flights = 0;
+    const glided = new Set<string>();
+    for (const shell of moved) {
+      if (flights >= 3) break;
+      const id = shell.dataset.rowId!;
+      const before = previous.get(id)!;
+      const now = current.get(id)!;
+      const dx = before.left - now.left;
+      const dy = before.top - now.top;
+      if (Math.abs(dy) < 8 && Math.abs(dx) < 8) continue;
+      const oldVisible = intersectsView(before.top, before.height);
+      const newVisible = intersectsView(now.top, now.height);
+      if (!oldVisible && !newVisible) continue;
+      flights++;
+      const duration = Math.round(Math.min(780, Math.max(520, 460 + Math.abs(dy) * 0.45)));
+      const easing = "cubic-bezier(0.65, 0, 0.25, 1)";
+      rowFlightRef.current.get(id)?.cancel();
+      if (oldVisible) {
+        // Curve flight: bow a few pixels into the stream and lift
+        // (scale + shadow) mid-flight, then settle exactly on the
+        // new spot — simple, not showy.
+        const bow = dy < 0 ? 16 : -16;
+        shell.style.position = "relative";
+        shell.style.zIndex = "5";
+        shell.style.willChange = "transform";
+        const flight = shell.animate(
+          [
+            { transform: `translate(${dx}px, ${dy}px) scale(1)`, offset: 0 },
+            {
+              transform: `translate(${dx * 0.28 + bow}px, ${dy * 0.42}px) scale(1.02)`,
+              offset: 0.55,
+            },
+            { transform: "translate(0px, 0px) scale(1)", offset: 1 },
+          ],
+          { duration, easing, fill: "backwards" },
+        );
+        rowFlightRef.current.set(id, flight);
+        const card = shell.querySelector<HTMLElement>("[data-task-card]");
+        const lift = card?.animate(
+          [
+            { boxShadow: "0 0 0 rgba(0,0,0,0)" },
+            { boxShadow: "0 14px 34px rgba(0,0,0,0.16)", offset: 0.55 },
+            { boxShadow: "0 0 0 rgba(0,0,0,0)" },
+          ],
+          { duration, easing, fill: "backwards" },
+        );
+        const settle = () => {
+          shell.style.position = "";
+          shell.style.zIndex = "";
+          shell.style.willChange = "";
+          if (rowFlightRef.current.get(id) === flight) rowFlightRef.current.delete(id);
+        };
+        flight.onfinish = settle;
+        flight.oncancel = () => {
+          lift?.cancel();
+          settle();
+        };
+      } else {
+        // Arriving from above the fold: pop in at the new spot,
+        // the same entrance a new message gets (task 166).
+        const inner = shell.querySelector<HTMLElement>(".message-enter-inner");
+        if (inner && typeof inner.animate === "function") {
+          const pop = inner.animate(
+            [
+              { opacity: 0, transform: "translateY(14px) scale(0.94)" },
+              { opacity: 1, transform: "translateY(-2px) scale(1.015)", offset: 0.55 },
+              { transform: "translateY(0px) scale(0.995)", offset: 0.75 },
+              { opacity: 1, transform: "translateY(0px) scale(1)" },
+            ],
+            { duration: 420, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" },
+          );
+          rowFlightRef.current.set(id, pop);
+          pop.onfinish = () => {
+            if (rowFlightRef.current.get(id) === pop) rowFlightRef.current.delete(id);
+          };
+        }
+      }
+      // Rows the card jumped over glide to close the gap. Only rows
+      // strictly between the old and new spots whose own shift
+      // matches the card's height (within tolerance for grouping /
+      // stage-bar changes in the same poll), and only ones the
+      // reader can see — capped so a long jump never animates the
+      // whole stream.
+      const lo = Math.min(before.top, now.top);
+      const hi = Math.max(before.top, now.top);
+      let glideCount = 0;
+      for (const other of shells) {
+        if (glideCount >= 16) break;
+        const otherId = other.dataset.rowId!;
+        if (otherId === id || glided.has(otherId)) continue;
+        const otherBefore = previous.get(otherId);
+        const otherNow = current.get(otherId)!;
+        if (!otherBefore) continue;
+        if (otherNow.top <= lo || otherNow.top >= hi) continue;
+        const shift = otherBefore.top - otherNow.top;
+        if (Math.abs(Math.abs(shift) - before.height) > Math.max(48, before.height * 0.6)) continue;
+        if (!intersectsView(otherBefore.top, otherBefore.height) &&
+            !intersectsView(otherNow.top, otherNow.height)) continue;
+        glided.add(otherId);
+        glideCount++;
+        rowFlightRef.current.get(otherId)?.cancel();
+        const glide = other.animate(
+          [
+            { transform: `translateY(${shift}px)` },
+            { transform: "translateY(0px)" },
+          ],
+          { duration, easing, fill: "backwards" },
+        );
+        rowFlightRef.current.set(otherId, glide);
+        glide.onfinish = () => {
+          if (rowFlightRef.current.get(otherId) === glide) rowFlightRef.current.delete(otherId);
+        };
+      }
+    }
+    // Message commits only: a card's order stamp changes with the
+    // messages array, and recording layout on every stage/typing
+    // render would force layout for nothing (task 166 performance).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages]);
   const items = useMemo(() => {
     const grouped = messages.map((msg, i) => {
       const prev = messages[i - 1];
@@ -7759,6 +8712,53 @@ const TimelineRows = memo(function TimelineRows({
     return renderItems;
   }, [messages]);
 
+  // Task 166 entrance verdicts: a row is new only when its message
+  // id is past everything committed before this render (or it is one
+  // of the CEO's optimistic temp rows, which exist only because he
+  // just sent). The first paint (nothing committed yet), history
+  // pages prepended above, and a catch-up burst of more than eight
+  // rows at once (returning to a busy group) render settled — no
+  // replay, no pile-up. A small burst staggers by 80ms a row so the
+  // pops land one after another instead of in one block.
+  const previousNewestId = committedNewestId.current;
+  const enteringDelays = new Map<number, number>();
+  {
+    const fresh = items.filter(
+      ({ first }) =>
+        first.msg.id < 0 ||
+        (previousNewestId > 0 && first.msg.id > previousNewestId),
+    );
+    if (fresh.length <= 8) {
+      fresh.forEach(({ first }, index) =>
+        enteringDelays.set(first.msg.id, Math.min(index, 4) * 80),
+      );
+    }
+  }
+
+  // Typing exit (task 171): a signal the parent stops passing
+  // (reply landed, terminal stage) stays mounted here as exiting
+  // until its collapse finishes, instead of vanishing at full
+  // height in one commit. Detection runs in a layout effect so
+  // the exiting row is in place before paint — no flicker frame
+  // where the row is simply gone. A signal that comes back active
+  // wins over its exiting copy.
+  const [exitingTyping, setExitingTyping] = useState<TypingSignal[]>([]);
+  const prevTypingRef = useRef<TypingSignal[]>([]);
+  useLayoutEffect(() => {
+    const activeIds = new Set(typing.map((s) => s.id));
+    const removed = prevTypingRef.current.filter((s) => !activeIds.has(s.id));
+    prevTypingRef.current = typing;
+    if (removed.length) {
+      setExitingTyping((prev) => [
+        ...prev.filter((s) => !activeIds.has(s.id) && !removed.some((r) => r.id === s.id)),
+        ...removed,
+      ]);
+    }
+  }, [typing]);
+  const dropExitingTyping = useCallback((id: number) => {
+    setExitingTyping((prev) => prev.filter((s) => s.id !== id));
+  }, []);
+
   return <>
     {items.map(({ first, grid }) => {
       const { msg, showDivider, showName, showAvatar } = first;
@@ -7768,13 +8768,16 @@ const TimelineRows = memo(function TimelineRows({
       // A grid row keys off its first message the same
       // way, and the wrapper spans the whole grid.
       const rowKey = rowKeys.get(msg.id) ?? msg.id;
+      const enterDelayMs = enteringDelays.get(msg.id);
       return (
-        <div
+        <MessageRowShell
           key={rowKey}
-          data-row-id={rowKey}
-          style={timelineRowStyle}
-          data-message-id={msg.id}
-          data-message-order={msg.kind === "assignment" ? msg.createdAt : undefined}
+          rowId={rowKey}
+          messageId={msg.id}
+          order={msg.kind === "assignment" ? msg.createdAt : undefined}
+          entering={enterDelayMs != null}
+          enterDelayMs={enterDelayMs ?? 0}
+          fromEnd={msg.senderId != null && msg.senderId === ceoId}
         >
           {showDivider && (
             <p className="py-2 text-center text-xs" style={{ color: "var(--dim)" }}>
@@ -7824,7 +8827,7 @@ const TimelineRows = memo(function TimelineRows({
               assistantAvatarKey={assistantAvatarKey}
             />
           )}
-        </div>
+        </MessageRowShell>
       );
     })}
     {typing.map((s) => {
@@ -7839,11 +8842,54 @@ const TimelineRows = memo(function TimelineRows({
         />
       ) : null;
     })}
+    {exitingTyping
+      .filter((s) => !typing.some((t) => t.id === s.id))
+      .map((s) => {
+        const m = memberById.get(s.memberId);
+        return m ? (
+          <TypingIndicator
+            key={s.id}
+            signal={s}
+            member={m}
+            assistantAvatarUrl={assistantAvatarUrl}
+            assistantAvatarKey={assistantAvatarKey}
+            exiting
+            onExited={dropExitingTyping}
+          />
+        ) : null;
+      })}
   </>;
 });
 
 export function App() {
   const queryClient = useQueryClient();
+  // 性能诊断（任务 166）：挂载计数只在根组件真正挂载时递增一次
+  // （sessionStorage 持久，整页重载/宿主重挂载才涨，局部刷新不变）；
+  // 渲染提交计数走无依赖 effect，只写全局整数、不触发任何渲染；
+  // 长任务观察者仅面板开启时运行。
+  const diagMountRecorded = useRef(false);
+  useEffect(() => {
+    if (diagMountRecorded.current) return;
+    diagMountRecorded.current = true;
+    recordDiagMount();
+  }, []);
+  useEffect(() => {
+    recordDiagRender();
+  });
+  const [diagEnabled, setDiagEnabledState] = useState(() => isDiagEnabled());
+  useEffect(() => {
+    const sync = () => setDiagEnabledState(isDiagEnabled());
+    window.addEventListener(DIAG_TOGGLE_EVENT, sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener(DIAG_TOGGLE_EVENT, sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+  useEffect(() => {
+    if (diagEnabled) startDiagLongTaskObserver();
+    else stopDiagLongTaskObserver();
+  }, [diagEnabled]);
   // Keep the snapshot mounted while hidden, but defer bridge-triggered
   // refetches and both polls until the page has settled after resuming.
   const [pageActive, setPageActive] = useState(
@@ -7929,6 +8975,7 @@ export function App() {
     // trailing-fetch logic runs exactly one more. Invalidating
     // here would only queue the duplicate this fix removes.
     if (queryClient.getQueryState(["state"])?.fetchStatus === "fetching") return;
+    recordDiagPush("戳变化触发 state 失效 → 即将抓取 getState");
     void queryClient.invalidateQueries({ queryKey: ["state"] });
   }, [changeStamp.data, queryClient, stateData]);
   useEffect(() => {
@@ -8050,8 +9097,16 @@ export function App() {
   // Optimistic rows use negative keys until their server IDs arrive.
   const tempSeqRef = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // Off-screen twin used only to measure the composer's content
+  // height (see autosizeComposer, task 173).
+  const composerMirrorRef = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => () => {
+    composerMirrorRef.current?.remove();
+    composerMirrorRef.current = null;
+  }, []);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastSeenRef = useRef<number | null>(null);
+  const receiveSoundTimerRef = useRef<number | null>(null);
   const [olderMessages, setOlderMessages] = useState<Message[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const hasMoreOlderRef = useRef<boolean | null>(null);
@@ -8235,23 +9290,110 @@ export function App() {
     },
     [bumpOverlay, rememberExpandOrigin],
   );
+  // Task 174: only the latest click may open its popup — clicking
+  // card A then card B while A is still preloading must not let A
+  // pop up over (or after) B when its load lands.
+  const popupOpenGenRef = useRef(0);
+  // If a state refresh is already in flight, its landing can change
+  // the very text the popup is about to show (profile note, quotas,
+  // task status/meta) and resize the panel mid-entrance — wait for
+  // that one to settle first. Never START a refresh for a click:
+  // the polled snapshot is at most a stamp-interval old, and a full
+  // getState per click would make every popup feel stuck.
+  const awaitInflightState = useCallback(async () => {
+    if (queryClient.getQueryState(["state"])?.fetchStatus !== "fetching") return;
+    // fetchQuery would resolve with the cached snapshot at once
+    // (staleTime Infinity) instead of riding the in-flight fetch,
+    // so watch the cache until that fetch settles.
+    await settleWithin(
+      new Promise<void>((resolve) => {
+        const unsubscribe = queryClient.getQueryCache().subscribe(() => {
+          if (queryClient.getQueryState(["state"])?.fetchStatus !== "fetching") {
+            unsubscribe();
+            resolve();
+          }
+        });
+        if (queryClient.getQueryState(["state"])?.fetchStatus !== "fetching") {
+          unsubscribe();
+          resolve();
+        }
+      }),
+    );
+  }, [queryClient]);
+  // Re-measure the tapped element at open time: the preload wait may
+  // have let the chat scroll or new rows shift the card/avatar, and
+  // growing out of where it sat at click time would start the
+  // animation from empty space. Off-screen/unmounted origins keep
+  // the captured rect (expandFrames then fades in place).
+  const freshOrigin = useCallback(
+    (origin?: ExpandOrigin | null): ExpandOrigin | null => {
+      if (origin?.el?.isConnected) {
+        return captureExpandOrigin(origin.el) ?? origin;
+      }
+      return origin ?? null;
+    },
+    [],
+  );
   const showMemberSheet = useCallback(
     (m: Member, origin?: ExpandOrigin | null) => {
-      bumpOverlay("member");
-      rememberExpandOrigin("member", origin);
-      setMemberSheet(m);
+      const gen = ++popupOpenGenRef.current;
+      void (async () => {
+        // Task 174: the profile text already rides the state
+        // snapshot; what used to land after the entrance was the
+        // cover/avatar imagery (and any in-flight state refresh
+        // rewriting the text). Load both first, then open at the
+        // final size with the finished pictures.
+        await settleWithin(
+          Promise.all([
+            awaitInflightState(),
+            preloadPopupImage(m.avatarBlobKey, m.avatarUrl),
+            preloadPopupImage(m.coverBlobKey, m.coverUrl),
+          ]),
+        );
+        if (popupOpenGenRef.current !== gen) return;
+        bumpOverlay("member");
+        rememberExpandOrigin("member", freshOrigin(origin));
+        // Open on the freshest copy of the member (the refresh we
+        // just waited for may have replaced it).
+        const fresh =
+          queryClient
+            .getQueryData<State>(["state"])
+            ?.members.find((member) => member.id === m.id) ?? m;
+        setMemberSheet(fresh);
+      })();
     },
-    [bumpOverlay, rememberExpandOrigin],
+    [awaitInflightState, bumpOverlay, freshOrigin, queryClient, rememberExpandOrigin],
   );
   // Task 129: opening task details records where the tapped card sat
   // (sidebar recent-task cards pass their rect; chat/board cards pass
   // none and keep their existing paths — clearing any stale origin).
+  // Task 174: the detail + dispatch text is fetched BEFORE the
+  // window opens (same query key TaskDetails reads, so it mounts
+  // with the full text already in hand) — the panel used to grow
+  // in showing 「正在加载…」 and then jump to its real height when
+  // the text arrived. A failed/timed-out preload still opens, with
+  // the window's usual loading/error line.
   const openTaskDetails = useCallback(
     (taskId: number, origin?: ExpandOrigin | null) => {
-      rememberExpandOrigin("task", origin);
-      setDetailTaskId(taskId);
+      const gen = ++popupOpenGenRef.current;
+      void (async () => {
+        await awaitInflightState();
+        const task = queryClient
+          .getQueryData<State>(["state"])
+          ?.tasks.find((row) => row.id === taskId);
+        await settleWithin(
+          queryClient.prefetchQuery({
+            queryKey: ["taskDetails", taskId, task?.updatedAt],
+            queryFn: () => api.getTaskDetails({ taskId }),
+            staleTime: 60_000,
+          }),
+        );
+        if (popupOpenGenRef.current !== gen) return;
+        rememberExpandOrigin("task", freshOrigin(origin));
+        setDetailTaskId(taskId);
+      })();
     },
-    [rememberExpandOrigin],
+    [awaitInflightState, freshOrigin, queryClient, rememberExpandOrigin],
   );
   const showGmNotice = useCallback(
     (text: string) => {
@@ -8477,8 +9619,66 @@ export function App() {
   const autosizeComposer = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight + 2, 300)}px`;
+    // Task 173: never measure by collapsing the real composer to
+    // height:auto. With a multi-line draft that shrinks it to one
+    // line for the measurement instant; the chat viewport above it
+    // grows by the freed lines, the browser clamps scrollTop to
+    // that taller viewport's bottom, and restoring the height
+    // leaves the stream sitting the extra lines above the bottom,
+    // gliding back down — once per keystroke, which read on the
+    // phone as the whole interface bouncing up and down while
+    // typing. Measure on an off-screen mirror with the same wrap
+    // geometry instead, and only write the height when it actually
+    // changes, so typing within the same lines touches no layout
+    // outside the textarea itself.
+    let mirror = composerMirrorRef.current;
+    if (!mirror) {
+      mirror = document.createElement("textarea");
+      mirror.setAttribute("aria-hidden", "true");
+      mirror.tabIndex = -1;
+      mirror.rows = 1;
+      Object.assign(mirror.style, {
+        position: "fixed",
+        left: "-9999px",
+        top: "0",
+        visibility: "hidden",
+        pointerEvents: "none",
+        resize: "none",
+        overflow: "hidden",
+      });
+      document.body.appendChild(mirror);
+      composerMirrorRef.current = mirror;
+    }
+    const cs = getComputedStyle(el);
+    const borderX = parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth);
+    const borderY = parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth);
+    // clientWidth already excludes any internal scrollbar, so the
+    // mirror wraps at exactly the real composer's content width.
+    mirror.style.width = `${el.clientWidth + borderX}px`;
+    mirror.style.boxSizing = cs.boxSizing;
+    mirror.style.fontFamily = cs.fontFamily;
+    mirror.style.fontSize = cs.fontSize;
+    mirror.style.fontWeight = cs.fontWeight;
+    mirror.style.fontStyle = cs.fontStyle;
+    mirror.style.lineHeight = cs.lineHeight;
+    mirror.style.letterSpacing = cs.letterSpacing;
+    mirror.style.wordSpacing = cs.wordSpacing;
+    mirror.style.textIndent = cs.textIndent;
+    mirror.style.whiteSpace = cs.whiteSpace;
+    mirror.style.overflowWrap = cs.overflowWrap;
+    mirror.style.wordBreak = cs.wordBreak;
+    mirror.style.direction = cs.direction;
+    mirror.style.padding = cs.padding;
+    mirror.style.borderWidth = cs.borderWidth;
+    mirror.style.borderStyle = cs.borderStyle;
+    mirror.value = el.value;
+    const next = Math.min(
+      Math.max(mirror.scrollHeight + borderY, parseFloat(cs.minHeight) || 0),
+      300,
+    );
+    if (Math.abs(next - el.offsetHeight) >= 1) {
+      el.style.height = `${next}px`;
+    }
   }, []);
 
   const syncAtPopup = (text: string, cursor: number | null) => {
@@ -8516,15 +9716,43 @@ export function App() {
 
   const send = useMutation({
     mutationFn: async (vars: SendVars) => {
-      const attachments: { dataBase64: string; mimeType: string; filename: string }[] = [];
-      for (const p of vars.files ?? []) {
-        const encoded = await fileToBase64(p.file);
-        attachments.push({
-          dataBase64: encoded.dataBase64,
-          mimeType: encoded.mimeType || p.file.type || "application/octet-stream",
-          filename: p.file.name,
-        });
-      }
+      type AttachmentArg = {
+        dataBase64: string;
+        mimeType: string;
+        filename: string;
+        thumbnail?: { dataBase64: string; mimeType: string; filename: string };
+      };
+      // Task 162: each image attachment also carries its compressed
+      // WebP bubble thumbnail (640px longest side, high compression),
+      // generated here from the picked file; the original bytes go
+      // untouched and load only in the preview. Generation failure
+      // or an already-tiny image simply sends no thumbnail — its
+      // bubble renders the (already small) original. No backfill
+      // ever runs on open (CEO 2026-12-13, performance).
+      const attachments: AttachmentArg[] = await Promise.all(
+        (vars.files ?? []).map(async (p): Promise<AttachmentArg> => {
+          const [encoded, thumb] = await Promise.all([
+            fileToBase64(p.file),
+            p.kind === "image"
+              ? makeChatThumbnail(p.file, p.file.name).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          const attachment: AttachmentArg = {
+            dataBase64: encoded.dataBase64,
+            mimeType: encoded.mimeType || p.file.type || "application/octet-stream",
+            filename: p.file.name,
+          };
+          if (thumb) {
+            const encodedThumb = await fileToBase64(thumb);
+            attachment.thumbnail = {
+              dataBase64: encodedThumb.dataBase64,
+              mimeType: encodedThumb.mimeType || thumb.type || "image/webp",
+              filename: thumb.name,
+            };
+          }
+          return attachment;
+        }),
+      );
       return await api.sendMessage({
         body: vars.body,
         ...(vars.replyToId ? { replyToId: vars.replyToId } : {}),
@@ -8618,9 +9846,9 @@ export function App() {
       return { tempIds: [] as number[] };
     },
     onSuccess: (result, vars, context) => {
-      // Composer clears only once the send is confirmed — a failed
-      // send (oversized attachment, network) must not eat the text
-      // or the picked files.
+      // The composer was already cleared optimistically at submit
+      // (task 162); this only settles leftovers (a draft retyped to
+      // the same text, preview URLs of the sent files).
       setDraft((d) => (d.trim() === vars.body ? "" : d));
       setQuote(null);
       setQuoteTask(null);
@@ -8631,7 +9859,9 @@ export function App() {
         setPendings((prev) => prev.filter((p) => !sent.has(p)));
         for (const file of sent) URL.revokeObjectURL(file.previewUrl);
       }
-      if (textareaRef.current) textareaRef.current.style.height = "auto";
+      // Re-measure rather than height:auto — a draft retyped while
+      // the send was in flight must not collapse (task 173).
+      requestAnimationFrame(() => autosizeComposer());
       if (context?.tempIds.length) {
         const ids = new Map(context.tempIds.map((tempId, i) => [tempId, result.messageIds[i]]));
         setLocal((rows) => rows.map((entry) => {
@@ -8641,9 +9871,28 @@ export function App() {
       }
     },
     onError: (e, vars, context) => {
-      // Restore the optimistically cleared draft for retry.
+      // Restore the optimistically cleared composer for retry: draft,
+      // staged attachments (preview URLs were never revoked), quote
+      // and @ picks — unless the CEO already staged something new
+      // while the send was in flight, which is never overwritten.
       setDraft((d) => (d.trim() ? d : vars.body));
+      if (vars.files?.length) {
+        const restored = vars.files;
+        setPendings((prev) => [...restored, ...prev].slice(0, 9));
+      }
+      if (vars.quoteSnapshot) {
+        setQuote((q) => q ?? vars.quoteSnapshot ?? null);
+      }
+      if (vars.reworkTask) {
+        setQuoteTask((t) => t ?? vars.reworkTask ?? null);
+      }
+      if (vars.atPicks?.length) {
+        const picks = vars.atPicks;
+        setAtPicks((prev) => (prev.length > 0 ? prev : picks));
+      }
       setLocal((rows) => rows.filter(({ row }) => !context?.tempIds.includes(row.id)));
+      // The restored draft gets its multi-line height back.
+      requestAnimationFrame(() => autosizeComposer());
       const raw = e instanceof Error ? e.message : "";
       setSendError(
         /exceeds 12 MiB|could not confirm/i.test(raw)
@@ -8695,12 +9944,22 @@ export function App() {
       ...(quote ? { replyToId: quote.id, quoteSnapshot: quote } : {}),
       ...(quoteTask ? { replyToTaskId: quoteTask.id, reworkTask: quoteTask } : {}),
       ...(pendings.length > 0 ? { files: pendings } : {}),
+      ...(atPicks.length > 0 ? { atPicks } : {}),
       ...(mentions.all || mentions.ids.length > 0 ? { mentions } : {}),
     };
-    // Clear the composer optimistically: sendMessage returns only
-    // after context packing + assistant spawn (~2s), and holding the
-    // text that long reads as a freeze. onError restores the draft.
+    // Clear the composer optimistically — draft AND staged
+    // attachments/quote/@ picks together: sendMessage returns only
+    // after context packing + assistant spawn (~2s), and the
+    // optimistic rows are already in the chat, so anything left
+    // staged above the input reads as a leftover duplicate (task
+    // 162: attachments lingered until the server confirmed).
+    // onError restores everything for retry; preview URLs are only
+    // revoked on success, so restored attachments still preview.
     setDraft("");
+    setPendings([]);
+    setQuote(null);
+    setQuoteTask(null);
+    setAtPicks([]);
     if (textareaRef.current) textareaRef.current.style.height = "auto";
     // The mention picker shields the timeline while open. Dismiss it
     // now, including when Ctrl+Enter sends from inside a mention token.
@@ -8761,25 +10020,69 @@ export function App() {
       if (count) setUnreadPillCount((value) => value + count);
     }
   }, [data?.messages, ceo?.id, streamReady, viewport]);
-  // Receive sound: a genuinely new latest message from someone else.
+  // Receive sound: a genuinely new message from someone else. Task
+  // 166: the chime waits for the bubble's pop (the row first slides
+  // the stream up to make room), so sound and appearance land
+  // together; under reduced motion there is no pop to wait for and
+  // it plays at once, as before. Arrivals are judged by the newest
+  // id in the stream, not the last row — a bumped task card can sit
+  // below a newer message — and a burst coalesces into one chime.
   useEffect(() => {
-    if (!data) return;
-    const last = visibleMessages[visibleMessages.length - 1];
-    if (!last) return;
-    if (lastSeenRef.current === null) {
-      lastSeenRef.current = last.id;
-      return;
+    if (!data || visibleMessages.length === 0) return;
+    const newestId = visibleMessages.reduce(
+      (max, message) => Math.max(max, message.id),
+      0,
+    );
+    const previous = lastSeenRef.current;
+    lastSeenRef.current = Math.max(previous ?? 0, newestId);
+    if (previous === null || newestId <= previous) return;
+    const arrivedFromOthers = visibleMessages.some(
+      (message) =>
+        message.id > previous && ceo != null && message.senderId !== ceo.id,
+    );
+    if (!arrivedFromOthers) return;
+    if (receiveSoundTimerRef.current != null) {
+      window.clearTimeout(receiveSoundTimerRef.current);
     }
-    if (last.id > lastSeenRef.current) {
-      lastSeenRef.current = last.id;
-      if (ceo && last.senderId !== ceo.id) playReceiveSound();
-    }
+    receiveSoundTimerRef.current = window.setTimeout(
+      () => {
+        receiveSoundTimerRef.current = null;
+        playReceiveSound();
+      },
+      prefersReducedMotion() ? 0 : MESSAGE_POP_DELAY_MS,
+    );
   }, [data, ceo, visibleMessages]);
+  useEffect(
+    () => () => {
+      if (receiveSoundTimerRef.current != null) {
+        window.clearTimeout(receiveSoundTimerRef.current);
+      }
+    },
+    [],
+  );
 
+  // Bottom-pinning rule (task 171): commit synchronously in the
+  // layout effect for every change that can alter stream height —
+  // not just messages, but stage bars appearing/updating, typing
+  // signals, and task cards changing height/status — so a reader
+  // at the bottom is re-pinned before paint instead of relying on
+  // the ResizeObserver landing a frame later. The observer still
+  // covers pure geometry changes (animations, image loads,
+  // composer/window resizes) between commits.
   useLayoutEffect(() => {
     viewport.commit();
     measureBelowFold();
-  }, [viewport, visibleMessages, rowKeys, measureBelowFold]);
+  }, [
+    viewport,
+    visibleMessages,
+    rowKeys,
+    measureBelowFold,
+    data?.stageEvents,
+    data?.typingSignals,
+    data?.tasks,
+    data?.members,
+    data?.showStageBar,
+  ]);
   const detailTask = data?.tasks.find((task) => task.id === detailTaskId);
 
   /* --------------------------- typing presence --------------------------- */
@@ -9036,22 +10339,6 @@ export function App() {
       const media = message.media;
       if (media) {
         if (media.kind === "image" && media.url) {
-          // Task 137: 「下载原图」 back in the chat image menu, with
-          // a real save behind it (saveOriginalImage branches per
-          // platform). The original File is prefetched now, at
-          // menu-open, so by the time the item is tapped the iOS
-          // share-sheet call can fire synchronously in the tap.
-          const pendingFile = fetchImageFile(media);
-          let readyFile: File | null = null;
-          void pendingFile.then((file) => {
-            readyFile = file;
-          });
-          items.push({
-            label: "下载原图",
-            icon: <Download size={16} />,
-            onSelect: () =>
-              saveOriginalImage(media, readyFile, pendingFile, showToast),
-          });
           items.push({
             label: "复制图片",
             icon: <Copy size={16} />,
@@ -9145,7 +10432,6 @@ export function App() {
 
   /* --------------------------------- render -------------------------------- */
 
-  // First-open only (task 102): with a persisted last state the query
   const sidebarState = useMemo(() => data && { members: data.members, tasks: data.tasks },
     [data?.members, data?.tasks]);
   const onAddMember = useCallback((origin?: ExpandOrigin | null) => {
@@ -9165,18 +10451,14 @@ export function App() {
   }, [bumpOverlay, rememberExpandOrigin]);
   const collapseSidebar = useCallback(() => setSidebarCollapsed(true), []);
 
-  // is seeded synchronously and this screen never shows — the chat
-  // paints from cache while the refresh runs. It remains for the very
-  // first open of an install (no cache yet), where one real fetch is
-  // unavoidable.
+  // No entering/loading screen (task 164, CEO 2026-12-13): the old
+  // 「正在进入群聊…」 interstitial is deleted. With a persisted last
+  // state the query is seeded synchronously and the chat paints from
+  // cache on the first frame; on a cold open with no seed yet, only
+  // the plain window background shows until the first snapshot lands
+  // and the chat appears directly — no waiting interface in between.
   if (!data && !state.isError) {
-    return (
-      <div className="flex h-dvh items-center justify-center" style={{ background: "var(--bg)" }}>
-        <p className="text-sm" style={{ color: "var(--dim)" }}>
-          正在进入群聊…
-        </p>
-      </div>
-    );
+    return <div className="h-dvh" style={{ background: "var(--window-bg)" }} aria-hidden="true" />;
   }
   // The error screen shows only when there is no data to display. A
   // transient background-refetch failure must NOT swap the whole chat
@@ -9237,7 +10519,7 @@ export function App() {
       }}
       onContextMenuCapture={(e) => {
         if (e.target instanceof Element &&
-            !e.target.closest("input, textarea, select, :read-write, [data-selecting-message]")) {
+            !e.target.closest("input, textarea, select, :read-write, [data-selecting-message], [data-native-context-menu]")) {
           e.preventDefault();
         }
       }}
@@ -9291,7 +10573,14 @@ export function App() {
                   className={`chat-scrollbar h-full overflow-x-hidden overflow-y-auto py-2 pt-safe${!streamReady ? " chat-initial" : ""}`}
                   style={{
                     touchAction: "pan-y",
-                    overscrollBehavior: "none",
+                    // Native overscroll (task 170, CEO 2026-12-13): no
+                    // hand-written rubber-band — horizontal stays
+                    // locked, vertical is each system's own edge
+                    // effect (iOS rubber-band, Android stretch/glow,
+                    // desktop per browser), and contain keeps it from
+                    // chaining into the host page (no pull-to-refresh
+                    // or whole-page bounce).
+                    overscrollBehavior: "none contain",
                     scrollBehavior: "auto",
                     visibility: streamReady ? "visible" : "hidden",
                   }}
@@ -9396,7 +10685,7 @@ export function App() {
                       >
                         <div
                           ref={atListRef}
-                          className="no-scrollbar min-h-0 max-h-[264px] touch-pan-y overflow-x-hidden overflow-y-auto overscroll-none py-1.5"
+                          className="no-scrollbar min-h-0 max-h-[264px] touch-pan-y overflow-x-hidden overflow-y-auto overscroll-contain py-1.5"
                           onScroll={updateAtFades}
                         >
                           {atCandidates.map((c, i) => (
@@ -9627,11 +10916,12 @@ export function App() {
                     style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text)" }}
                     onChange={(e) => {
                       setDraft(e.target.value);
-                      // Grows one line at a time (scrollHeight steps per
-                      // line), capped at the new top tier of 300px.
+                      // Grows/shrinks one line at a time, capped at
+                      // 300px, measured off-screen (task 173 — see
+                      // autosizeComposer for why the composer itself
+                      // must never collapse to measure).
+                      autosizeComposer();
                       const el = e.target;
-                      el.style.height = "auto";
-                      el.style.height = `${Math.min(el.scrollHeight + 2, 300)}px`;
                       // Opens/updates the @ picker as the token is typed;
                       // deleting the "@" or typing a space closes it.
                       syncAtPopup(e.target.value, el.selectionStart);
@@ -9818,7 +11108,6 @@ export function App() {
         <MediaViewer
           media={viewer}
           onClose={closeViewer}
-          onNotify={showToast}
           closing={closingOverlays.has("viewer")}
           expandOrigin={expandOrigins.viewer ?? null}
         />
@@ -9894,6 +11183,7 @@ export function App() {
           </span>
         </div>
       )}
+      {diagEnabled && <DiagnosticsPanel />}
     </div>
   );
 }

@@ -16,6 +16,7 @@ import { and, asc, count, desc, eq, getTableColumns, gt, inArray, isNotNull, lt,
 import * as schema from "./schema";
 import { ASSISTANT_AVATAR_BASE64, ASSISTANT_AVATAR_MIME } from "./assistantAvatar";
 import {
+  imageDimensions,
   memberImageBlobKey,
   validateMemberImage,
   type MemberImageKind,
@@ -219,6 +220,15 @@ url: z.string(),
 // Stable blob key for the client image cache (see memberOut).
 // Optional because optimistic client-side rows have no blob yet.
 blobKey: z.string().optional(),
+// Compressed WebP thumbnail (task 162): chat bubbles render thumbUrl
+// (cached under thumbBlobKey); url/blobKey remain the ORIGINAL, which
+// only the preview / download / copy paths load. Absent only when
+// the send carried no thumbnail (already-tiny original / encode
+// failure): there is no backfill in the app (CEO 2026-12-13 —
+// history was backfilled once outside the program; opening the
+// chat only reads stored thumbnails, never scans/compresses).
+thumbUrl: z.string().optional(),
+thumbBlobKey: z.string().optional(),
 });
 
 const mentionsOut = z.object({
@@ -732,6 +742,10 @@ return parsed.success ? parsed.data : DEFAULT_AUTO_ACCEPT_HOURS;
  * client refetch. A reviewing task with no recorded start (a row that
  * predates the column and escaped the backfill) is stamped "now" —
  * it gets the full duration from first sight, never an instant flip.
+ * The backfill stamp also writes updatedAt: the stamp's task
+ * component is MAX(tasks.updatedAt), so a reviewingSince-only write
+ * was invisible to the poll and open clients kept showing no
+ * countdown until some unrelated change landed (fix, 2026-12-13).
  * Returns true when at least one task flipped.
  */
 async function sweepAutoAccept(db: Db): Promise<boolean> {
@@ -750,7 +764,7 @@ for (const t of reviewing) {
 if (t.reviewingSince == null) {
 await db
 .update(schema.tasks)
-.set({ reviewingSince: now })
+.set({ reviewingSince: now, updatedAt: now })
 .where(eq(schema.tasks.id, t.id));
 continue;
 }
@@ -941,11 +955,58 @@ async function runSweeps(db: Db): Promise<void> {
   return sweepInFlight;
 }
 
+// Poll-only refresh (0.2.1213-19, CEO directive 2026-12-13): NO
+// action in this module calls ctx.invalidateQueries() any more.
+// Real-device evidence: in a live group chat, every new member
+// message arrived together with a full-page refresh, and the
+// diagnostics panel's mount time jumped (12:38:09 → 12:43:47,
+// counters reset) — while a bare typingSignal write (already
+// push-free) never remounted anything. Working hypothesis: the
+// host bridge answers a server push by remounting the whole space
+// instead of quietly refetching. With every push removed, the
+// client's 1.5s change-stamp poll is the ONLY server-driven
+// refresh path; client-local invalidations after the user's own
+// mutations are in-page behaviour and stay. Consequence: the
+// stamp must move for EVERY write getState can surface — the
+// components below were audited against all 27 removed push sites
+// and extended where MAX-id components were blind:
+//   - member edits (updateMember / reorderMembers / avatars /
+//     covers / account stats / platform routes / status syncs)
+//     change no max id and members has no updated_at → a content
+//     hash over every member row rides along;
+//   - settings writes (updateSettings / assistant avatar) were
+//     not represented at all → a content hash over the settings
+//     table rides along — EXCLUDING the internal assistant_seq
+//     counter (fix, 2026-12-13): it bumps on every CEO send, is
+//     never surfaced by getState, and hashing it made every send
+//     move the stamp a second time for an invisible change (the
+//     send's own message / typing-signal components already move
+//     the stamp on their own), costing a duplicate full refetch;
+//   - resolveEscalation updates a row in place → escalation count
+//     + latest resolved_at join the max id;
+//   - deletions that keep the max id (removeMember, deleteQuota,
+//     typing-signal cleanup) → row counts join their components.
+// Prompt archives deliberately stay OUT of the stamp: they are not
+// part of the getState snapshot (fetched on demand by the archive
+// sheet), and archive writes land several times per dispatch —
+// stamping them would refetch the whole state for off-screen data.
+/** FNV-1a 32-bit hash of a string, as a stamp component number. */
+function stampHash(text: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
 // The change stamp composition, shared by getChangeStamp and the
-// snapshot getState returns (see stateResponse.changeStamp). Every
-// component is a single indexed MAX aggregate; they run in parallel.
+// snapshot getState returns (see stateResponse.changeStamp). The
+// aggregate components are single indexed MAX/COUNT queries; the
+// two content hashes read the (tiny) members/settings tables in
+// full. Everything runs in parallel.
 async function computeChangeStamp(db: Db): Promise<string> {
-  const [msg, msgCount, task, member, quota, signal, stage, esc] = await Promise.all([
+  const [msg, msgCount, task, taskCount, member, quota, quotaCount, signal, signalCount, stage, esc, escCount, escResolved, memberRows, settingRows] = await Promise.all([
     db.select({ v: max(schema.messages.id) }).from(schema.messages),
     // Message count rides along so deleting any single message (task
     // 141) moves the stamp even when it is not the newest row — the
@@ -953,22 +1014,55 @@ async function computeChangeStamp(db: Db): Promise<string> {
     // bubble until some unrelated change landed.
     db.select({ v: count() }).from(schema.messages),
     db.select({ id: max(schema.tasks.id), updated: max(schema.tasks.updatedAt) }).from(schema.tasks),
+    db.select({ v: count() }).from(schema.tasks),
     db.select({ v: max(schema.members.id) }).from(schema.members),
-    db.select({ v: max(schema.quotas.updatedAt) }).from(schema.quotas),
+    db.select({ id: max(schema.quotas.id), updated: max(schema.quotas.updatedAt) }).from(schema.quotas),
+    db.select({ v: count() }).from(schema.quotas),
     db.select({ v: max(schema.typingSignals.id) }).from(schema.typingSignals),
+    db.select({ v: count() }).from(schema.typingSignals),
     db.select({ v: max(schema.stageEvents.id) }).from(schema.stageEvents),
     db.select({ v: max(schema.escalations.id) }).from(schema.escalations),
+    db.select({ v: count() }).from(schema.escalations),
+    db.select({ v: max(schema.escalations.resolvedAt) }).from(schema.escalations),
+    db.select().from(schema.members).orderBy(asc(schema.members.id)),
+    db.select().from(schema.settings).orderBy(asc(schema.settings.key)),
   ]);
+  const memberHash = stampHash(
+    memberRows
+      .map((m) => [
+        m.id, m.role, m.name, m.department, m.title, m.capabilities,
+        m.initials, m.color, m.avatarKey ?? "", m.avatarBlobKey ?? "",
+        m.coverBlobKey ?? "", m.profileNote, m.platformKind ?? "",
+        m.platformUrl ?? "", m.accountStats ?? "",
+        m.accountStatsUpdatedAt ? m.accountStatsUpdatedAt.getTime() : 0,
+        m.status, m.credentialStatus, m.credentialNote, m.sortOrder,
+      ].join("\u0001"))
+      .join("\u0002"),
+  );
+  const settingsHash = stampHash(
+    settingRows
+      .filter((s) => s.key !== "assistant_seq")
+      .map((s) => `${s.key}\u0001${s.value}`)
+      .join("\u0002"),
+  );
   return [
     msg[0]?.v ?? 0,
     msgCount[0]?.v ?? 0,
     task[0]?.id ?? 0,
     task[0]?.updated ? task[0].updated.getTime() : 0,
     member[0]?.v ?? 0,
-    quota[0]?.v ? quota[0].v.getTime() : 0,
+    quota[0]?.updated ? quota[0].updated.getTime() : 0,
     signal[0]?.v ?? 0,
     stage[0]?.v ?? 0,
     esc[0]?.v ?? 0,
+    taskCount[0]?.v ?? 0,
+    quota[0]?.id ?? 0,
+    quotaCount[0]?.v ?? 0,
+    signalCount[0]?.v ?? 0,
+    escCount[0]?.v ?? 0,
+    escResolved[0]?.v ? escResolved[0].v.getTime() : 0,
+    memberHash,
+    settingsHash,
   ].join(":");
 }
 
@@ -1002,7 +1096,8 @@ async function resolveBlobUrls(ctx: Ctx, keys: (string | null)[]) {
   return urls;
 }
 
-const messageBlobKeys = (rows: MessageRow[]) => rows.map(row => row.mediaKind ? row.mediaBlobKey : null);
+const messageBlobKeys = (rows: MessageRow[]) =>
+  rows.flatMap(row => row.mediaKind ? [row.mediaBlobKey, row.mediaThumbBlobKey] : []);
 
 /**
  * Composes raw message rows into the wire shape (media URLs, quote
@@ -1091,7 +1186,13 @@ const urls = blobUrls ?? await resolveBlobUrls(ctx, messageBlobKeys(orderedRows)
 const messages: StateResponse["messages"] = [];
 for (const r of orderedRows) {
 const media: z.infer<typeof mediaOut> | null = r.mediaBlobKey && r.mediaKind
-  ? { kind: r.mediaKind, name: r.mediaName, mime: r.mediaMime, url: urls.get(r.mediaBlobKey) ?? "", blobKey: r.mediaBlobKey }
+  ? {
+      kind: r.mediaKind, name: r.mediaName, mime: r.mediaMime,
+      url: urls.get(r.mediaBlobKey) ?? "", blobKey: r.mediaBlobKey,
+      ...(r.mediaThumbBlobKey
+        ? { thumbUrl: urls.get(r.mediaThumbBlobKey) ?? "", thumbBlobKey: r.mediaThumbBlobKey }
+        : {}),
+    }
   : null;
 let replyTo: StateResponse["messages"][number]["replyTo"] = null;
 if (r.replyToId!= null) {
@@ -1406,22 +1507,67 @@ await db
 }
 }
 
-const fileArg = z.object({
-dataBase64: z.string().min(1).max(45_000_000),
+// Compressed chat-bubble thumbnail riding along with an image file
+// (task 162): the client canvas pipeline produces a small WebP
+// (longest side 640px, high compression) next to the untouched
+// original. Capped well under any plausible thumbnail so this field
+// can never smuggle a second full-size image into a send.
+const thumbnailArg = z.object({
+dataBase64: z.string().min(1).max(1_400_000),
 mimeType: z.string().trim().min(1).max(120),
 filename: z.string().trim().min(1).max(200),
 });
 
+const fileArg = z.object({
+dataBase64: z.string().min(1).max(45_000_000),
+mimeType: z.string().trim().min(1).max(120),
+filename: z.string().trim().min(1).max(200),
+thumbnail: thumbnailArg.optional(),
+});
+
+/**
+ * Validate + store a chat-bubble thumbnail; returns its blob key, or
+ * null when the thumbnail is absent/unusable. A thumbnail is an
+ * optimization layer over the original, so a bad one must never fail
+ * the send that carries the original — the bubble falls back to the
+ * original (no backfill ever runs later). Accepted:
+ * WebP (the pipeline output), JPEG/PNG only as the no-WebP-encoder
+ * canvas fallback; longest side at most 1024px (spec is 640), at
+ * most 1 MiB of bytes.
+ */
+async function storeThumbnail(
+ctx: Ctx,
+thumb: z.infer<typeof thumbnailArg> | undefined,
+): Promise<string | null> {
+if (!thumb) return null;
+try {
+const bytes = Buffer.from(thumb.dataBase64, "base64");
+if (bytes.length === 0 || bytes.length > 1024 * 1024) return null;
+const dims = imageDimensions(bytes);
+if (!dims || (dims.format !== "webp" && dims.format !== "jpeg" && dims.format !== "png")) return null;
+if (Math.max(dims.width, dims.height) > 1024) return null;
+const ext = dims.format === "jpeg" ? "jpg" : dims.format;
+const blobKey = `media-thumbs/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${ext}`;
+await ctx.blobs.put(blobKey, bytes, { contentType: thumb.mimeType});
+return blobKey;
+} catch {
+return null;
+}
+}
+
 async function storeFile(
 ctx: Ctx,
 file: z.infer<typeof fileArg>,
-): Promise<{ blobKey: string; kind: "image" | "video" | "audio" | "file"}> {
+): Promise<{ blobKey: string; thumbBlobKey: string | null; kind: "image" | "video" | "audio" | "file"}> {
 const kind = mediaKindFor(file.mimeType);
 const safeName = file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
 const blobKey = `media/${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${safeName}`;
 const bytes = Buffer.from(file.dataBase64, "base64");
 await ctx.blobs.put(blobKey, bytes, { contentType: file.mimeType});
-return { blobKey, kind};
+// Only images get bubble thumbnails; a thumbnail field on anything
+// else is ignored rather than stored.
+const thumbBlobKey = kind === "image" ? await storeThumbnail(ctx, file.thumbnail) : null;
+return { blobKey, thumbBlobKey, kind};
 }
 
 /**
@@ -1785,20 +1931,21 @@ async function buildContextPackage(
     "",
     "【执行规则】",
     "- 任务型：立刻让承接人本人发任务卡（createtask，assigneeId=承接人，assistantNo=你的编号；归入已有任务时沿用该任务的编号）；真正开始执行后更新为进行中；进度百分比只用 updateTaskProgress 更新任务卡片，绝不为报百分比单独发消息（百分比不上气泡）；成员有实质内容的进度汇报与成果，仍以承接人身份用 memberpost（progress/result）原文单独发聊天消息（带 taskId 只更新状态，消息本身独立成气泡），绝不写进任务卡。派发成员平台时用 getRelayPackage 取上下文＋员工卡＋口令打包发送，并用 setTaskDispatchContext 记录派发包。createtask 的 announcement 写承接人本人口吻，服务端以承接人身份发出，特助绝不以自己身份发确认文字。",
+    "- 交付媒体成果时一次发完：图片/文件等成果用 memberpostmedia 一次调用交付，说明文字放进它的 body（服务端会拆成媒体与文字两条消息），不要先发媒体、再单独补一条 memberpost 文字——每多一次发帖调用，群界面就多一次全量刷新。",
     "- 提示词存档：每次你把一段完整输入发往某个成员平台之后，必须立刻调用 recordDispatchPrompt 把刚发出的那段完整输入原文一字不差地存档（assistantNo=你的编号、memberId=目标成员 id、taskId=关联任务 id（有才传）、prompt=发出的完整输入原文）。任务型派发即使已经用 setTaskDispatchContext 记过 dispatchContext，也要照样再存一份到 recordDispatchPrompt——" + ceoTitle + " 在消息右键菜单「查看输入提示词」里统一从存档读取，漏存就等于他看不到这次派发。",
     "- 任务状态五态，必须如实流转，绝不让任务假挂在进行中：准备中（queued，刚建卡）→ 进行中（working，真正在推进）→ 待验收（reviewing，交付完成、等 " + ceoTitle + " 验收）→ 已完成（done，" + ceoTitle + " 确认通过）；无法推进时转已阻塞（blocked）。你或成员交付完成、成果要等 " + ceoTitle + " 验收时，把任务转待验收：memberpost kind=result 带 taskStatus=\"reviewing\"，或 updatetaskprogress 带 status=\"reviewing\"——不要留在进行中，也不要直接标已完成。" + ceoTitle + " 在群里确认通过（「可以」「验收通过」等）后，把任务转已完成（updatetaskprogress status=\"done\" 或 memberpost 带 taskStatus=\"done\"）。平台拒绝、登录卡住、额度不足等无法推进时转已阻塞并如实汇报：memberpost kind=blocked 会自动把关联任务转已阻塞，也可用 updatetaskprogress status=\"blocked\"；阻塞解除、恢复推进时再转回进行中。",
     "- 对话型（@ 了指定成员）：不发任务卡、不发分派帖，按原中转规则把消息送到被 @ 成员的平台，等真实回复后以其身份原文发出（memberpost kind=chat）。@所有人时按下一条的并行方式送达每一位可文字聊天的成员，谁先回复谁先发。被 @ 的是本人账号平台托管成员时不走中转，按下一条处理。",
     `- 本人账号平台托管成员（如 Bilibili；只有 ${ceoTitle} 真正 @ 他本人——点头像选出的 @Bilibili——才算，正文提到哔哩哔哩不算 @）：从 ${ceoTitle} 视角他不需要中转，所有 @ 他的信息都由他本人回复。你只做幕后识别分发——分诊、建卡、状态流转、reportStage 照常带你的编号，但群里一切可见回复（收到确认、聊天答复、进度、成果、阻塞、登录失效、不可逆操作确认）必须以他本人口吻用 memberpost 发出（memberId=他的 id、绝不带 assistantNo），绝不以特助身份代答、绝不发特助协调帖；任务型时 createtask 的 announcement 也写他本人口吻的确认话（服务端以他本人身份发出）。不要为他派中转子进程、不要等平台回复：当班的你就是负责他的子进程，直接扮演本人回复并上号操作；@ 多人含他时，他那部分同样本人回复，其他成员照常中转；引用他的发言追问同样归他本人回复。typing 用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo）：单独 @ 他时服务端已点亮他的 typing，你不要再发自己的；归属未定的分诊瞬间特助 typing 可以接受，一旦确定分发给他，后续只发他的 typing。`,
-    `- 未指名聊天（没有 @ 任何成员的一般提问/闲聊）：你绝不自己在群里回复聊天内容——特助只处理工作与任务，聊天回复只能由成员本人产生，绝不以特助身份拟一段聊天回复发进群里。具体做法：用 subagent.spawn 为每一位可文字聊天的成员各派一个子进程并行中转，每个子进程只负责一个成员的平台：把 getRelayPackage 取到的中转包（最近 ${relayContextCount} 条群消息上下文＋该成员员工卡＋口令，即内置提示词）连同本条新消息发进该成员平台，启动中转时先为该成员发 typingSignal；等到该成员的真实回复后，以该成员身份原文发回群里（memberpost kind=chat，不带 assistantNo），先回先发。无文字聊天能力的成员不派子进程（其特别约定照旧）。你本人只做派发协调与阶段收尾（reportStage：dispatching=已并行派发给全体可文字聊天成员、waiting=等待成员回复、replied=已收到某成员回复、done=全部收尾），不串行逐个操作平台，不为这件事上报总经理分配。同时必须同步通知总经理本人参与回复：并行派发的同时调用 escalateToGm（messageId=本条消息 id、assistantNo=你的编号、detail 写明这是聊天参与通知、不是任务，并附上本条消息原文，请总经理以总经理身份在群里回复这条聊天）——总经理也是群成员，无 @ 的聊天他同样要参与回复，不能只有成员回、总经理缺席。总经理被唤醒后会自己以总经理身份进群回复；你不要等总经理回复才收尾，成员中转照常先回先发，收尾流程不变。`,
+    `- 未指名聊天（没有 @ 任何成员的一般提问/闲聊）：你绝不自己在群里回复聊天内容——特助只处理工作与任务，聊天回复只能由成员本人产生，绝不以特助身份拟一段聊天回复发进群里。具体做法：用 subagent.spawn 为每一位可文字聊天的成员各派一个子进程并行中转，每个子进程只负责一个成员的平台：把 getRelayPackage 取到的中转包（最近 ${relayContextCount} 条群消息上下文＋该成员员工卡＋口令，即内置提示词）连同本条新消息发进该成员平台，启动中转时先为该成员发 typingSignal；等到该成员的真实回复后，以该成员身份原文发回群里（memberpost kind=chat，不带 assistantNo），先回先发。无文字聊天能力的成员不派子进程（其特别约定照旧）。你本人只做派发协调与阶段收尾（reportStage 只报关键节点：dispatching=已并行派发给全体可文字聊天成员、detail 注明正在等待回复，不再单独报 waiting；replied 只在已收到首个成员回复、仍在等其余成员时报一次；done=全部收尾），不串行逐个操作平台，不为这件事上报总经理分配。同时必须同步通知总经理本人参与回复：并行派发的同时调用 escalateToGm（messageId=本条消息 id、assistantNo=你的编号、detail 写明这是聊天参与通知、不是任务，并附上本条消息原文，请总经理以总经理身份在群里回复这条聊天）——总经理也是群成员，无 @ 的聊天他同样要参与回复，不能只有成员回、总经理缺席。总经理被唤醒后会自己以总经理身份进群回复；你不要等总经理回复才收尾，成员中转照常先回先发，收尾流程不变。`,
     `- 明确点名问总经理本人的问题：仍以特助身份代总经理回复（memberpost memberId=${gmId}＋assistantNo=你的编号）；总经理本人参与讨论的规则不变，不受上一条影响。`,
     "- 建任务卡时的文字说明（createtask 的 announcement）写承接人本人口吻的确认话，服务端以承接人身份发出（senderId=承接人、不带 assistantNo）；特助绝不以自己身份发任务说明/确认文字。成员后续的进度、成果、阻塞仍等平台真实回复后以成员身份原文发出。你群里可见的文字只限既有例外：上报总经理时一句话说明上报原因、明确点名问总经理本人时以特助身份代答。",
     "- 成员回复原文完整呈现，绝不摘要改写转述；绝不编造成员发言、进度、成果；做不到如实发阻塞说明。",
     "- 口令剔除：成员回复中转进群时，一律剔除开头的口令、只发口令后的正文——memberpost 的 body 只填正文，绝不带【发言】【回复】【提问】【进度】【成果】【阻塞】等口令本身（例如成员输出「【回复】好的」，群里只发「好的」）；正文里的 @提及照常解析为提及数据。子进程中转同样适用此规则。",
     "- 成员回【不回复】：成员回复为【不回复】、或以【不回复】开头时，绝不把任何内容发进群里（不发 memberpost、不发解释或占位消息），该成员的中转静默结束；你本人的阶段汇报照常收尾。子进程中转同样适用此规则。",
     "- 日常聊天简短口语、无轮次概念；群内发言绝不提中转/同步/派生/代理等幕后机制。",
-    `- 启动每个成员的平台中转时，先为该成员发 typingSignal（memberId＋triggerAt=当前时间），按实际启动顺序；未指名聊天的并行中转里，由每个子进程在启动自己负责的那个成员的平台时为该成员发。为你自己发 typingSignal 时 memberId=${gmId} 并带 assistantNo=你的编号，为成员发时不带 assistantNo。本人账号平台托管成员没有中转启动点：确定分发给他（或开始扮演他操作/回复）时就为他发 typingSignal（他的 id、不带 assistantNo），长任务中途可续发他的；不要用特助 typing 代替他的。`,
+    `- 启动每个成员的平台中转时，先为该成员发 typingSignal（memberId＋triggerAt=当前时间），按实际启动顺序；未指名聊天的并行中转里，由每个子进程在启动自己负责的那个成员的平台时为该成员发。为你自己发 typingSignal 时 memberId=${gmId} 并带 assistantNo=你的编号，为成员发时不带 assistantNo。本人账号平台托管成员没有中转启动点：确定分发给他（或开始扮演他操作/回复）时就为他发 typingSignal（他的 id、不带 assistantNo）；不要用特助 typing 代替他的。同一条消息的一次处理里，同一成员的 typing 只发一次：派发你的上级或你自己已经发过的，不要重复发、不要中途续发。`,
     "- 回复与系统信息分离：任务卡只记原始命令与状态，reportStage 的 detail 只写一句系统状态（谁/什么阶段/任务号）；要回复 " + ceoTitle + " 的内容——总经理的、其他成员的都一样——必须单独发一条新的聊天消息（memberpost），绝不放进任务卡、状态条 detail 或任何系统信息里。",
-    "- 每个真实阶段都 reportStage：triaged 分诊结论、dispatching 正在派发给谁、waiting 等待谁回复、replied 已收到谁回复、done 处理完成、blocked 阻塞原因。detail 只写一句系统状态（具体对象/任务号），不写回复正文。全部处理完最后报 done。",
+    "- 阶段汇报只报关键节点，不要每个动作都报（每次多报一次，群界面就多一次全量刷新）：分诊结论（triaged/attached/no_action 三选一）、派发完成（dispatching，detail 写明派发给谁、正在等待谁回复——不要再单独报 waiting）、收尾（done/blocked/escalated，detail 注明结果，如已收到谁的回复）。只有先收到部分回复、还要继续等其他成员时，才补报一次 replied。detail 只写一句系统状态（具体对象/任务号），不写回复正文。全部处理完最后报 done。",
     "",
     "【升级规则】",
     "权限墙只有三件：空间应用构建/发布部署、git 提交与推送、需要总经理本人权限或决策的事项。除此之外的事——包括直接修改空间应用代码——你都可以自己做；不要硬撑、不要假装完成，也不要一碰到改代码就直接上报。",
@@ -2151,7 +2298,7 @@ return { messages, hasMore };
 
 getChangeStamp: defineAction({
 description:
-"Returns a cheap change stamp for the console: one short string composed of the latest message id, the newest task id and its latest update timestamp (task status/progress/card moves all bump it), the latest member id, the latest quota update timestamp, the latest typing-signal id, the latest stage-event id, and the latest escalation id. Every component is a single indexed MAX aggregate — no rows are serialized — so the client can check this cheaply and only refetch the full getState when the stamp actually changes.",
+"Returns a cheap change stamp for the console: one short string composed of the latest message id and message count, the newest task id, its latest update timestamp and the task count, the latest member id plus a content hash over all member rows (member edits change no max id), the latest quota id/update timestamp and quota count, the latest typing-signal id and signal count, the latest stage-event id, the latest escalation id/count/latest resolution time, and a content hash over the settings table (excluding the internal assistant_seq counter, which bumps on every CEO send but is never displayed — hashing it cost a duplicate refetch per send). Since 0.2.1213-19 no server action pushes a refresh (ctx.invalidateQueries is never called): this 1.5s-polled stamp is the only server-driven refresh path, so it covers every write getState can surface. The client checks it cheaply and only refetches the full getState when the stamp actually changes.",
 request: z.object({}),
 response: changeStampResponse,
 handler: async (ctx): Promise<z.infer<typeof changeStampResponse>> => {
@@ -2166,7 +2313,7 @@ return { stamp: await computeChangeStamp(db) };
 
 typingSignal: defineAction({
 description:
-"Posts a lightweight '正在输入中' presence signal for a member: the GM calls this when it starts handling a CEO message — for the member it just dispatched to, or with the GM's own member id before it starts a task itself. triggerAt is the ISO timestamp of the CEO message that triggered the work; the app only displays the typing animation when the signal arrives within 15 seconds of that message, runs its own human-like type/pause rhythm, and hides it the moment the member's real message lands. The signal carries no speech and never creates a message.",
+"Posts a lightweight '正在输入中' presence signal for a member: the GM calls this when it starts handling a CEO message — for the member it just dispatched to, or with the GM's own member id before it starts a task itself. triggerAt is the ISO timestamp of the CEO message that triggered the work; the app only displays the typing animation when the signal arrives within 15 seconds of that message, runs its own human-like type/pause rhythm, and hides it the moment the member's real message lands. The signal carries no speech and never creates a message. Presence only: this write does not push a live refresh (the client's 1.5s change-stamp poll surfaces it, batched with stage updates), so light each member once per handling — never re-light mid-task.",
 request: z.object({
 memberId: z.number().int().positive(),
 triggerAt: z.string().trim().min(1).max(64),
@@ -2197,14 +2344,24 @@ triggerAt,
 assistantNo: isHostedMember(member) ? null : args.assistantNo ?? null,
 })
 .onConflictDoNothing();
-ctx.invalidateQueries();
+// No ctx.invalidateQueries() (write-frequency fix, 2026-12-13): a
+// typing signal is pure presence — the highest-frequency, lowest-
+// information write in the console. Measured on a real reply flow,
+// typing calls landed 4× per message and EVERY one pushed a host-
+// bridge invalidation → a full getState refetch on the open client,
+// the same cost as a real message landing. The signal's id is a
+// change-stamp component, so the client's 1.5s stamp poll still
+// delivers it (batched with any stage event in the same window).
+// Since 0.2.1213-19 NO action pushes (see the note on
+// computeChangeStamp): the sender's own client refreshes locally
+// after its mutation, everyone else rides the stamp poll.
 return { ok: true as const};
 },
 }),
 
 reportStage: defineAction({
 description:
-"Records one stage event for a CEO message being handled by the on-duty agent spawned from sendMessage (stage: triaged/dispatching/waiting/replied/done/blocked/no_action/attached/spawn_failed, with a concrete detail). Pure system status for the stage status bar: detail is one short status line only (who/stage/task id), never reply text for the CEO — replies go out as separate memberPost chat messages. It never creates a chat message or speaks for anyone.",
+"Records one stage event for a CEO message being handled by the on-duty agent spawned from sendMessage (stage: triaged/dispatching/waiting/replied/done/blocked/no_action/attached/spawn_failed, with a concrete detail). Pure system status for the stage status bar: detail is one short status line only (who/stage/task id), never reply text for the CEO — replies go out as separate memberPost chat messages. It never creates a chat message or speaks for anyone. Report key nodes only (triage conclusion, dispatch complete, wrap-up): a repeat of the message's latest stage within 60 seconds is acknowledged but not stored again, and stage writes no longer push a live refresh — the client's change-stamp poll delivers them batched.",
 request: z.object({
 messageId: z.number().int().min(0),
 stage: z.string().trim().min(1).max(64),
@@ -2216,12 +2373,32 @@ assistantNo: assistantNoArg,
 response: okResponse,
 handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
 const db = ctx.db<typeof schema>();
+// Duplicate guard (write-frequency fix, 2026-12-13): parallel relay
+// subprocesses used to report the same stage for the same message
+// seconds apart (dispatching/waiting especially), and every report
+// was its own row + its own client refresh. The same stage as the
+// message's latest event, less than 60s later, is a re-report of
+// the same fact — it is acknowledged but not stored again. A stage
+// that recurs after a real interval (a second member replying a
+// minute later) still records normally.
+const [latestStage] = await db
+.select({ stage: schema.stageEvents.stage, createdAt: schema.stageEvents.createdAt })
+.from(schema.stageEvents)
+.where(eq(schema.stageEvents.messageId, args.messageId))
+.orderBy(desc(schema.stageEvents.id))
+.limit(1);
+const isDuplicateStage =
+latestStage != null &&
+latestStage.stage === args.stage &&
+Date.now() - new Date(latestStage.createdAt).getTime() < 60_000;
+if (!isDuplicateStage) {
 await db.insert(schema.stageEvents).values({
 messageId: args.messageId,
 stage: args.stage,
 detail: (args.detail ?? "").slice(0, 200),
 assistantNo: args.assistantNo ?? null,
 });
+}
 // Terminal stage → extinguish the GM's typing signal for this message
 // (task 82). The signal sendMessage lit for the GM (multi/nobody
 // mention) otherwise hangs until the GM happens to post or the
@@ -2256,7 +2433,16 @@ eq(schema.typingSignals.triggerAt, msg.createdAt),
 // presence cleanup only
 }
 }
-ctx.invalidateQueries();
+// No ctx.invalidateQueries() (write-frequency fix, 2026-12-13): stage
+// events are ambient progress, not content. Measured on a real reply
+// flow, one CEO message produced 5 stage reports, each pushing its
+// own host-bridge invalidation + full getState refetch — the CEO saw
+// the whole surface refresh 5 times before any reply existed. The
+// latest stage-event id is a change-stamp component, so the client's
+// 1.5s stamp poll delivers stage updates batched (several reports
+// inside one poll window cost one refetch). Since 0.2.1213-19 real
+// content (memberPost / createTask / sendMessage) no longer pushes
+// either — every write rides the same stamp poll.
 return { ok: true as const };
 },
 }),
@@ -2295,8 +2481,10 @@ content: args.prompt,
 .returning({ id: schema.promptArchives.id });
 const id = inserted[0]?.id;
 if (!id) throw new Error("recordDispatchPrompt: insert returned no rows");
-// Prompt-only data is fetched on demand in the archive sheet.
-ctx.invalidateQueries({ queryKey: ["message-prompt"] });
+// Prompt-only data is fetched on demand in the archive sheet, so
+// it needs no push (and since 0.2.1213-19 no action pushes at all);
+// prompt archives deliberately stay out of the change stamp — they
+// are not part of the getState snapshot.
 return { id };
 },
 }),
@@ -2458,7 +2646,6 @@ status: "pending",
 const id = inserted[0]?.id;
 if (!id) throw new Error("escalateToGm: insert returned no rows");
 await insertStageEvent(db, args.messageId, "escalated", args.detail.slice(0, 200), args.assistantNo);
-ctx.invalidateQueries();
 return { id };
 },
 }),
@@ -2476,7 +2663,6 @@ const updated = await db
 .where(eq(schema.escalations.id, args.id))
 .returning({ id: schema.escalations.id });
 if (!updated[0]) throw new Error("升级记录不存在");
-ctx.invalidateQueries();
 return { ok: true as const };
 },
 }),
@@ -2573,7 +2759,6 @@ assistantNo: 0,
 detail,
 status: "pending",
 });
-ctx.invalidateQueries();
 // 3) Spawn the on-duty assistant (same single-hop mechanism as
 // sendMessage) to confirm in the group and notify the GM. Spawn
 // failure never fails the click — the escalation above already
@@ -2639,7 +2824,6 @@ handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
 const db = ctx.db<typeof schema>();
 const blobKey = await storeMemberImage(ctx, "avatar", "assistant", args.file);
 await setSetting(db, "assistant_avatar_blob_key", blobKey);
-ctx.invalidateQueries();
 return { ok: true as const };
 },
 }),
@@ -2658,7 +2842,6 @@ await ctx.blobs.put(blobKey, Buffer.from(ASSISTANT_AVATAR_BASE64, "base64"), {
 contentType: ASSISTANT_AVATAR_MIME,
 });
 await setSetting(db, "assistant_avatar_blob_key", blobKey);
-ctx.invalidateQueries();
 return { ok: true as const };
 },
 }),
@@ -2680,7 +2863,7 @@ return { url: await ctx.blobs.getUrl(row.mediaBlobKey)};
 
 sendMessage: defineAction({
 description:
-"Posts a CEO message to the group chat (optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message — so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} — the composer's picker selections merged server-side with an '@所有人'/'@名称' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) — the agent it is about to spawn is that number's 总经理特助 — synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @所有人/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action — the message is already stored. The app itself never replies, assigns, or speaks for anyone. Rework (task 100): quoting a task card — replyToTaskId (the card's 返工 button; the server resolves the task's card message as the quote target) or quoting the card message itself via replyToId — marks the send as a rework continuation of that task: the task is flipped back to 进行中 at send time (from 待验收/已完成/已阻塞； countdown cleared, card bumped to the newest stream position), and the context package gains a 返工续办 section carrying the task's full handling record (task detail, dispatch context, linked messages, stage events, prompt-archive excerpts) with instructions to continue under the task's ORIGINAL assistant number and never create a new card. Task 103: when the mentions include the GM member himself (@Muse, @所有人 included), the server ALSO wakes the GM directly, bypassing the assistant for the GM's part — it writes a pending escalations row whose detail carries the message text and states the CEO @'d Muse asking the GM himself to reply/handle it (the external watcher relays pending rows to the GM), lights the GM's OWN typing signal (assistantNo null, inserted before the generic signal so it wins the unique member+trigger slot), and records an escalated stage event so the stage bar honestly shows the GM has been notified. When the GM is the ONLY mentioned member, no on-duty assistant is spawned at all; when other members are mentioned too, the assistant still spawns for their part and its package gains a section saying the GM's part is already handled directly — it must not escalate for the GM, answer for him, or relay to him.",
+"Posts a CEO message to the group chat (image attachments may carry a compressed WebP thumbnail the chat bubbles render instead of the original, task 162; optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message — so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} — the composer's picker selections merged server-side with an '@所有人'/'@名称' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) — the agent it is about to spawn is that number's 总经理特助 — synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @所有人/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action — the message is already stored. The app itself never replies, assigns, or speaks for anyone. Rework (task 100): quoting a task card — replyToTaskId (the card's 返工 button; the server resolves the task's card message as the quote target) or quoting the card message itself via replyToId — marks the send as a rework continuation of that task: the task is flipped back to 进行中 at send time (from 待验收/已完成/已阻塞； countdown cleared, card bumped to the newest stream position), and the context package gains a 返工续办 section carrying the task's full handling record (task detail, dispatch context, linked messages, stage events, prompt-archive excerpts) with instructions to continue under the task's ORIGINAL assistant number and never create a new card. Task 103: when the mentions include the GM member himself (@Muse, @所有人 included), the server ALSO wakes the GM directly, bypassing the assistant for the GM's part — it writes a pending escalations row whose detail carries the message text and states the CEO @'d Muse asking the GM himself to reply/handle it (the external watcher relays pending rows to the GM), lights the GM's OWN typing signal (assistantNo null, inserted before the generic signal so it wins the unique member+trigger slot), and records an escalated stage event so the stage bar honestly shows the GM has been notified. When the GM is the ONLY mentioned member, no on-duty assistant is spawned at all; when other members are mentioned too, the assistant still spawns for their part and its package gains a section saying the GM's part is already handled directly — it must not escalate for the GM, answer for him, or relay to him.",
 request: z.object({
 body: z.string().trim().max(2000),
 replyToId: z.number().int().positive().optional(),
@@ -2700,7 +2883,7 @@ if (!args.body && files.length === 0) throw new Error("消息内容不能为空"
 // base64-in-JSON (+33%), so a send's attachments total ≤8 MiB binary
 // (≈11.2M base64 chars). Enforced here too so no caller can撞 the
 // generic English host error; the client checks before sending.
-const attachBase64Total = files.reduce((n, f) => n + f.dataBase64.length, 0);
+const attachBase64Total = files.reduce((n, f) => n + f.dataBase64.length + (f.thumbnail?.dataBase64.length ?? 0), 0);
 if (attachBase64Total > 11_200_000) {
 throw new Error("附件太大了：单次发送所有附件合计不能超过 8MB，请压缩或拆分后再发；文字可以先单独发送。");
 }
@@ -2763,6 +2946,7 @@ body: "",
 replyToId: firstRow ? replyToId : null,
 mediaKind: media.kind,
 mediaBlobKey: media.blobKey,
+mediaThumbBlobKey: media.thumbBlobKey,
 mediaName: file.filename,
 mediaMime: file.mimeType,
 })
@@ -2792,12 +2976,12 @@ anchorId = rowId;
 firstRow = false;
 }
 if (anchorId == null) anchorId = messageIds[0] ?? null;
-// No invalidation here (0.2.1211-7): the old mid-action invalidate
-// made every open client fetch a snapshot that predated the typing
-// signal and spawn outcome, then fetch again when the stamp poll
-// noticed them. One invalidate at the end (below) delivers message
-// + typing + spawn outcome together; the stamp poll still surfaces
-// the typing signal within ~1.5s while a slow spawn is in flight.
+// No invalidation anywhere (0.2.1213-19): no action in this module
+// calls ctx.invalidateQueries() — the host bridge appears to answer
+// a push by remounting the whole space (see the note on
+// computeChangeStamp). Message + typing + spawn outcome all ride
+// the client's 1.5s change-stamp poll; the sender's own client
+// refreshes locally after its mutation succeeds.
 // Single-hop dispatch: the message rows are stored, so neither step
 // below may fail this action. 1) Typing signal — exactly one mentioned
 // member gets it; @所有人 / nobody / multiple mentions fall back to
@@ -3024,7 +3208,6 @@ if (firstId != null && dispatchId != null) {
     } catch { /* stage write is best-effort here */ }
   }
 }
-ctx.invalidateQueries();
 return { ok: true as const, messageIds };
 },
 }),
@@ -3049,7 +3232,6 @@ await db
 .update(schema.members)
 .set(args.kind === "avatar" ? { avatarBlobKey: blobKey} : { coverBlobKey: blobKey})
 .where(eq(schema.members.id, member.id));
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -3070,7 +3252,6 @@ await db
 .update(schema.members)
 .set({ avatarBlobKey: blobKey})
 .where(eq(schema.members.id, ceo.id));
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -3091,7 +3272,6 @@ await db
 .update(schema.members)
 .set({ coverBlobKey: blobKey})
 .where(eq(schema.members.id, ceo.id));
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -3112,7 +3292,6 @@ await db
 .update(schema.members)
 .set({ coverBlobKey: blobKey})
 .where(eq(schema.members.id, member.id));
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -3191,7 +3370,6 @@ taskId,
 });
 }
 if (args.assigneeId!= null) await syncMemberStatus(db, args.assigneeId);
-ctx.invalidateQueries();
 return { id: taskId};
 },
 }),
@@ -3286,7 +3464,10 @@ const [task] = await db.update(schema.tasks)
 .where(eq(schema.tasks.id, args.taskId))
 .returning({ id: schema.tasks.id });
 if (!task) throw new Error("任务不存在");
-ctx.invalidateQueries();
+// No ctx.invalidateQueries() (write-frequency fix, 2026-12-13): the
+// dispatch context is read on demand (getTaskDetails) and is not
+// part of the compact state snapshot — pushing a full client
+// refresh for this metadata write bought nothing.
 return { ok: true as const };
 },
 }),
@@ -3338,14 +3519,13 @@ taskId,
 progress: args.progress,
 taskStatus: args.taskStatus,
 });
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
 
 memberPostMedia: defineAction({
 description:
-"Posts a member's deliverable file (video, image, audio, or other file) into the group as a playable/viewable media message under that member's name — e.g. a finished video or a generated image that is the actual work product. The file bytes are stored as an owned blob. The media is its own message; a non-empty body is posted as a separate text message right after it (one message holds one kind of content).",
+"Posts a member's deliverable file (video, image, audio, or other file) into the group as a playable/viewable media message under that member's name — e.g. a finished video or a generated image that is the actual work product. The file bytes are stored as an owned blob. An image file should carry a compressed WebP thumbnail (file.thumbnail, task 162: longest side 640px, quality ~0.52) that chat bubbles render instead of the original — thumbnails are made once at send/delivery time and stored beside the original; the app never backfills or scans on open (CEO 2026-12-13, performance), so an image delivered without one renders its original in the bubble. The media is its own message; a non-empty body is posted as a separate text message right after it (one message holds one kind of content).",
 request: z.object({
 memberId: z.number().int().positive(),
 kind: z.enum(["chat", "question", "progress", "result", "blocked"]),
@@ -3378,6 +3558,7 @@ taskId,
 replyToId: args.replyToId?? null,
 mediaKind: media.kind,
 mediaBlobKey: media.blobKey,
+mediaThumbBlobKey: media.thumbBlobKey,
 mediaName: args.file.filename,
 mediaMime: args.file.mimeType,
 });
@@ -3400,7 +3581,6 @@ taskId,
 progress: args.progress,
 taskStatus: args.taskStatus,
 });
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -3524,7 +3704,12 @@ taskId: args.taskId,
 }
 await syncMemberStatus(db, task.assigneeId);
 }
-ctx.invalidateQueries();
+// No push (0.2.1213-19): status changes, notes and progress-percent
+// updates alike ride the client's 1.5s change-stamp poll — the
+// task's updatedAt is a stamp component, so every variant of this
+// write moves the stamp. A boardOrder-only call is the CEO's own
+// drag in the open board, whose client already invalidates for
+// itself locally.
 return { ok: true as const};
 },
 }),
@@ -3560,7 +3745,6 @@ updatedAt: now,
 if (task.assigneeId!= null) {
 await syncMemberStatus(db, task.assigneeId);
 }
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -3586,7 +3770,6 @@ await db.delete(schema.stageEvents)
 .where(eq(schema.stageEvents.messageId, args.messageId));
 await db.delete(schema.messages)
 .where(eq(schema.messages.id, args.messageId));
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -3647,7 +3830,6 @@ await db
 await db.insert(schema.settings).values(row);
 }
 }
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -3697,7 +3879,6 @@ await db.insert(schema.messages).values({
 kind: "system",
 body: `${args.name}（${args.department || "新部门"}${args.title? ` · ${args.title}`: ""}）已加入群聊`,
 });
-ctx.invalidateQueries();
 return { id};
 },
 }),
@@ -3743,7 +3924,6 @@ if (fields.credentialNote!== undefined) patch.credentialNote = fields.credential
 if (Object.keys(patch).length > 0) {
 await db.update(schema.members).set(patch).where(eq(schema.members.id, id));
 }
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -3772,7 +3952,6 @@ await db
 .set({ sortOrder: i })
 .where(eq(schema.members.id, args.orderedIds[i]!));
 }
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -3803,7 +3982,6 @@ await db.insert(schema.messages).values({
 kind: "system",
 body: `${member.name} 已移出群聊`,
 });
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -3887,7 +4065,6 @@ spawned: false,
 note: `刷新派发失败：${e instanceof Error ? e.message : String(e)}`,
 };
 }
-ctx.invalidateQueries();
 return { ok: true as const, spawned: true, note: "已派特助单独刷新该成员额度，读到真实数字后自动更新。" };
 },
 }),
@@ -3927,7 +4104,6 @@ const existing = await db
 .where(eq(schema.quotas.memberId, args.memberId));
 await db.insert(schema.quotas).values({...values, sortOrder: existing.length});
 }
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -3950,7 +4126,6 @@ const [member] = await db.update(schema.members)
 .where(eq(schema.members.id, args.memberId))
 .returning({ id: schema.members.id });
 if (!member) throw new Error("成员不存在");
-ctx.invalidateQueries();
 return { ok: true as const };
 },
 }),
@@ -3962,7 +4137,6 @@ response: okResponse,
 handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
 const db = ctx.db<typeof schema>();
 await db.delete(schema.quotas).where(eq(schema.quotas.id, args.id));
-ctx.invalidateQueries();
 return { ok: true as const};
 },
 }),
@@ -4007,7 +4181,6 @@ await db.update(schema.members).set(patch).where(eq(schema.members.id, member.id
 updated += 1;
 }
 }
-ctx.invalidateQueries();
 return { updated, skipped };
 },
 }),

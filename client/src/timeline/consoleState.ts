@@ -1,5 +1,6 @@
 import { replaceEqualDeep } from "@tanstack/react-query";
 import { api, type ApiResponse } from "../api";
+import { isDiagEnabled, recordDiagFetch, recordDiagStamp } from "../diagnostics";
 
 type State = ApiResponse<typeof api, "getState">;
 
@@ -47,6 +48,9 @@ function recordSnapshotUrls(state: State, now: number) {
     if (row.media?.blobKey && row.media.url) {
       urlFirstSeenAt.set(row.media.blobKey, now);
     }
+    if (row.media?.thumbBlobKey && row.media.thumbUrl) {
+      urlFirstSeenAt.set(row.media.thumbBlobKey, now);
+    }
   }
   for (const member of state.members) {
     if (member.avatarBlobKey && member.avatarUrl) {
@@ -73,7 +77,26 @@ export function shareConsoleState(previous: State | undefined, next: State): Sta
   const messages = next.messages.map((row) => {
     const prev = previousMessageById.get(row.id);
     const media = row.media && prev?.media && row.media.blobKey === prev.media.blobKey
-      ? { ...row.media, url: stabilizeUrl(row.media.blobKey, prev.media.url, row.media.url, now) ?? "" }
+      ? {
+          ...row.media,
+          url: stabilizeUrl(row.media.blobKey, prev.media.url, row.media.url, now) ?? "",
+          // Bubble thumbnail (task 162): same stabilization, keyed by
+          // its own blob key, so a re-signed thumbUrl alone never
+          // re-renders the row either.
+          ...(row.media.thumbBlobKey
+            ? {
+                thumbUrl:
+                  stabilizeUrl(
+                    row.media.thumbBlobKey,
+                    prev.media.thumbBlobKey === row.media.thumbBlobKey
+                      ? prev.media.thumbUrl
+                      : null,
+                    row.media.thumbUrl ?? null,
+                    now,
+                  ) ?? "",
+              }
+            : {}),
+        }
       : row.media;
     return replaceEqualDeep(prev, media === row.media ? row : { ...row, media });
   });
@@ -292,8 +315,30 @@ export function createConsoleStateFetcher(deps: {
 }
 
 const defaultFetcher = createConsoleStateFetcher({
-  fetchState: () => api.getState({ compact: true }),
-  fetchStamp: () => api.getChangeStamp({}),
+  // 诊断埋点（任务 166）：只计次与耗时；载荷估算仅诊断开启时做，
+  // 关闭时不付 JSON.stringify 的主线程成本。
+  fetchState: async () => {
+    const startedAt = performance.now();
+    const snapshot = await api.getState({ compact: true });
+    let bytes: number | null = null;
+    if (isDiagEnabled()) {
+      try {
+        bytes = JSON.stringify(snapshot).length;
+      } catch {
+        bytes = null;
+      }
+    }
+    recordDiagFetch(performance.now() - startedAt, bytes);
+    return snapshot;
+  },
+  fetchStamp: async () => {
+    // 戳询问往返耗时埋点：请求前后 performance.now() 打点，耗时
+    // 喂给诊断统计（最近/平均/p95/最长），供定轮询间隔下限。
+    const startedAt = performance.now();
+    const result = await api.getChangeStamp({});
+    recordDiagStamp(result.stamp, performance.now() - startedAt);
+    return result;
+  },
 });
 
 export function fetchConsoleState(signal: AbortSignal): Promise<State> {

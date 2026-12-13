@@ -90,7 +90,12 @@ body {
      overflow-x: clip on an ancestor of the message scroller: WebKit
      drops touch scrolling on a descendant scroller when an ancestor
      uses overflow: clip, which is what killed vertical scrolling on
-     phones after the horizontal-lock round. */
+     phones after the horizontal-lock round.
+     This lock is shell-level only (task 170): it stops the whole page
+     from bouncing / pull-to-refreshing, while the chat stream and the
+     sheet scrollers opt back into each system's native vertical
+     overscroll effect via overscroll-behavior: none contain — no
+     hand-written rubber-band logic anywhere. */
   overscroll-behavior: none;
 }
 
@@ -346,8 +351,42 @@ body {
   overflow-anchor: none;
 }
 .chat-initial .stage-row-in,
-.chat-initial .stage-row-in > .stage-row-inner {
+.chat-initial .stage-row-in > .stage-row-inner,
+.chat-initial .message-enter > .message-enter-inner {
   animation: none !important;
+}
+
+/* New-message entrance (task 166, CEO 2026-12-13): the row first
+   opens its height (driven from App.tsx with the Web Animations
+   API, because a CSS grid-rows transition does not animate in the
+   phone WebView — same lesson as the stage fold), so the stream
+   slides up and makes room; the bubble itself then pops in with a
+   slight overshoot, starting a beat after the space begins to open.
+   The receive chime is scheduled for that same beat, so the sound
+   lands with the pop, not with the data arriving. Only genuinely
+   new tail rows carry .message-enter (never the first paint,
+   history pages, or a catch-up burst), and the class is dropped
+   once the entrance lands. */
+@keyframes message-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.94);
+  }
+  55% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.015);
+  }
+  75% {
+    transform: translateY(0) scale(0.995);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.message-enter > .message-enter-inner {
+  animation: message-pop 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
 }
 
 /* Custom context menu entrance */
@@ -379,6 +418,22 @@ body {
 }
 .viewer-in {
   animation: viewer-in 0.24s cubic-bezier(0.25, 0.9, 0.3, 1);
+}
+
+/* Task 165 (CEO 2026-12-13): indeterminate progress bar in the
+   viewer's 「原图加载中」 pill — the thumbnail is on screen while
+   the original preloads (an Image preload reports no percentage,
+   so no number is shown). The 40%-wide bar sweeps the track. */
+@keyframes viewer-original-progress {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+.viewer-original-progress-bar {
+  animation: viewer-original-progress 1.1s ease-in-out infinite;
 }
 
 /* Brief highlight when jumping to a quoted message */
@@ -575,12 +630,12 @@ body {
    :hover/:active, so the cell opts out in every state (same
    treatment as .stage-toggle). Hover feedback is the avatar alone:
    it scales up slightly on a silky ease-out curve and settles back
-   when the pointer leaves; the name capsule stays put. A click
-   plays one shrink-and-recover bounce (.is-bouncing, added by
-   MemberGridCell / MemberGridAddCell and dropped on animationend).
+   when the pointer leaves; the name capsule stays put.
    --member-avatar-rest is the scale the avatar rests at (1, or the
-   hover scale), so the bounce shrinks from and returns to wherever
-   the avatar currently sits — hovered or not. */
+   hover scale). Task 159: the click bounce is gone — member cells
+   and the add-member cell pop their disc out into their sheet
+   instead (App.tsx captureAvatarExpandOrigin /
+   captureAddMemberExpandOrigin). */
 .member-grid-cell,
 .member-grid-cell:hover,
 .member-grid-cell:active,
@@ -608,27 +663,6 @@ body {
 .member-grid-cell:focus-visible .member-grid-avatar {
   --member-avatar-rest: 1.08;
 }
-.member-grid-avatar.is-bouncing {
-  animation: member-avatar-click 0.5s cubic-bezier(0.32, 0.72, 0.24, 1);
-}
-@keyframes member-avatar-click {
-  0% {
-    transform: scale(var(--member-avatar-rest));
-  }
-  32% {
-    transform: scale(calc(var(--member-avatar-rest) * 0.88));
-  }
-  62% {
-    transform: scale(calc(var(--member-avatar-rest) * 1.05));
-  }
-  82% {
-    transform: scale(calc(var(--member-avatar-rest) * 0.985));
-  }
-  100% {
-    transform: scale(var(--member-avatar-rest));
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .bubble-in,
   .sheet-up,
@@ -642,6 +676,7 @@ body {
   .status-wave-char,
   .menu-pop,
   .viewer-in,
+  .viewer-original-progress-bar,
   .flash-ring {
     animation: none;
   }
@@ -651,7 +686,8 @@ body {
   .stage-row-in,
   .stage-row-in > .stage-row-inner,
   .stage-dot-live,
-  .stage-jump-dot {
+  .stage-jump-dot,
+  .message-enter > .message-enter-inner {
     animation: none;
   }
   .panel-slide,
@@ -660,14 +696,23 @@ body {
   .member-grid-avatar {
     transition: none;
   }
-  .member-grid-avatar.is-bouncing {
-    animation: none;
-  }
 }
 
 /* Let vertical scrolling cancel the app's long-press timer. */
 .long-press-target {
   touch-action: pan-y;
+}
+
+/* Task 160续2 (CEO 2026-12-13): the media viewer's preview image
+   keeps the browser's own context menu / long-press callout on every
+   device (desktop right-click 另存为, mobile long-press 保存图片), so
+   it opts out of the app-wide touch-callout/user-select suppression
+   below. !important because the suppression rules carry higher
+   specificity (html[data-muse-pointer] …) than a single class. */
+.viewer-native-image {
+  -webkit-touch-callout: default !important;
+  -webkit-user-select: auto !important;
+  user-select: auto !important;
 }
 
 /* Task details are portaled to body, outside the main app element. */

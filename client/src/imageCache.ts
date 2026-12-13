@@ -203,9 +203,18 @@ export function resolveCachedImage(
           const stored = await cache.match(requestFor(key));
           if (stored) {
             const blob = await stored.blob();
-            if (blob.size > 0) {
+            // A poisoned entry (non-image bytes filed under an image
+            // key — e.g. an error page a past fetch stored) would
+            // render as a broken image forever, since the key never
+            // changes. Drop it and fall through to the network.
+            if (blob.size > 0 && blob.type.startsWith("image/")) {
               touchIndex(key, blob.size);
               return rememberInMemory(key, blob);
+            }
+            try {
+              await cache.delete(requestFor(key));
+            } catch {
+              // best-effort; the network result below still renders
             }
           }
         } catch {
@@ -216,6 +225,13 @@ export function resolveCachedImage(
       if (!res.ok) throw new Error(`image fetch ${res.status}`);
       const blob = await res.blob();
       if (blob.size === 0) throw new Error("empty image");
+      // Never cache (or render) non-image bytes as an image: an
+      // error page served with 200 would poison the key. Throwing
+      // lands in the fallback below — the plain signed URL as
+      // <img src>, which needs no fetch and displays in-document.
+      if (!blob.type.startsWith("image/")) {
+        throw new Error(`non-image response ${blob.type || "unknown"}`);
+      }
       if (cache && blob.size <= MAX_ENTRY_BYTES) {
         try {
           await cache.put(

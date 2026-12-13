@@ -232,6 +232,13 @@
       "when": 1796954130022,
       "tag": "0033_hosted_member_mention_only_real_at",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1797131881110,
+      "tag": "0034_add_message_media_thumbnail",
+      "breakpoints": true
     }
   ]
 }

@@ -203,6 +203,14 @@ export const messages = sqliteTable("messages", {
   // (inline image, playable video/audio player, or a file card).
   mediaKind: text("media_kind", { enum: ["image", "video", "audio", "file"] }),
   mediaBlobKey: text("media_blob_key"),
+  // Compressed WebP thumbnail for image bubbles (task 162): the chat
+  // timeline renders this small image; mediaBlobKey stays the
+  // original, loaded only when the preview opens (and for download /
+  // copy). Written once at send/delivery time beside the original;
+  // null only on non-image media or a send that carried no
+  // thumbnail. No backfill runs in the app (CEO 2026-12-13:
+  // history was backfilled once outside the program).
+  mediaThumbBlobKey: text("media_thumb_blob_key"),
   mediaName: text("media_name").notNull().default(""),
   mediaMime: text("media_mime").notNull().default(""),
   // Quote/reply link: the id of the message this one quotes (right-click →

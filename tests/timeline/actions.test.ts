@@ -90,6 +90,9 @@ test("a send spawns once, publishes typing and stage events, and receives a memb
     for (const stage of ["triaged", "dispatching", "waiting"]) {
       await Actions.reportStage.handler(ctx, { messageId: messageId!, stage, assistantNo: 1 });
     }
+    // Write-frequency fix (2026-12-13): a same-stage re-report within
+    // 60s is a duplicate — acknowledged, not stored again.
+    await Actions.reportStage.handler(ctx, { messageId: messageId!, stage: "waiting", assistantNo: 1 });
     await Actions.memberPost.handler(ctx, {
       memberId: 3, kind: "chat", body: "收到", replyToId: messageId,
     });
@@ -97,7 +100,12 @@ test("a send spawns once, publishes typing and stage events, and receives a memb
     const settled = await Actions.getState.handler(ctx, { compact: true });
     expect(settled.stageEvents.map(event => event.stage)).toEqual(["triaged", "dispatching", "waiting", "done"]);
     expect(settled.messages.at(-1)).toMatchObject({ senderId: 3, body: "收到", replyTo: { id: messageId } });
-    expect(invalidations).toBe(6);
+    // Poll-only discipline (0.2.1213-19, 2026-12-13): NO action
+    // pushes a live refresh any more — sendMessage, memberPost,
+    // reportStage and typing writes alike are delivered by the
+    // client's 1.5s change-stamp poll. (The count here was 6 when
+    // every write pushed, then 2 when only real content did.)
+    expect(invalidations).toBe(0);
   } finally {
     memory.close();
   }
@@ -185,7 +193,10 @@ test("context assembly and verbatim prompt archives stay usable with a heavy tem
     expect(archived.filter(row => row.kind === "assistant_input")).toHaveLength(31);
     expect(archived.at(-1)?.content).toBe(dispatch);
     expect(await Actions.getChangeStamp.handler(ctx, {})).toEqual(stampBeforeArchive);
-    expect(invalidations).toEqual(Array(31).fill({ queryKey: ["message-prompt"] }));
+    // Poll-only discipline (0.2.1213-19): recordDispatchPrompt no
+    // longer pushes ["message-prompt"] either — no action calls
+    // ctx.invalidateQueries at all.
+    expect(invalidations).toEqual([]);
     const lastTask = taskRows.at(-1)!.id;
     await db.insert(schema.messages).values({ senderId: 3, taskId: lastTask, body: "", kind: "chat" });
     expect(await build()).toContain(
@@ -327,6 +338,150 @@ test("compact snapshot slims stage events, tasks and standing text, and carries 
     const wireSize = (body: unknown) => Buffer.byteLength(JSON.stringify({ data: body }));
     console.log({ compactBytes: wireSize(compact), fullBytes: wireSize(full) });
     expect(wireSize(compact)).toBeLessThan(wireSize(full) * 0.6);
+  } finally {
+    memory.close();
+  }
+});
+
+test("chat image thumbnails ride along with sends, no backfill in app (task 162)", async () => {
+  const memory = new Database(":memory:");
+  try {
+    const migrations = new URL("../../drizzle/", import.meta.url);
+    for (const name of readdirSync(migrations).filter((file) => file.endsWith(".sql")).sort()) {
+      memory.exec(await Bun.file(new URL(name, migrations)).text());
+    }
+    const db = drizzle(memory, { schema });
+    await db.insert(schema.members).values([
+      { id: 1, role: "ceo", name: "用户" },
+      { id: 2, role: "gm", name: "总经理" },
+      { id: 3, role: "tool", name: "成员" },
+    ]);
+    const blobs = new Map<string, unknown>();
+    let invalidations = 0;
+    const ctx = {
+      db: () => db,
+      invalidateQueries: () => { invalidations++; },
+      blobs: {
+        put: async (key: string, bytes: unknown) => { blobs.set(key, bytes); },
+        getUrl: async (key: string) => `http://muse.test/${key}`,
+      },
+      agent: { spawnTask: async () => ({ ok: true }) },
+    } as unknown as Ctx;
+    // Minimal VP8L header carrying real dimensions (the server only
+    // reads the header): width-1 / height-1 packed per the WebP spec.
+    const webpThumb = (width: number, height: number) => {
+      const w = width - 1;
+      const h = height - 1;
+      const bytes = Buffer.alloc(32);
+      bytes.write("RIFF", 0, "ascii");
+      bytes.write("WEBP", 8, "ascii");
+      bytes.write("VP8L", 12, "ascii");
+      bytes[20] = 0x2f;
+      bytes[21] = w & 0xff;
+      bytes[22] = ((w >> 8) & 0x3f) | ((h & 0x3) << 6);
+      bytes[23] = (h >> 2) & 0xff;
+      bytes[24] = (h >> 10) & 0x0f;
+      return {
+        dataBase64: bytes.toString("base64"),
+        mimeType: "image/webp",
+        filename: "photo.thumb.webp",
+      };
+    };
+    const original = {
+      dataBase64: Buffer.from("fake-original-png-bytes").toString("base64"),
+      mimeType: "image/png",
+      filename: "photo.png",
+    };
+    // CEO send with a thumbnail: stored beside the original and
+    // exposed to bubbles as thumbUrl/thumbBlobKey, original intact.
+    const sent = await Actions.sendMessage.handler(ctx, {
+      body: "",
+      attachments: [{ ...original, thumbnail: webpThumb(640, 480) }],
+    });
+    const state = await Actions.getState.handler(ctx, { compact: true });
+    const sentMedia = state.messages.find((row) => row.id === sent.messageIds[0])!.media!;
+    expect(sentMedia.blobKey).toStartWith("media/");
+    expect(sentMedia.thumbBlobKey).toStartWith("media-thumbs/");
+    expect(sentMedia.thumbUrl).toBe(`http://muse.test/${sentMedia.thumbBlobKey}`);
+    expect(sentMedia.url).toBe(`http://muse.test/${sentMedia.blobKey}`);
+    expect(blobs.has(sentMedia.thumbBlobKey!)).toBe(true);
+    // An oversized "thumbnail" is ignored, never failing the send.
+    const oversized = await Actions.sendMessage.handler(ctx, {
+      body: "",
+      attachments: [{ ...original, thumbnail: webpThumb(2000, 1000) }],
+    });
+    const afterOversized = await Actions.getState.handler(ctx, { compact: true });
+    const oversizedMedia = afterOversized.messages.find(
+      (row) => row.id === oversized.messageIds[0],
+    )!.media!;
+    expect(oversizedMedia.thumbBlobKey).toBeUndefined();
+    // Member image WITH a thumbnail at delivery: stored the same
+    // way, bubbles render it instead of the original.
+    await Actions.memberPostMedia.handler(ctx, {
+      memberId: 3, kind: "result", body: "",
+      file: { ...original, thumbnail: webpThumb(640, 640) },
+    });
+    const memberState = await Actions.getState.handler(ctx, { compact: true });
+    const memberMedia = memberState.messages.at(-1)!.media!;
+    expect(memberMedia.thumbBlobKey).toStartWith("media-thumbs/");
+    expect(memberMedia.thumbUrl).toBe(`http://muse.test/${memberMedia.thumbBlobKey}`);
+    // No backfill in the program (CEO 2026-12-13): history was
+    // backfilled once outside the app, opening the chat only reads
+    // stored thumbnails — the backfill action must not exist, and
+    // an image sent without a thumbnail stays without one.
+    expect("setMessageThumbnail" in Actions).toBe(false);
+  } finally {
+    memory.close();
+  }
+});
+
+test("change stamp moves for member edits, settings, escalation resolution and member removal (poll-only coverage)", async () => {
+  const memory = new Database(":memory:");
+  try {
+    const migrations = new URL("../../drizzle/", import.meta.url);
+    for (const name of readdirSync(migrations).filter((file) => file.endsWith(".sql")).sort()) {
+      memory.exec(await Bun.file(new URL(name, migrations)).text());
+    }
+    const db = drizzle(memory, { schema });
+    await db.insert(schema.members).values([
+      { id: 1, role: "ceo", name: "用户" },
+      { id: 2, role: "gm", name: "总经理" },
+      { id: 3, role: "tool", name: "成员" },
+    ]);
+    let invalidations = 0;
+    const ctx = {
+      db: () => db,
+      invalidateQueries: () => { invalidations++; },
+      blobs: { getUrl: async () => "http://muse.test/asset" },
+      agent: { spawnTask: async () => ({ ok: true }) },
+    } as unknown as Ctx;
+    const stamp = async () => (await Actions.getChangeStamp.handler(ctx, {})).stamp;
+    const s0 = await stamp();
+    // Member edit: no max-id change, no updated_at column — the
+    // member content hash must move the stamp on its own.
+    await Actions.updateMember.handler(ctx, { id: 3, name: "改名成员" });
+    const s1 = await stamp();
+    expect(s1).not.toBe(s0);
+    // Settings save: previously invisible to the stamp entirely.
+    await Actions.updateSettings.handler(ctx, { enterToSend: true });
+    const s2 = await stamp();
+    expect(s2).not.toBe(s1);
+    // Escalation lifecycle: insert moves it, and so must the
+    // in-place resolution (status + resolved_at, same max id).
+    const esc = await Actions.escalateToGm.handler(ctx, {
+      messageId: 1, assistantNo: 1, detail: "需要总经理处理",
+    });
+    const s3 = await stamp();
+    expect(s3).not.toBe(s2);
+    await Actions.resolveEscalation.handler(ctx, { id: esc.id });
+    const s4 = await stamp();
+    expect(s4).not.toBe(s3);
+    // Member removal: the max member id survives (CEO/GM stay),
+    // so only the count/hash components can move the stamp.
+    await Actions.removeMember.handler(ctx, { id: 3 });
+    const s5 = await stamp();
+    expect(s5).not.toBe(s4);
+    expect(invalidations).toBe(0);
   } finally {
     memory.close();
   }

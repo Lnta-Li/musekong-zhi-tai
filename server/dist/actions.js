@@ -6359,6 +6359,7 @@ var messages = sqliteTable("messages", {
   taskId: integer2("task_id").references(() => tasks.id),
   mediaKind: text("media_kind", { enum: ["image", "video", "audio", "file"] }),
   mediaBlobKey: text("media_blob_key"),
+  mediaThumbBlobKey: text("media_thumb_blob_key"),
   mediaName: text("media_name").notNull().default(""),
   mediaMime: text("media_mime").notNull().default(""),
   replyToId: integer2("reply_to_id"),
@@ -6507,7 +6508,7 @@ function validateMemberImage(kind, bytes, mimeType) {
 }
 
 // src/version.ts
-var APP_VERSION = "0.2.1212-14";
+var APP_VERSION = "0.2.1213-33";
 var APP_REPO = "Lnta-Li/musekong-zhi-tai";
 var APP_VERSION_FILE = "server/src/version.ts";
 var VERSION_RE = /^(\d+)\.(\d+)\.(\d{3,4})-(\d+)$/;
@@ -6695,7 +6696,9 @@ var mediaOut = object({
   name: string2(),
   mime: string2(),
   url: string2(),
-  blobKey: string2().optional()
+  blobKey: string2().optional(),
+  thumbUrl: string2().optional(),
+  thumbBlobKey: string2().optional()
 });
 var mentionsOut = object({
   all: boolean2(),
@@ -7060,7 +7063,7 @@ async function sweepAutoAccept(db) {
   const affectedMembers = new Set;
   for (const t of reviewing) {
     if (t.reviewingSince == null) {
-      await db.update(tasks).set({ reviewingSince: now }).where(eq(tasks.id, t.id));
+      await db.update(tasks).set({ reviewingSince: now, updatedAt: now }).where(eq(tasks.id, t.id));
       continue;
     }
     if (t.reviewingSince.getTime() <= cutoff) {
@@ -7146,27 +7149,73 @@ async function runSweeps(db) {
   })();
   return sweepInFlight;
 }
+function stampHash(text) {
+  let hash = 2166136261;
+  for (let i = 0;i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
 async function computeChangeStamp(db) {
-  const [msg, msgCount, task, member, quota, signal, stage, esc] = await Promise.all([
+  const [msg, msgCount, task, taskCount, member, quota, quotaCount, signal, signalCount, stage, esc, escCount, escResolved, memberRows, settingRows] = await Promise.all([
     db.select({ v: max(messages.id) }).from(messages),
     db.select({ v: count() }).from(messages),
     db.select({ id: max(tasks.id), updated: max(tasks.updatedAt) }).from(tasks),
+    db.select({ v: count() }).from(tasks),
     db.select({ v: max(members.id) }).from(members),
-    db.select({ v: max(quotas.updatedAt) }).from(quotas),
+    db.select({ id: max(quotas.id), updated: max(quotas.updatedAt) }).from(quotas),
+    db.select({ v: count() }).from(quotas),
     db.select({ v: max(typingSignals.id) }).from(typingSignals),
+    db.select({ v: count() }).from(typingSignals),
     db.select({ v: max(stageEvents.id) }).from(stageEvents),
-    db.select({ v: max(escalations.id) }).from(escalations)
+    db.select({ v: max(escalations.id) }).from(escalations),
+    db.select({ v: count() }).from(escalations),
+    db.select({ v: max(escalations.resolvedAt) }).from(escalations),
+    db.select().from(members).orderBy(asc(members.id)),
+    db.select().from(settings).orderBy(asc(settings.key))
   ]);
+  const memberHash = stampHash(memberRows.map((m) => [
+    m.id,
+    m.role,
+    m.name,
+    m.department,
+    m.title,
+    m.capabilities,
+    m.initials,
+    m.color,
+    m.avatarKey ?? "",
+    m.avatarBlobKey ?? "",
+    m.coverBlobKey ?? "",
+    m.profileNote,
+    m.platformKind ?? "",
+    m.platformUrl ?? "",
+    m.accountStats ?? "",
+    m.accountStatsUpdatedAt ? m.accountStatsUpdatedAt.getTime() : 0,
+    m.status,
+    m.credentialStatus,
+    m.credentialNote,
+    m.sortOrder
+  ].join("\x01")).join("\x02"));
+  const settingsHash = stampHash(settingRows.filter((s) => s.key !== "assistant_seq").map((s) => `${s.key}\x01${s.value}`).join("\x02"));
   return [
     msg[0]?.v ?? 0,
     msgCount[0]?.v ?? 0,
     task[0]?.id ?? 0,
     task[0]?.updated ? task[0].updated.getTime() : 0,
     member[0]?.v ?? 0,
-    quota[0]?.v ? quota[0].v.getTime() : 0,
+    quota[0]?.updated ? quota[0].updated.getTime() : 0,
     signal[0]?.v ?? 0,
     stage[0]?.v ?? 0,
-    esc[0]?.v ?? 0
+    esc[0]?.v ?? 0,
+    taskCount[0]?.v ?? 0,
+    quota[0]?.id ?? 0,
+    quotaCount[0]?.v ?? 0,
+    signalCount[0]?.v ?? 0,
+    escCount[0]?.v ?? 0,
+    escResolved[0]?.v ? escResolved[0].v.getTime() : 0,
+    memberHash,
+    settingsHash
   ].join(":");
 }
 var MESSAGE_PAGE_SIZE = 50;
@@ -7183,7 +7232,7 @@ async function resolveBlobUrls(ctx, keys) {
   }
   return urls;
 }
-var messageBlobKeys = (rows) => rows.map((row) => row.mediaKind ? row.mediaBlobKey : null);
+var messageBlobKeys = (rows) => rows.flatMap((row) => row.mediaKind ? [row.mediaBlobKey, row.mediaThumbBlobKey] : []);
 async function composeMessages(ctx, db, messageRows, memberRows, taskRows, blobUrls) {
   const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
   const roleById = new Map(memberRows.map((m) => [m.id, m.role]));
@@ -7225,7 +7274,14 @@ async function composeMessages(ctx, db, messageRows, memberRows, taskRows, blobU
   const urls = blobUrls ?? await resolveBlobUrls(ctx, messageBlobKeys(orderedRows));
   const messages2 = [];
   for (const r of orderedRows) {
-    const media = r.mediaBlobKey && r.mediaKind ? { kind: r.mediaKind, name: r.mediaName, mime: r.mediaMime, url: urls.get(r.mediaBlobKey) ?? "", blobKey: r.mediaBlobKey } : null;
+    const media = r.mediaBlobKey && r.mediaKind ? {
+      kind: r.mediaKind,
+      name: r.mediaName,
+      mime: r.mediaMime,
+      url: urls.get(r.mediaBlobKey) ?? "",
+      blobKey: r.mediaBlobKey,
+      ...r.mediaThumbBlobKey ? { thumbUrl: urls.get(r.mediaThumbBlobKey) ?? "", thumbBlobKey: r.mediaThumbBlobKey } : {}
+    } : null;
     let replyTo = null;
     if (r.replyToId != null) {
       const target = byId.get(r.replyToId);
@@ -7431,18 +7487,45 @@ async function syncMemberStatus(db, memberId) {
     await db.update(members).set({ status: busy ? "working" : "idle" }).where(eq(members.id, memberId));
   }
 }
-var fileArg = object({
-  dataBase64: string2().min(1).max(45000000),
+var thumbnailArg = object({
+  dataBase64: string2().min(1).max(1400000),
   mimeType: string2().trim().min(1).max(120),
   filename: string2().trim().min(1).max(200)
 });
+var fileArg = object({
+  dataBase64: string2().min(1).max(45000000),
+  mimeType: string2().trim().min(1).max(120),
+  filename: string2().trim().min(1).max(200),
+  thumbnail: thumbnailArg.optional()
+});
+async function storeThumbnail(ctx, thumb) {
+  if (!thumb)
+    return null;
+  try {
+    const bytes = Buffer.from(thumb.dataBase64, "base64");
+    if (bytes.length === 0 || bytes.length > 1024 * 1024)
+      return null;
+    const dims = imageDimensions(bytes);
+    if (!dims || dims.format !== "webp" && dims.format !== "jpeg" && dims.format !== "png")
+      return null;
+    if (Math.max(dims.width, dims.height) > 1024)
+      return null;
+    const ext = dims.format === "jpeg" ? "jpg" : dims.format;
+    const blobKey = `media-thumbs/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${ext}`;
+    await ctx.blobs.put(blobKey, bytes, { contentType: thumb.mimeType });
+    return blobKey;
+  } catch {
+    return null;
+  }
+}
 async function storeFile(ctx, file) {
   const kind = mediaKindFor(file.mimeType);
   const safeName = file.filename.replace(/[^\p{L}\p{N}._-]+/gu, "_");
   const blobKey = `media/${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${safeName}`;
   const bytes = Buffer.from(file.dataBase64, "base64");
   await ctx.blobs.put(blobKey, bytes, { contentType: file.mimeType });
-  return { blobKey, kind };
+  const thumbBlobKey = kind === "image" ? await storeThumbnail(ctx, file.thumbnail) : null;
+  return { blobKey, thumbBlobKey, kind };
 }
 async function storeMemberImage(ctx, kind, owner, file) {
   const bytes = Buffer.from(file.dataBase64, "base64");
@@ -7610,20 +7693,21 @@ async function buildContextPackage(db, info, assistantNo, extraInstruction) {
     "",
     "\u3010\u6267\u884C\u89C4\u5219\u3011",
     "- \u4EFB\u52A1\u578B\uFF1A\u7ACB\u523B\u8BA9\u627F\u63A5\u4EBA\u672C\u4EBA\u53D1\u4EFB\u52A1\u5361\uFF08createtask\uFF0CassigneeId=\u627F\u63A5\u4EBA\uFF0CassistantNo=\u4F60\u7684\u7F16\u53F7\uFF1B\u5F52\u5165\u5DF2\u6709\u4EFB\u52A1\u65F6\u6CBF\u7528\u8BE5\u4EFB\u52A1\u7684\u7F16\u53F7\uFF09\uFF1B\u771F\u6B63\u5F00\u59CB\u6267\u884C\u540E\u66F4\u65B0\u4E3A\u8FDB\u884C\u4E2D\uFF1B\u8FDB\u5EA6\u767E\u5206\u6BD4\u53EA\u7528 updateTaskProgress \u66F4\u65B0\u4EFB\u52A1\u5361\u7247\uFF0C\u7EDD\u4E0D\u4E3A\u62A5\u767E\u5206\u6BD4\u5355\u72EC\u53D1\u6D88\u606F\uFF08\u767E\u5206\u6BD4\u4E0D\u4E0A\u6C14\u6CE1\uFF09\uFF1B\u6210\u5458\u6709\u5B9E\u8D28\u5185\u5BB9\u7684\u8FDB\u5EA6\u6C47\u62A5\u4E0E\u6210\u679C\uFF0C\u4ECD\u4EE5\u627F\u63A5\u4EBA\u8EAB\u4EFD\u7528 memberpost\uFF08progress/result\uFF09\u539F\u6587\u5355\u72EC\u53D1\u804A\u5929\u6D88\u606F\uFF08\u5E26 taskId \u53EA\u66F4\u65B0\u72B6\u6001\uFF0C\u6D88\u606F\u672C\u8EAB\u72EC\u7ACB\u6210\u6C14\u6CE1\uFF09\uFF0C\u7EDD\u4E0D\u5199\u8FDB\u4EFB\u52A1\u5361\u3002\u6D3E\u53D1\u6210\u5458\u5E73\u53F0\u65F6\u7528 getRelayPackage \u53D6\u4E0A\u4E0B\u6587\uFF0B\u5458\u5DE5\u5361\uFF0B\u53E3\u4EE4\u6253\u5305\u53D1\u9001\uFF0C\u5E76\u7528 setTaskDispatchContext \u8BB0\u5F55\u6D3E\u53D1\u5305\u3002createtask \u7684 announcement \u5199\u627F\u63A5\u4EBA\u672C\u4EBA\u53E3\u543B\uFF0C\u670D\u52A1\u7AEF\u4EE5\u627F\u63A5\u4EBA\u8EAB\u4EFD\u53D1\u51FA\uFF0C\u7279\u52A9\u7EDD\u4E0D\u4EE5\u81EA\u5DF1\u8EAB\u4EFD\u53D1\u786E\u8BA4\u6587\u5B57\u3002",
+    "- \u4EA4\u4ED8\u5A92\u4F53\u6210\u679C\u65F6\u4E00\u6B21\u53D1\u5B8C\uFF1A\u56FE\u7247/\u6587\u4EF6\u7B49\u6210\u679C\u7528 memberpostmedia \u4E00\u6B21\u8C03\u7528\u4EA4\u4ED8\uFF0C\u8BF4\u660E\u6587\u5B57\u653E\u8FDB\u5B83\u7684 body\uFF08\u670D\u52A1\u7AEF\u4F1A\u62C6\u6210\u5A92\u4F53\u4E0E\u6587\u5B57\u4E24\u6761\u6D88\u606F\uFF09\uFF0C\u4E0D\u8981\u5148\u53D1\u5A92\u4F53\u3001\u518D\u5355\u72EC\u8865\u4E00\u6761 memberpost \u6587\u5B57\u2014\u2014\u6BCF\u591A\u4E00\u6B21\u53D1\u5E16\u8C03\u7528\uFF0C\u7FA4\u754C\u9762\u5C31\u591A\u4E00\u6B21\u5168\u91CF\u5237\u65B0\u3002",
     "- \u63D0\u793A\u8BCD\u5B58\u6863\uFF1A\u6BCF\u6B21\u4F60\u628A\u4E00\u6BB5\u5B8C\u6574\u8F93\u5165\u53D1\u5F80\u67D0\u4E2A\u6210\u5458\u5E73\u53F0\u4E4B\u540E\uFF0C\u5FC5\u987B\u7ACB\u523B\u8C03\u7528 recordDispatchPrompt \u628A\u521A\u53D1\u51FA\u7684\u90A3\u6BB5\u5B8C\u6574\u8F93\u5165\u539F\u6587\u4E00\u5B57\u4E0D\u5DEE\u5730\u5B58\u6863\uFF08assistantNo=\u4F60\u7684\u7F16\u53F7\u3001memberId=\u76EE\u6807\u6210\u5458 id\u3001taskId=\u5173\u8054\u4EFB\u52A1 id\uFF08\u6709\u624D\u4F20\uFF09\u3001prompt=\u53D1\u51FA\u7684\u5B8C\u6574\u8F93\u5165\u539F\u6587\uFF09\u3002\u4EFB\u52A1\u578B\u6D3E\u53D1\u5373\u4F7F\u5DF2\u7ECF\u7528 setTaskDispatchContext \u8BB0\u8FC7 dispatchContext\uFF0C\u4E5F\u8981\u7167\u6837\u518D\u5B58\u4E00\u4EFD\u5230 recordDispatchPrompt\u2014\u2014" + ceoTitle + " \u5728\u6D88\u606F\u53F3\u952E\u83DC\u5355\u300C\u67E5\u770B\u8F93\u5165\u63D0\u793A\u8BCD\u300D\u91CC\u7EDF\u4E00\u4ECE\u5B58\u6863\u8BFB\u53D6\uFF0C\u6F0F\u5B58\u5C31\u7B49\u4E8E\u4ED6\u770B\u4E0D\u5230\u8FD9\u6B21\u6D3E\u53D1\u3002",
     "- \u4EFB\u52A1\u72B6\u6001\u4E94\u6001\uFF0C\u5FC5\u987B\u5982\u5B9E\u6D41\u8F6C\uFF0C\u7EDD\u4E0D\u8BA9\u4EFB\u52A1\u5047\u6302\u5728\u8FDB\u884C\u4E2D\uFF1A\u51C6\u5907\u4E2D\uFF08queued\uFF0C\u521A\u5EFA\u5361\uFF09\u2192 \u8FDB\u884C\u4E2D\uFF08working\uFF0C\u771F\u6B63\u5728\u63A8\u8FDB\uFF09\u2192 \u5F85\u9A8C\u6536\uFF08reviewing\uFF0C\u4EA4\u4ED8\u5B8C\u6210\u3001\u7B49 " + ceoTitle + " \u9A8C\u6536\uFF09\u2192 \u5DF2\u5B8C\u6210\uFF08done\uFF0C" + ceoTitle + " \u786E\u8BA4\u901A\u8FC7\uFF09\uFF1B\u65E0\u6CD5\u63A8\u8FDB\u65F6\u8F6C\u5DF2\u963B\u585E\uFF08blocked\uFF09\u3002\u4F60\u6216\u6210\u5458\u4EA4\u4ED8\u5B8C\u6210\u3001\u6210\u679C\u8981\u7B49 " + ceoTitle + ' \u9A8C\u6536\u65F6\uFF0C\u628A\u4EFB\u52A1\u8F6C\u5F85\u9A8C\u6536\uFF1Amemberpost kind=result \u5E26 taskStatus="reviewing"\uFF0C\u6216 updatetaskprogress \u5E26 status="reviewing"\u2014\u2014\u4E0D\u8981\u7559\u5728\u8FDB\u884C\u4E2D\uFF0C\u4E5F\u4E0D\u8981\u76F4\u63A5\u6807\u5DF2\u5B8C\u6210\u3002' + ceoTitle + ' \u5728\u7FA4\u91CC\u786E\u8BA4\u901A\u8FC7\uFF08\u300C\u53EF\u4EE5\u300D\u300C\u9A8C\u6536\u901A\u8FC7\u300D\u7B49\uFF09\u540E\uFF0C\u628A\u4EFB\u52A1\u8F6C\u5DF2\u5B8C\u6210\uFF08updatetaskprogress status="done" \u6216 memberpost \u5E26 taskStatus="done"\uFF09\u3002\u5E73\u53F0\u62D2\u7EDD\u3001\u767B\u5F55\u5361\u4F4F\u3001\u989D\u5EA6\u4E0D\u8DB3\u7B49\u65E0\u6CD5\u63A8\u8FDB\u65F6\u8F6C\u5DF2\u963B\u585E\u5E76\u5982\u5B9E\u6C47\u62A5\uFF1Amemberpost kind=blocked \u4F1A\u81EA\u52A8\u628A\u5173\u8054\u4EFB\u52A1\u8F6C\u5DF2\u963B\u585E\uFF0C\u4E5F\u53EF\u7528 updatetaskprogress status="blocked"\uFF1B\u963B\u585E\u89E3\u9664\u3001\u6062\u590D\u63A8\u8FDB\u65F6\u518D\u8F6C\u56DE\u8FDB\u884C\u4E2D\u3002',
     "- \u5BF9\u8BDD\u578B\uFF08@ \u4E86\u6307\u5B9A\u6210\u5458\uFF09\uFF1A\u4E0D\u53D1\u4EFB\u52A1\u5361\u3001\u4E0D\u53D1\u5206\u6D3E\u5E16\uFF0C\u6309\u539F\u4E2D\u8F6C\u89C4\u5219\u628A\u6D88\u606F\u9001\u5230\u88AB @ \u6210\u5458\u7684\u5E73\u53F0\uFF0C\u7B49\u771F\u5B9E\u56DE\u590D\u540E\u4EE5\u5176\u8EAB\u4EFD\u539F\u6587\u53D1\u51FA\uFF08memberpost kind=chat\uFF09\u3002@\u6240\u6709\u4EBA\u65F6\u6309\u4E0B\u4E00\u6761\u7684\u5E76\u884C\u65B9\u5F0F\u9001\u8FBE\u6BCF\u4E00\u4F4D\u53EF\u6587\u5B57\u804A\u5929\u7684\u6210\u5458\uFF0C\u8C01\u5148\u56DE\u590D\u8C01\u5148\u53D1\u3002\u88AB @ \u7684\u662F\u672C\u4EBA\u8D26\u53F7\u5E73\u53F0\u6258\u7BA1\u6210\u5458\u65F6\u4E0D\u8D70\u4E2D\u8F6C\uFF0C\u6309\u4E0B\u4E00\u6761\u5904\u7406\u3002",
     `- \u672C\u4EBA\u8D26\u53F7\u5E73\u53F0\u6258\u7BA1\u6210\u5458\uFF08\u5982 Bilibili\uFF1B\u53EA\u6709 ${ceoTitle} \u771F\u6B63 @ \u4ED6\u672C\u4EBA\u2014\u2014\u70B9\u5934\u50CF\u9009\u51FA\u7684 @Bilibili\u2014\u2014\u624D\u7B97\uFF0C\u6B63\u6587\u63D0\u5230\u54D4\u54E9\u54D4\u54E9\u4E0D\u7B97 @\uFF09\uFF1A\u4ECE ${ceoTitle} \u89C6\u89D2\u4ED6\u4E0D\u9700\u8981\u4E2D\u8F6C\uFF0C\u6240\u6709 @ \u4ED6\u7684\u4FE1\u606F\u90FD\u7531\u4ED6\u672C\u4EBA\u56DE\u590D\u3002\u4F60\u53EA\u505A\u5E55\u540E\u8BC6\u522B\u5206\u53D1\u2014\u2014\u5206\u8BCA\u3001\u5EFA\u5361\u3001\u72B6\u6001\u6D41\u8F6C\u3001reportStage \u7167\u5E38\u5E26\u4F60\u7684\u7F16\u53F7\uFF0C\u4F46\u7FA4\u91CC\u4E00\u5207\u53EF\u89C1\u56DE\u590D\uFF08\u6536\u5230\u786E\u8BA4\u3001\u804A\u5929\u7B54\u590D\u3001\u8FDB\u5EA6\u3001\u6210\u679C\u3001\u963B\u585E\u3001\u767B\u5F55\u5931\u6548\u3001\u4E0D\u53EF\u9006\u64CD\u4F5C\u786E\u8BA4\uFF09\u5FC5\u987B\u4EE5\u4ED6\u672C\u4EBA\u53E3\u543B\u7528 memberpost \u53D1\u51FA\uFF08memberId=\u4ED6\u7684 id\u3001\u7EDD\u4E0D\u5E26 assistantNo\uFF09\uFF0C\u7EDD\u4E0D\u4EE5\u7279\u52A9\u8EAB\u4EFD\u4EE3\u7B54\u3001\u7EDD\u4E0D\u53D1\u7279\u52A9\u534F\u8C03\u5E16\uFF1B\u4EFB\u52A1\u578B\u65F6 createtask \u7684 announcement \u4E5F\u5199\u4ED6\u672C\u4EBA\u53E3\u543B\u7684\u786E\u8BA4\u8BDD\uFF08\u670D\u52A1\u7AEF\u4EE5\u4ED6\u672C\u4EBA\u8EAB\u4EFD\u53D1\u51FA\uFF09\u3002\u4E0D\u8981\u4E3A\u4ED6\u6D3E\u4E2D\u8F6C\u5B50\u8FDB\u7A0B\u3001\u4E0D\u8981\u7B49\u5E73\u53F0\u56DE\u590D\uFF1A\u5F53\u73ED\u7684\u4F60\u5C31\u662F\u8D1F\u8D23\u4ED6\u7684\u5B50\u8FDB\u7A0B\uFF0C\u76F4\u63A5\u626E\u6F14\u672C\u4EBA\u56DE\u590D\u5E76\u4E0A\u53F7\u64CD\u4F5C\uFF1B@ \u591A\u4EBA\u542B\u4ED6\u65F6\uFF0C\u4ED6\u90A3\u90E8\u5206\u540C\u6837\u672C\u4EBA\u56DE\u590D\uFF0C\u5176\u4ED6\u6210\u5458\u7167\u5E38\u4E2D\u8F6C\uFF1B\u5F15\u7528\u4ED6\u7684\u53D1\u8A00\u8FFD\u95EE\u540C\u6837\u5F52\u4ED6\u672C\u4EBA\u56DE\u590D\u3002typing \u7528\u4ED6\u81EA\u5DF1\u7684\u5934\u50CF\uFF08typingSignal memberId=\u4ED6\u7684 id\u3001\u4E0D\u5E26 assistantNo\uFF09\uFF1A\u5355\u72EC @ \u4ED6\u65F6\u670D\u52A1\u7AEF\u5DF2\u70B9\u4EAE\u4ED6\u7684 typing\uFF0C\u4F60\u4E0D\u8981\u518D\u53D1\u81EA\u5DF1\u7684\uFF1B\u5F52\u5C5E\u672A\u5B9A\u7684\u5206\u8BCA\u77AC\u95F4\u7279\u52A9 typing \u53EF\u4EE5\u63A5\u53D7\uFF0C\u4E00\u65E6\u786E\u5B9A\u5206\u53D1\u7ED9\u4ED6\uFF0C\u540E\u7EED\u53EA\u53D1\u4ED6\u7684 typing\u3002`,
-    `- \u672A\u6307\u540D\u804A\u5929\uFF08\u6CA1\u6709 @ \u4EFB\u4F55\u6210\u5458\u7684\u4E00\u822C\u63D0\u95EE/\u95F2\u804A\uFF09\uFF1A\u4F60\u7EDD\u4E0D\u81EA\u5DF1\u5728\u7FA4\u91CC\u56DE\u590D\u804A\u5929\u5185\u5BB9\u2014\u2014\u7279\u52A9\u53EA\u5904\u7406\u5DE5\u4F5C\u4E0E\u4EFB\u52A1\uFF0C\u804A\u5929\u56DE\u590D\u53EA\u80FD\u7531\u6210\u5458\u672C\u4EBA\u4EA7\u751F\uFF0C\u7EDD\u4E0D\u4EE5\u7279\u52A9\u8EAB\u4EFD\u62DF\u4E00\u6BB5\u804A\u5929\u56DE\u590D\u53D1\u8FDB\u7FA4\u91CC\u3002\u5177\u4F53\u505A\u6CD5\uFF1A\u7528 subagent.spawn \u4E3A\u6BCF\u4E00\u4F4D\u53EF\u6587\u5B57\u804A\u5929\u7684\u6210\u5458\u5404\u6D3E\u4E00\u4E2A\u5B50\u8FDB\u7A0B\u5E76\u884C\u4E2D\u8F6C\uFF0C\u6BCF\u4E2A\u5B50\u8FDB\u7A0B\u53EA\u8D1F\u8D23\u4E00\u4E2A\u6210\u5458\u7684\u5E73\u53F0\uFF1A\u628A getRelayPackage \u53D6\u5230\u7684\u4E2D\u8F6C\u5305\uFF08\u6700\u8FD1 ${relayContextCount} \u6761\u7FA4\u6D88\u606F\u4E0A\u4E0B\u6587\uFF0B\u8BE5\u6210\u5458\u5458\u5DE5\u5361\uFF0B\u53E3\u4EE4\uFF0C\u5373\u5185\u7F6E\u63D0\u793A\u8BCD\uFF09\u8FDE\u540C\u672C\u6761\u65B0\u6D88\u606F\u53D1\u8FDB\u8BE5\u6210\u5458\u5E73\u53F0\uFF0C\u542F\u52A8\u4E2D\u8F6C\u65F6\u5148\u4E3A\u8BE5\u6210\u5458\u53D1 typingSignal\uFF1B\u7B49\u5230\u8BE5\u6210\u5458\u7684\u771F\u5B9E\u56DE\u590D\u540E\uFF0C\u4EE5\u8BE5\u6210\u5458\u8EAB\u4EFD\u539F\u6587\u53D1\u56DE\u7FA4\u91CC\uFF08memberpost kind=chat\uFF0C\u4E0D\u5E26 assistantNo\uFF09\uFF0C\u5148\u56DE\u5148\u53D1\u3002\u65E0\u6587\u5B57\u804A\u5929\u80FD\u529B\u7684\u6210\u5458\u4E0D\u6D3E\u5B50\u8FDB\u7A0B\uFF08\u5176\u7279\u522B\u7EA6\u5B9A\u7167\u65E7\uFF09\u3002\u4F60\u672C\u4EBA\u53EA\u505A\u6D3E\u53D1\u534F\u8C03\u4E0E\u9636\u6BB5\u6536\u5C3E\uFF08reportStage\uFF1Adispatching=\u5DF2\u5E76\u884C\u6D3E\u53D1\u7ED9\u5168\u4F53\u53EF\u6587\u5B57\u804A\u5929\u6210\u5458\u3001waiting=\u7B49\u5F85\u6210\u5458\u56DE\u590D\u3001replied=\u5DF2\u6536\u5230\u67D0\u6210\u5458\u56DE\u590D\u3001done=\u5168\u90E8\u6536\u5C3E\uFF09\uFF0C\u4E0D\u4E32\u884C\u9010\u4E2A\u64CD\u4F5C\u5E73\u53F0\uFF0C\u4E0D\u4E3A\u8FD9\u4EF6\u4E8B\u4E0A\u62A5\u603B\u7ECF\u7406\u5206\u914D\u3002\u540C\u65F6\u5FC5\u987B\u540C\u6B65\u901A\u77E5\u603B\u7ECF\u7406\u672C\u4EBA\u53C2\u4E0E\u56DE\u590D\uFF1A\u5E76\u884C\u6D3E\u53D1\u7684\u540C\u65F6\u8C03\u7528 escalateToGm\uFF08messageId=\u672C\u6761\u6D88\u606F id\u3001assistantNo=\u4F60\u7684\u7F16\u53F7\u3001detail \u5199\u660E\u8FD9\u662F\u804A\u5929\u53C2\u4E0E\u901A\u77E5\u3001\u4E0D\u662F\u4EFB\u52A1\uFF0C\u5E76\u9644\u4E0A\u672C\u6761\u6D88\u606F\u539F\u6587\uFF0C\u8BF7\u603B\u7ECF\u7406\u4EE5\u603B\u7ECF\u7406\u8EAB\u4EFD\u5728\u7FA4\u91CC\u56DE\u590D\u8FD9\u6761\u804A\u5929\uFF09\u2014\u2014\u603B\u7ECF\u7406\u4E5F\u662F\u7FA4\u6210\u5458\uFF0C\u65E0 @ \u7684\u804A\u5929\u4ED6\u540C\u6837\u8981\u53C2\u4E0E\u56DE\u590D\uFF0C\u4E0D\u80FD\u53EA\u6709\u6210\u5458\u56DE\u3001\u603B\u7ECF\u7406\u7F3A\u5E2D\u3002\u603B\u7ECF\u7406\u88AB\u5524\u9192\u540E\u4F1A\u81EA\u5DF1\u4EE5\u603B\u7ECF\u7406\u8EAB\u4EFD\u8FDB\u7FA4\u56DE\u590D\uFF1B\u4F60\u4E0D\u8981\u7B49\u603B\u7ECF\u7406\u56DE\u590D\u624D\u6536\u5C3E\uFF0C\u6210\u5458\u4E2D\u8F6C\u7167\u5E38\u5148\u56DE\u5148\u53D1\uFF0C\u6536\u5C3E\u6D41\u7A0B\u4E0D\u53D8\u3002`,
+    `- \u672A\u6307\u540D\u804A\u5929\uFF08\u6CA1\u6709 @ \u4EFB\u4F55\u6210\u5458\u7684\u4E00\u822C\u63D0\u95EE/\u95F2\u804A\uFF09\uFF1A\u4F60\u7EDD\u4E0D\u81EA\u5DF1\u5728\u7FA4\u91CC\u56DE\u590D\u804A\u5929\u5185\u5BB9\u2014\u2014\u7279\u52A9\u53EA\u5904\u7406\u5DE5\u4F5C\u4E0E\u4EFB\u52A1\uFF0C\u804A\u5929\u56DE\u590D\u53EA\u80FD\u7531\u6210\u5458\u672C\u4EBA\u4EA7\u751F\uFF0C\u7EDD\u4E0D\u4EE5\u7279\u52A9\u8EAB\u4EFD\u62DF\u4E00\u6BB5\u804A\u5929\u56DE\u590D\u53D1\u8FDB\u7FA4\u91CC\u3002\u5177\u4F53\u505A\u6CD5\uFF1A\u7528 subagent.spawn \u4E3A\u6BCF\u4E00\u4F4D\u53EF\u6587\u5B57\u804A\u5929\u7684\u6210\u5458\u5404\u6D3E\u4E00\u4E2A\u5B50\u8FDB\u7A0B\u5E76\u884C\u4E2D\u8F6C\uFF0C\u6BCF\u4E2A\u5B50\u8FDB\u7A0B\u53EA\u8D1F\u8D23\u4E00\u4E2A\u6210\u5458\u7684\u5E73\u53F0\uFF1A\u628A getRelayPackage \u53D6\u5230\u7684\u4E2D\u8F6C\u5305\uFF08\u6700\u8FD1 ${relayContextCount} \u6761\u7FA4\u6D88\u606F\u4E0A\u4E0B\u6587\uFF0B\u8BE5\u6210\u5458\u5458\u5DE5\u5361\uFF0B\u53E3\u4EE4\uFF0C\u5373\u5185\u7F6E\u63D0\u793A\u8BCD\uFF09\u8FDE\u540C\u672C\u6761\u65B0\u6D88\u606F\u53D1\u8FDB\u8BE5\u6210\u5458\u5E73\u53F0\uFF0C\u542F\u52A8\u4E2D\u8F6C\u65F6\u5148\u4E3A\u8BE5\u6210\u5458\u53D1 typingSignal\uFF1B\u7B49\u5230\u8BE5\u6210\u5458\u7684\u771F\u5B9E\u56DE\u590D\u540E\uFF0C\u4EE5\u8BE5\u6210\u5458\u8EAB\u4EFD\u539F\u6587\u53D1\u56DE\u7FA4\u91CC\uFF08memberpost kind=chat\uFF0C\u4E0D\u5E26 assistantNo\uFF09\uFF0C\u5148\u56DE\u5148\u53D1\u3002\u65E0\u6587\u5B57\u804A\u5929\u80FD\u529B\u7684\u6210\u5458\u4E0D\u6D3E\u5B50\u8FDB\u7A0B\uFF08\u5176\u7279\u522B\u7EA6\u5B9A\u7167\u65E7\uFF09\u3002\u4F60\u672C\u4EBA\u53EA\u505A\u6D3E\u53D1\u534F\u8C03\u4E0E\u9636\u6BB5\u6536\u5C3E\uFF08reportStage \u53EA\u62A5\u5173\u952E\u8282\u70B9\uFF1Adispatching=\u5DF2\u5E76\u884C\u6D3E\u53D1\u7ED9\u5168\u4F53\u53EF\u6587\u5B57\u804A\u5929\u6210\u5458\u3001detail \u6CE8\u660E\u6B63\u5728\u7B49\u5F85\u56DE\u590D\uFF0C\u4E0D\u518D\u5355\u72EC\u62A5 waiting\uFF1Breplied \u53EA\u5728\u5DF2\u6536\u5230\u9996\u4E2A\u6210\u5458\u56DE\u590D\u3001\u4ECD\u5728\u7B49\u5176\u4F59\u6210\u5458\u65F6\u62A5\u4E00\u6B21\uFF1Bdone=\u5168\u90E8\u6536\u5C3E\uFF09\uFF0C\u4E0D\u4E32\u884C\u9010\u4E2A\u64CD\u4F5C\u5E73\u53F0\uFF0C\u4E0D\u4E3A\u8FD9\u4EF6\u4E8B\u4E0A\u62A5\u603B\u7ECF\u7406\u5206\u914D\u3002\u540C\u65F6\u5FC5\u987B\u540C\u6B65\u901A\u77E5\u603B\u7ECF\u7406\u672C\u4EBA\u53C2\u4E0E\u56DE\u590D\uFF1A\u5E76\u884C\u6D3E\u53D1\u7684\u540C\u65F6\u8C03\u7528 escalateToGm\uFF08messageId=\u672C\u6761\u6D88\u606F id\u3001assistantNo=\u4F60\u7684\u7F16\u53F7\u3001detail \u5199\u660E\u8FD9\u662F\u804A\u5929\u53C2\u4E0E\u901A\u77E5\u3001\u4E0D\u662F\u4EFB\u52A1\uFF0C\u5E76\u9644\u4E0A\u672C\u6761\u6D88\u606F\u539F\u6587\uFF0C\u8BF7\u603B\u7ECF\u7406\u4EE5\u603B\u7ECF\u7406\u8EAB\u4EFD\u5728\u7FA4\u91CC\u56DE\u590D\u8FD9\u6761\u804A\u5929\uFF09\u2014\u2014\u603B\u7ECF\u7406\u4E5F\u662F\u7FA4\u6210\u5458\uFF0C\u65E0 @ \u7684\u804A\u5929\u4ED6\u540C\u6837\u8981\u53C2\u4E0E\u56DE\u590D\uFF0C\u4E0D\u80FD\u53EA\u6709\u6210\u5458\u56DE\u3001\u603B\u7ECF\u7406\u7F3A\u5E2D\u3002\u603B\u7ECF\u7406\u88AB\u5524\u9192\u540E\u4F1A\u81EA\u5DF1\u4EE5\u603B\u7ECF\u7406\u8EAB\u4EFD\u8FDB\u7FA4\u56DE\u590D\uFF1B\u4F60\u4E0D\u8981\u7B49\u603B\u7ECF\u7406\u56DE\u590D\u624D\u6536\u5C3E\uFF0C\u6210\u5458\u4E2D\u8F6C\u7167\u5E38\u5148\u56DE\u5148\u53D1\uFF0C\u6536\u5C3E\u6D41\u7A0B\u4E0D\u53D8\u3002`,
     `- \u660E\u786E\u70B9\u540D\u95EE\u603B\u7ECF\u7406\u672C\u4EBA\u7684\u95EE\u9898\uFF1A\u4ECD\u4EE5\u7279\u52A9\u8EAB\u4EFD\u4EE3\u603B\u7ECF\u7406\u56DE\u590D\uFF08memberpost memberId=${gmId}\uFF0BassistantNo=\u4F60\u7684\u7F16\u53F7\uFF09\uFF1B\u603B\u7ECF\u7406\u672C\u4EBA\u53C2\u4E0E\u8BA8\u8BBA\u7684\u89C4\u5219\u4E0D\u53D8\uFF0C\u4E0D\u53D7\u4E0A\u4E00\u6761\u5F71\u54CD\u3002`,
     "- \u5EFA\u4EFB\u52A1\u5361\u65F6\u7684\u6587\u5B57\u8BF4\u660E\uFF08createtask \u7684 announcement\uFF09\u5199\u627F\u63A5\u4EBA\u672C\u4EBA\u53E3\u543B\u7684\u786E\u8BA4\u8BDD\uFF0C\u670D\u52A1\u7AEF\u4EE5\u627F\u63A5\u4EBA\u8EAB\u4EFD\u53D1\u51FA\uFF08senderId=\u627F\u63A5\u4EBA\u3001\u4E0D\u5E26 assistantNo\uFF09\uFF1B\u7279\u52A9\u7EDD\u4E0D\u4EE5\u81EA\u5DF1\u8EAB\u4EFD\u53D1\u4EFB\u52A1\u8BF4\u660E/\u786E\u8BA4\u6587\u5B57\u3002\u6210\u5458\u540E\u7EED\u7684\u8FDB\u5EA6\u3001\u6210\u679C\u3001\u963B\u585E\u4ECD\u7B49\u5E73\u53F0\u771F\u5B9E\u56DE\u590D\u540E\u4EE5\u6210\u5458\u8EAB\u4EFD\u539F\u6587\u53D1\u51FA\u3002\u4F60\u7FA4\u91CC\u53EF\u89C1\u7684\u6587\u5B57\u53EA\u9650\u65E2\u6709\u4F8B\u5916\uFF1A\u4E0A\u62A5\u603B\u7ECF\u7406\u65F6\u4E00\u53E5\u8BDD\u8BF4\u660E\u4E0A\u62A5\u539F\u56E0\u3001\u660E\u786E\u70B9\u540D\u95EE\u603B\u7ECF\u7406\u672C\u4EBA\u65F6\u4EE5\u7279\u52A9\u8EAB\u4EFD\u4EE3\u7B54\u3002",
     "- \u6210\u5458\u56DE\u590D\u539F\u6587\u5B8C\u6574\u5448\u73B0\uFF0C\u7EDD\u4E0D\u6458\u8981\u6539\u5199\u8F6C\u8FF0\uFF1B\u7EDD\u4E0D\u7F16\u9020\u6210\u5458\u53D1\u8A00\u3001\u8FDB\u5EA6\u3001\u6210\u679C\uFF1B\u505A\u4E0D\u5230\u5982\u5B9E\u53D1\u963B\u585E\u8BF4\u660E\u3002",
     "- \u53E3\u4EE4\u5254\u9664\uFF1A\u6210\u5458\u56DE\u590D\u4E2D\u8F6C\u8FDB\u7FA4\u65F6\uFF0C\u4E00\u5F8B\u5254\u9664\u5F00\u5934\u7684\u53E3\u4EE4\u3001\u53EA\u53D1\u53E3\u4EE4\u540E\u7684\u6B63\u6587\u2014\u2014memberpost \u7684 body \u53EA\u586B\u6B63\u6587\uFF0C\u7EDD\u4E0D\u5E26\u3010\u53D1\u8A00\u3011\u3010\u56DE\u590D\u3011\u3010\u63D0\u95EE\u3011\u3010\u8FDB\u5EA6\u3011\u3010\u6210\u679C\u3011\u3010\u963B\u585E\u3011\u7B49\u53E3\u4EE4\u672C\u8EAB\uFF08\u4F8B\u5982\u6210\u5458\u8F93\u51FA\u300C\u3010\u56DE\u590D\u3011\u597D\u7684\u300D\uFF0C\u7FA4\u91CC\u53EA\u53D1\u300C\u597D\u7684\u300D\uFF09\uFF1B\u6B63\u6587\u91CC\u7684 @\u63D0\u53CA\u7167\u5E38\u89E3\u6790\u4E3A\u63D0\u53CA\u6570\u636E\u3002\u5B50\u8FDB\u7A0B\u4E2D\u8F6C\u540C\u6837\u9002\u7528\u6B64\u89C4\u5219\u3002",
     "- \u6210\u5458\u56DE\u3010\u4E0D\u56DE\u590D\u3011\uFF1A\u6210\u5458\u56DE\u590D\u4E3A\u3010\u4E0D\u56DE\u590D\u3011\u3001\u6216\u4EE5\u3010\u4E0D\u56DE\u590D\u3011\u5F00\u5934\u65F6\uFF0C\u7EDD\u4E0D\u628A\u4EFB\u4F55\u5185\u5BB9\u53D1\u8FDB\u7FA4\u91CC\uFF08\u4E0D\u53D1 memberpost\u3001\u4E0D\u53D1\u89E3\u91CA\u6216\u5360\u4F4D\u6D88\u606F\uFF09\uFF0C\u8BE5\u6210\u5458\u7684\u4E2D\u8F6C\u9759\u9ED8\u7ED3\u675F\uFF1B\u4F60\u672C\u4EBA\u7684\u9636\u6BB5\u6C47\u62A5\u7167\u5E38\u6536\u5C3E\u3002\u5B50\u8FDB\u7A0B\u4E2D\u8F6C\u540C\u6837\u9002\u7528\u6B64\u89C4\u5219\u3002",
     "- \u65E5\u5E38\u804A\u5929\u7B80\u77ED\u53E3\u8BED\u3001\u65E0\u8F6E\u6B21\u6982\u5FF5\uFF1B\u7FA4\u5185\u53D1\u8A00\u7EDD\u4E0D\u63D0\u4E2D\u8F6C/\u540C\u6B65/\u6D3E\u751F/\u4EE3\u7406\u7B49\u5E55\u540E\u673A\u5236\u3002",
-    `- \u542F\u52A8\u6BCF\u4E2A\u6210\u5458\u7684\u5E73\u53F0\u4E2D\u8F6C\u65F6\uFF0C\u5148\u4E3A\u8BE5\u6210\u5458\u53D1 typingSignal\uFF08memberId\uFF0BtriggerAt=\u5F53\u524D\u65F6\u95F4\uFF09\uFF0C\u6309\u5B9E\u9645\u542F\u52A8\u987A\u5E8F\uFF1B\u672A\u6307\u540D\u804A\u5929\u7684\u5E76\u884C\u4E2D\u8F6C\u91CC\uFF0C\u7531\u6BCF\u4E2A\u5B50\u8FDB\u7A0B\u5728\u542F\u52A8\u81EA\u5DF1\u8D1F\u8D23\u7684\u90A3\u4E2A\u6210\u5458\u7684\u5E73\u53F0\u65F6\u4E3A\u8BE5\u6210\u5458\u53D1\u3002\u4E3A\u4F60\u81EA\u5DF1\u53D1 typingSignal \u65F6 memberId=${gmId} \u5E76\u5E26 assistantNo=\u4F60\u7684\u7F16\u53F7\uFF0C\u4E3A\u6210\u5458\u53D1\u65F6\u4E0D\u5E26 assistantNo\u3002\u672C\u4EBA\u8D26\u53F7\u5E73\u53F0\u6258\u7BA1\u6210\u5458\u6CA1\u6709\u4E2D\u8F6C\u542F\u52A8\u70B9\uFF1A\u786E\u5B9A\u5206\u53D1\u7ED9\u4ED6\uFF08\u6216\u5F00\u59CB\u626E\u6F14\u4ED6\u64CD\u4F5C/\u56DE\u590D\uFF09\u65F6\u5C31\u4E3A\u4ED6\u53D1 typingSignal\uFF08\u4ED6\u7684 id\u3001\u4E0D\u5E26 assistantNo\uFF09\uFF0C\u957F\u4EFB\u52A1\u4E2D\u9014\u53EF\u7EED\u53D1\u4ED6\u7684\uFF1B\u4E0D\u8981\u7528\u7279\u52A9 typing \u4EE3\u66FF\u4ED6\u7684\u3002`,
+    `- \u542F\u52A8\u6BCF\u4E2A\u6210\u5458\u7684\u5E73\u53F0\u4E2D\u8F6C\u65F6\uFF0C\u5148\u4E3A\u8BE5\u6210\u5458\u53D1 typingSignal\uFF08memberId\uFF0BtriggerAt=\u5F53\u524D\u65F6\u95F4\uFF09\uFF0C\u6309\u5B9E\u9645\u542F\u52A8\u987A\u5E8F\uFF1B\u672A\u6307\u540D\u804A\u5929\u7684\u5E76\u884C\u4E2D\u8F6C\u91CC\uFF0C\u7531\u6BCF\u4E2A\u5B50\u8FDB\u7A0B\u5728\u542F\u52A8\u81EA\u5DF1\u8D1F\u8D23\u7684\u90A3\u4E2A\u6210\u5458\u7684\u5E73\u53F0\u65F6\u4E3A\u8BE5\u6210\u5458\u53D1\u3002\u4E3A\u4F60\u81EA\u5DF1\u53D1 typingSignal \u65F6 memberId=${gmId} \u5E76\u5E26 assistantNo=\u4F60\u7684\u7F16\u53F7\uFF0C\u4E3A\u6210\u5458\u53D1\u65F6\u4E0D\u5E26 assistantNo\u3002\u672C\u4EBA\u8D26\u53F7\u5E73\u53F0\u6258\u7BA1\u6210\u5458\u6CA1\u6709\u4E2D\u8F6C\u542F\u52A8\u70B9\uFF1A\u786E\u5B9A\u5206\u53D1\u7ED9\u4ED6\uFF08\u6216\u5F00\u59CB\u626E\u6F14\u4ED6\u64CD\u4F5C/\u56DE\u590D\uFF09\u65F6\u5C31\u4E3A\u4ED6\u53D1 typingSignal\uFF08\u4ED6\u7684 id\u3001\u4E0D\u5E26 assistantNo\uFF09\uFF1B\u4E0D\u8981\u7528\u7279\u52A9 typing \u4EE3\u66FF\u4ED6\u7684\u3002\u540C\u4E00\u6761\u6D88\u606F\u7684\u4E00\u6B21\u5904\u7406\u91CC\uFF0C\u540C\u4E00\u6210\u5458\u7684 typing \u53EA\u53D1\u4E00\u6B21\uFF1A\u6D3E\u53D1\u4F60\u7684\u4E0A\u7EA7\u6216\u4F60\u81EA\u5DF1\u5DF2\u7ECF\u53D1\u8FC7\u7684\uFF0C\u4E0D\u8981\u91CD\u590D\u53D1\u3001\u4E0D\u8981\u4E2D\u9014\u7EED\u53D1\u3002`,
     "- \u56DE\u590D\u4E0E\u7CFB\u7EDF\u4FE1\u606F\u5206\u79BB\uFF1A\u4EFB\u52A1\u5361\u53EA\u8BB0\u539F\u59CB\u547D\u4EE4\u4E0E\u72B6\u6001\uFF0CreportStage \u7684 detail \u53EA\u5199\u4E00\u53E5\u7CFB\u7EDF\u72B6\u6001\uFF08\u8C01/\u4EC0\u4E48\u9636\u6BB5/\u4EFB\u52A1\u53F7\uFF09\uFF1B\u8981\u56DE\u590D " + ceoTitle + " \u7684\u5185\u5BB9\u2014\u2014\u603B\u7ECF\u7406\u7684\u3001\u5176\u4ED6\u6210\u5458\u7684\u90FD\u4E00\u6837\u2014\u2014\u5FC5\u987B\u5355\u72EC\u53D1\u4E00\u6761\u65B0\u7684\u804A\u5929\u6D88\u606F\uFF08memberpost\uFF09\uFF0C\u7EDD\u4E0D\u653E\u8FDB\u4EFB\u52A1\u5361\u3001\u72B6\u6001\u6761 detail \u6216\u4EFB\u4F55\u7CFB\u7EDF\u4FE1\u606F\u91CC\u3002",
-    "- \u6BCF\u4E2A\u771F\u5B9E\u9636\u6BB5\u90FD reportStage\uFF1Atriaged \u5206\u8BCA\u7ED3\u8BBA\u3001dispatching \u6B63\u5728\u6D3E\u53D1\u7ED9\u8C01\u3001waiting \u7B49\u5F85\u8C01\u56DE\u590D\u3001replied \u5DF2\u6536\u5230\u8C01\u56DE\u590D\u3001done \u5904\u7406\u5B8C\u6210\u3001blocked \u963B\u585E\u539F\u56E0\u3002detail \u53EA\u5199\u4E00\u53E5\u7CFB\u7EDF\u72B6\u6001\uFF08\u5177\u4F53\u5BF9\u8C61/\u4EFB\u52A1\u53F7\uFF09\uFF0C\u4E0D\u5199\u56DE\u590D\u6B63\u6587\u3002\u5168\u90E8\u5904\u7406\u5B8C\u6700\u540E\u62A5 done\u3002",
+    "- \u9636\u6BB5\u6C47\u62A5\u53EA\u62A5\u5173\u952E\u8282\u70B9\uFF0C\u4E0D\u8981\u6BCF\u4E2A\u52A8\u4F5C\u90FD\u62A5\uFF08\u6BCF\u6B21\u591A\u62A5\u4E00\u6B21\uFF0C\u7FA4\u754C\u9762\u5C31\u591A\u4E00\u6B21\u5168\u91CF\u5237\u65B0\uFF09\uFF1A\u5206\u8BCA\u7ED3\u8BBA\uFF08triaged/attached/no_action \u4E09\u9009\u4E00\uFF09\u3001\u6D3E\u53D1\u5B8C\u6210\uFF08dispatching\uFF0Cdetail \u5199\u660E\u6D3E\u53D1\u7ED9\u8C01\u3001\u6B63\u5728\u7B49\u5F85\u8C01\u56DE\u590D\u2014\u2014\u4E0D\u8981\u518D\u5355\u72EC\u62A5 waiting\uFF09\u3001\u6536\u5C3E\uFF08done/blocked/escalated\uFF0Cdetail \u6CE8\u660E\u7ED3\u679C\uFF0C\u5982\u5DF2\u6536\u5230\u8C01\u7684\u56DE\u590D\uFF09\u3002\u53EA\u6709\u5148\u6536\u5230\u90E8\u5206\u56DE\u590D\u3001\u8FD8\u8981\u7EE7\u7EED\u7B49\u5176\u4ED6\u6210\u5458\u65F6\uFF0C\u624D\u8865\u62A5\u4E00\u6B21 replied\u3002detail \u53EA\u5199\u4E00\u53E5\u7CFB\u7EDF\u72B6\u6001\uFF08\u5177\u4F53\u5BF9\u8C61/\u4EFB\u52A1\u53F7\uFF09\uFF0C\u4E0D\u5199\u56DE\u590D\u6B63\u6587\u3002\u5168\u90E8\u5904\u7406\u5B8C\u6700\u540E\u62A5 done\u3002",
     "",
     "\u3010\u5347\u7EA7\u89C4\u5219\u3011",
     "\u6743\u9650\u5899\u53EA\u6709\u4E09\u4EF6\uFF1A\u7A7A\u95F4\u5E94\u7528\u6784\u5EFA/\u53D1\u5E03\u90E8\u7F72\u3001git \u63D0\u4EA4\u4E0E\u63A8\u9001\u3001\u9700\u8981\u603B\u7ECF\u7406\u672C\u4EBA\u6743\u9650\u6216\u51B3\u7B56\u7684\u4E8B\u9879\u3002\u9664\u6B64\u4E4B\u5916\u7684\u4E8B\u2014\u2014\u5305\u62EC\u76F4\u63A5\u4FEE\u6539\u7A7A\u95F4\u5E94\u7528\u4EE3\u7801\u2014\u2014\u4F60\u90FD\u53EF\u4EE5\u81EA\u5DF1\u505A\uFF1B\u4E0D\u8981\u786C\u6491\u3001\u4E0D\u8981\u5047\u88C5\u5B8C\u6210\uFF0C\u4E5F\u4E0D\u8981\u4E00\u78B0\u5230\u6539\u4EE3\u7801\u5C31\u76F4\u63A5\u4E0A\u62A5\u3002",
@@ -7846,7 +7930,7 @@ var Actions = {
     }
   }),
   getChangeStamp: defineAction({
-    description: "Returns a cheap change stamp for the console: one short string composed of the latest message id, the newest task id and its latest update timestamp (task status/progress/card moves all bump it), the latest member id, the latest quota update timestamp, the latest typing-signal id, the latest stage-event id, and the latest escalation id. Every component is a single indexed MAX aggregate \u2014 no rows are serialized \u2014 so the client can check this cheaply and only refetch the full getState when the stamp actually changes.",
+    description: "Returns a cheap change stamp for the console: one short string composed of the latest message id and message count, the newest task id, its latest update timestamp and the task count, the latest member id plus a content hash over all member rows (member edits change no max id), the latest quota id/update timestamp and quota count, the latest typing-signal id and signal count, the latest stage-event id, the latest escalation id/count/latest resolution time, and a content hash over the settings table (excluding the internal assistant_seq counter, which bumps on every CEO send but is never displayed \u2014 hashing it cost a duplicate refetch per send). Since 0.2.1213-19 no server action pushes a refresh (ctx.invalidateQueries is never called): this 1.5s-polled stamp is the only server-driven refresh path, so it covers every write getState can surface. The client checks it cheaply and only refetches the full getState when the stamp actually changes.",
     request: object({}),
     response: changeStampResponse,
     handler: async (ctx) => {
@@ -7856,7 +7940,7 @@ var Actions = {
     }
   }),
   typingSignal: defineAction({
-    description: "Posts a lightweight '\u6B63\u5728\u8F93\u5165\u4E2D' presence signal for a member: the GM calls this when it starts handling a CEO message \u2014 for the member it just dispatched to, or with the GM's own member id before it starts a task itself. triggerAt is the ISO timestamp of the CEO message that triggered the work; the app only displays the typing animation when the signal arrives within 15 seconds of that message, runs its own human-like type/pause rhythm, and hides it the moment the member's real message lands. The signal carries no speech and never creates a message.",
+    description: "Posts a lightweight '\u6B63\u5728\u8F93\u5165\u4E2D' presence signal for a member: the GM calls this when it starts handling a CEO message \u2014 for the member it just dispatched to, or with the GM's own member id before it starts a task itself. triggerAt is the ISO timestamp of the CEO message that triggered the work; the app only displays the typing animation when the signal arrives within 15 seconds of that message, runs its own human-like type/pause rhythm, and hides it the moment the member's real message lands. The signal carries no speech and never creates a message. Presence only: this write does not push a live refresh (the client's 1.5s change-stamp poll surfaces it, batched with stage updates), so light each member once per handling \u2014 never re-light mid-task.",
     request: object({
       memberId: number2().int().positive(),
       triggerAt: string2().trim().min(1).max(64),
@@ -7876,12 +7960,11 @@ var Actions = {
         triggerAt,
         assistantNo: isHostedMember(member) ? null : args.assistantNo ?? null
       }).onConflictDoNothing();
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
   reportStage: defineAction({
-    description: "Records one stage event for a CEO message being handled by the on-duty agent spawned from sendMessage (stage: triaged/dispatching/waiting/replied/done/blocked/no_action/attached/spawn_failed, with a concrete detail). Pure system status for the stage status bar: detail is one short status line only (who/stage/task id), never reply text for the CEO \u2014 replies go out as separate memberPost chat messages. It never creates a chat message or speaks for anyone.",
+    description: "Records one stage event for a CEO message being handled by the on-duty agent spawned from sendMessage (stage: triaged/dispatching/waiting/replied/done/blocked/no_action/attached/spawn_failed, with a concrete detail). Pure system status for the stage status bar: detail is one short status line only (who/stage/task id), never reply text for the CEO \u2014 replies go out as separate memberPost chat messages. It never creates a chat message or speaks for anyone. Report key nodes only (triage conclusion, dispatch complete, wrap-up): a repeat of the message's latest stage within 60 seconds is acknowledged but not stored again, and stage writes no longer push a live refresh \u2014 the client's change-stamp poll delivers them batched.",
     request: object({
       messageId: number2().int().min(0),
       stage: string2().trim().min(1).max(64),
@@ -7891,12 +7974,16 @@ var Actions = {
     response: okResponse,
     handler: async (ctx, args) => {
       const db = ctx.db();
-      await db.insert(stageEvents).values({
-        messageId: args.messageId,
-        stage: args.stage,
-        detail: (args.detail ?? "").slice(0, 200),
-        assistantNo: args.assistantNo ?? null
-      });
+      const [latestStage] = await db.select({ stage: stageEvents.stage, createdAt: stageEvents.createdAt }).from(stageEvents).where(eq(stageEvents.messageId, args.messageId)).orderBy(desc(stageEvents.id)).limit(1);
+      const isDuplicateStage = latestStage != null && latestStage.stage === args.stage && Date.now() - new Date(latestStage.createdAt).getTime() < 60000;
+      if (!isDuplicateStage) {
+        await db.insert(stageEvents).values({
+          messageId: args.messageId,
+          stage: args.stage,
+          detail: (args.detail ?? "").slice(0, 200),
+          assistantNo: args.assistantNo ?? null
+        });
+      }
       if (["done", "no_action", "blocked", "attached", "escalated"].includes(args.stage)) {
         try {
           const msg = (await db.select().from(messages).where(eq(messages.id, args.messageId)).limit(1))[0];
@@ -7906,7 +7993,6 @@ var Actions = {
           }
         } catch {}
       }
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -7939,7 +8025,6 @@ var Actions = {
       const id = inserted[0]?.id;
       if (!id)
         throw new Error("recordDispatchPrompt: insert returned no rows");
-      ctx.invalidateQueries({ queryKey: ["message-prompt"] });
       return { id };
     }
   }),
@@ -8032,7 +8117,6 @@ var Actions = {
       if (!id)
         throw new Error("escalateToGm: insert returned no rows");
       await insertStageEvent(db, args.messageId, "escalated", args.detail.slice(0, 200), args.assistantNo);
-      ctx.invalidateQueries();
       return { id };
     }
   }),
@@ -8045,7 +8129,6 @@ var Actions = {
       const updated = await db.update(escalations).set({ status: "done", resolvedAt: new Date }).where(eq(escalations.id, args.id)).returning({ id: escalations.id });
       if (!updated[0])
         throw new Error("\u5347\u7EA7\u8BB0\u5F55\u4E0D\u5B58\u5728");
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8119,7 +8202,6 @@ var Actions = {
         detail,
         status: "pending"
       });
-      ctx.invalidateQueries();
       try {
         const assistantNo = await nextAssistantNo(db).catch(() => peekAssistantNo(db));
         try {
@@ -8172,7 +8254,6 @@ var Actions = {
       const db = ctx.db();
       const blobKey = await storeMemberImage(ctx, "avatar", "assistant", args.file);
       await setSetting(db, "assistant_avatar_blob_key", blobKey);
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8190,7 +8271,6 @@ var Actions = {
         contentType: ASSISTANT_AVATAR_MIME
       });
       await setSetting(db, "assistant_avatar_blob_key", blobKey);
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8207,7 +8287,7 @@ var Actions = {
     }
   }),
   sendMessage: defineAction({
-    description: "Posts a CEO message to the group chat (optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message \u2014 so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} \u2014 the composer's picker selections merged server-side with an '@\u6240\u6709\u4EBA'/'@\u540D\u79F0' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) \u2014 the agent it is about to spawn is that number's \u603B\u7ECF\u7406\u7279\u52A9 \u2014 synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @\u6240\u6709\u4EBA/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action \u2014 the message is already stored. The app itself never replies, assigns, or speaks for anyone. Rework (task 100): quoting a task card \u2014 replyToTaskId (the card's \u8FD4\u5DE5 button; the server resolves the task's card message as the quote target) or quoting the card message itself via replyToId \u2014 marks the send as a rework continuation of that task: the task is flipped back to \u8FDB\u884C\u4E2D at send time (from \u5F85\u9A8C\u6536/\u5DF2\u5B8C\u6210/\u5DF2\u963B\u585E\uFF1B countdown cleared, card bumped to the newest stream position), and the context package gains a \u8FD4\u5DE5\u7EED\u529E section carrying the task's full handling record (task detail, dispatch context, linked messages, stage events, prompt-archive excerpts) with instructions to continue under the task's ORIGINAL assistant number and never create a new card. Task 103: when the mentions include the GM member himself (@Muse, @\u6240\u6709\u4EBA included), the server ALSO wakes the GM directly, bypassing the assistant for the GM's part \u2014 it writes a pending escalations row whose detail carries the message text and states the CEO @'d Muse asking the GM himself to reply/handle it (the external watcher relays pending rows to the GM), lights the GM's OWN typing signal (assistantNo null, inserted before the generic signal so it wins the unique member+trigger slot), and records an escalated stage event so the stage bar honestly shows the GM has been notified. When the GM is the ONLY mentioned member, no on-duty assistant is spawned at all; when other members are mentioned too, the assistant still spawns for their part and its package gains a section saying the GM's part is already handled directly \u2014 it must not escalate for the GM, answer for him, or relay to him.",
+    description: "Posts a CEO message to the group chat (image attachments may carry a compressed WebP thumbnail the chat bubbles render instead of the original, task 162; optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message \u2014 so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} \u2014 the composer's picker selections merged server-side with an '@\u6240\u6709\u4EBA'/'@\u540D\u79F0' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) \u2014 the agent it is about to spawn is that number's \u603B\u7ECF\u7406\u7279\u52A9 \u2014 synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @\u6240\u6709\u4EBA/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action \u2014 the message is already stored. The app itself never replies, assigns, or speaks for anyone. Rework (task 100): quoting a task card \u2014 replyToTaskId (the card's \u8FD4\u5DE5 button; the server resolves the task's card message as the quote target) or quoting the card message itself via replyToId \u2014 marks the send as a rework continuation of that task: the task is flipped back to \u8FDB\u884C\u4E2D at send time (from \u5F85\u9A8C\u6536/\u5DF2\u5B8C\u6210/\u5DF2\u963B\u585E\uFF1B countdown cleared, card bumped to the newest stream position), and the context package gains a \u8FD4\u5DE5\u7EED\u529E section carrying the task's full handling record (task detail, dispatch context, linked messages, stage events, prompt-archive excerpts) with instructions to continue under the task's ORIGINAL assistant number and never create a new card. Task 103: when the mentions include the GM member himself (@Muse, @\u6240\u6709\u4EBA included), the server ALSO wakes the GM directly, bypassing the assistant for the GM's part \u2014 it writes a pending escalations row whose detail carries the message text and states the CEO @'d Muse asking the GM himself to reply/handle it (the external watcher relays pending rows to the GM), lights the GM's OWN typing signal (assistantNo null, inserted before the generic signal so it wins the unique member+trigger slot), and records an escalated stage event so the stage bar honestly shows the GM has been notified. When the GM is the ONLY mentioned member, no on-duty assistant is spawned at all; when other members are mentioned too, the assistant still spawns for their part and its package gains a section saying the GM's part is already handled directly \u2014 it must not escalate for the GM, answer for him, or relay to him.",
     request: object({
       body: string2().trim().max(2000),
       replyToId: number2().int().positive().optional(),
@@ -8221,7 +8301,7 @@ var Actions = {
       const files = args.attachments ?? [];
       if (!args.body && files.length === 0)
         throw new Error("\u6D88\u606F\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A");
-      const attachBase64Total = files.reduce((n, f) => n + f.dataBase64.length, 0);
+      const attachBase64Total = files.reduce((n, f) => n + f.dataBase64.length + (f.thumbnail?.dataBase64.length ?? 0), 0);
       if (attachBase64Total > 11200000) {
         throw new Error("\u9644\u4EF6\u592A\u5927\u4E86\uFF1A\u5355\u6B21\u53D1\u9001\u6240\u6709\u9644\u4EF6\u5408\u8BA1\u4E0D\u80FD\u8D85\u8FC7 8MB\uFF0C\u8BF7\u538B\u7F29\u6216\u62C6\u5206\u540E\u518D\u53D1\uFF1B\u6587\u5B57\u53EF\u4EE5\u5148\u5355\u72EC\u53D1\u9001\u3002");
       }
@@ -8253,6 +8333,7 @@ var Actions = {
           replyToId: firstRow ? replyToId : null,
           mediaKind: media.kind,
           mediaBlobKey: media.blobKey,
+          mediaThumbBlobKey: media.thumbBlobKey,
           mediaName: file.filename,
           mediaMime: file.mimeType
         }).returning({ id: messages.id });
@@ -8399,7 +8480,6 @@ var Actions = {
             } catch {}
           }
       }
-      ctx.invalidateQueries();
       return { ok: true, messageIds };
     }
   }),
@@ -8418,7 +8498,6 @@ var Actions = {
         throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
       const blobKey = await storeMemberImage(ctx, args.kind, `member-${member.id}`, args.file);
       await db.update(members).set(args.kind === "avatar" ? { avatarBlobKey: blobKey } : { coverBlobKey: blobKey }).where(eq(members.id, member.id));
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8433,7 +8512,6 @@ var Actions = {
         throw new Error("\u7FA4\u6210\u5458\u6570\u636E\u4E0D\u5B8C\u6574\uFF1A\u7F3A\u5C11 CEO");
       const blobKey = await storeMemberImage(ctx, "avatar", "ceo", args.file);
       await db.update(members).set({ avatarBlobKey: blobKey }).where(eq(members.id, ceo.id));
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8448,7 +8526,6 @@ var Actions = {
         throw new Error("\u7FA4\u6210\u5458\u6570\u636E\u4E0D\u5B8C\u6574\uFF1A\u7F3A\u5C11 CEO");
       const blobKey = await storeMemberImage(ctx, "cover", "ceo", args.file);
       await db.update(members).set({ coverBlobKey: blobKey }).where(eq(members.id, ceo.id));
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8463,7 +8540,6 @@ var Actions = {
         throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
       const blobKey = await storeMemberImage(ctx, "cover", `member-${member.id}`, args.file);
       await db.update(members).set({ coverBlobKey: blobKey }).where(eq(members.id, member.id));
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8522,7 +8598,6 @@ var Actions = {
       }
       if (args.assigneeId != null)
         await syncMemberStatus(db, args.assigneeId);
-      ctx.invalidateQueries();
       return { id: taskId };
     }
   }),
@@ -8599,7 +8674,6 @@ ${body}`;
       const [task] = await db.update(tasks).set({ dispatchContext: args.dispatchContext }).where(eq(tasks.id, args.taskId)).returning({ id: tasks.id });
       if (!task)
         throw new Error("\u4EFB\u52A1\u4E0D\u5B58\u5728");
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8641,12 +8715,11 @@ ${body}`;
         progress: args.progress,
         taskStatus: args.taskStatus
       });
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
   memberPostMedia: defineAction({
-    description: "Posts a member's deliverable file (video, image, audio, or other file) into the group as a playable/viewable media message under that member's name \u2014 e.g. a finished video or a generated image that is the actual work product. The file bytes are stored as an owned blob. The media is its own message; a non-empty body is posted as a separate text message right after it (one message holds one kind of content).",
+    description: "Posts a member's deliverable file (video, image, audio, or other file) into the group as a playable/viewable media message under that member's name \u2014 e.g. a finished video or a generated image that is the actual work product. The file bytes are stored as an owned blob. An image file should carry a compressed WebP thumbnail (file.thumbnail, task 162: longest side 640px, quality ~0.52) that chat bubbles render instead of the original \u2014 thumbnails are made once at send/delivery time and stored beside the original; the app never backfills or scans on open (CEO 2026-12-13, performance), so an image delivered without one renders its original in the bubble. The media is its own message; a non-empty body is posted as a separate text message right after it (one message holds one kind of content).",
     request: object({
       memberId: number2().int().positive(),
       kind: _enum(["chat", "question", "progress", "result", "blocked"]),
@@ -8677,6 +8750,7 @@ ${body}`;
         replyToId: args.replyToId ?? null,
         mediaKind: media.kind,
         mediaBlobKey: media.blobKey,
+        mediaThumbBlobKey: media.thumbBlobKey,
         mediaName: args.file.filename,
         mediaMime: args.file.mimeType
       });
@@ -8699,7 +8773,6 @@ ${body}`;
         progress: args.progress,
         taskStatus: args.taskStatus
       });
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8782,7 +8855,6 @@ ${body}`;
         }
         await syncMemberStatus(db, task.assigneeId);
       }
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8812,7 +8884,6 @@ ${body}`;
       if (task.assigneeId != null) {
         await syncMemberStatus(db, task.assigneeId);
       }
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8830,7 +8901,6 @@ ${body}`;
       await db.update(messages).set({ replyToId: null }).where(eq(messages.replyToId, args.messageId));
       await db.delete(stageEvents).where(eq(stageEvents.messageId, args.messageId));
       await db.delete(messages).where(eq(messages.id, args.messageId));
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8882,7 +8952,6 @@ ${body}`;
           await db.insert(settings).values(row);
         }
       }
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -8928,7 +8997,6 @@ ${body}`;
         kind: "system",
         body: `${args.name}\uFF08${args.department || "\u65B0\u90E8\u95E8"}${args.title ? ` \xB7 ${args.title}` : ""}\uFF09\u5DF2\u52A0\u5165\u7FA4\u804A`
       });
-      ctx.invalidateQueries();
       return { id };
     }
   }),
@@ -8983,7 +9051,6 @@ ${body}`;
       if (Object.keys(patch).length > 0) {
         await db.update(members).set(patch).where(eq(members.id, id));
       }
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -9010,7 +9077,6 @@ ${body}`;
       for (let i = 0;i < args.orderedIds.length; i++) {
         await db.update(members).set({ sortOrder: i }).where(eq(members.id, args.orderedIds[i]));
       }
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -9033,7 +9099,6 @@ ${body}`;
         kind: "system",
         body: `${member.name} \u5DF2\u79FB\u51FA\u7FA4\u804A`
       });
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -9102,7 +9167,6 @@ ${body}`;
           note: `\u5237\u65B0\u6D3E\u53D1\u5931\u8D25\uFF1A${e instanceof Error ? e.message : String(e)}`
         };
       }
-      ctx.invalidateQueries();
       return { ok: true, spawned: true, note: "\u5DF2\u6D3E\u7279\u52A9\u5355\u72EC\u5237\u65B0\u8BE5\u6210\u5458\u989D\u5EA6\uFF0C\u8BFB\u5230\u771F\u5B9E\u6570\u5B57\u540E\u81EA\u52A8\u66F4\u65B0\u3002" };
     }
   }),
@@ -9137,7 +9201,6 @@ ${body}`;
         const existing = await db.select().from(quotas).where(eq(quotas.memberId, args.memberId));
         await db.insert(quotas).values({ ...values, sortOrder: existing.length });
       }
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -9156,7 +9219,6 @@ ${body}`;
       const [member] = await db.update(members).set({ accountStats: JSON.stringify(args.stats), accountStatsUpdatedAt: new Date }).where(eq(members.id, args.memberId)).returning({ id: members.id });
       if (!member)
         throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -9167,7 +9229,6 @@ ${body}`;
     handler: async (ctx, args) => {
       const db = ctx.db();
       await db.delete(quotas).where(eq(quotas.id, args.id));
-      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
@@ -9201,7 +9262,6 @@ ${body}`;
           updated += 1;
         }
       }
-      ctx.invalidateQueries();
       return { updated, skipped };
     }
   })

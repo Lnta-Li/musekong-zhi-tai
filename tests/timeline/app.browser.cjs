@@ -124,10 +124,13 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
           data = { messages: (options.history ?? []).filter(row => row.id < args.beforeId).slice(-50), hasMore: false };
         }
         if (action === 'getStageDetails') data = [{ id: 2, detail: '按需阶段描述' }];
-        if (action === 'getTaskDetails') data = {
-          detail: '按需任务输入',
-          dispatchContext: { context: '按需上下文', employeeCard: '', commands: '', gmMessage: '' },
-        };
+        if (action === 'getTaskDetails') {
+          await wait(options.taskDetailsDelay ?? 0);
+          data = {
+            detail: '按需任务输入',
+            dispatchContext: { context: '按需上下文', employeeCard: '', commands: '', gmMessage: '' },
+          };
+        }
         if (action === 'checkForUpdate') data = { hasUpdate: true, remoteVersion: '0.99.1211-2' };
         if (action === 'sendMessage') {
           await wait(200);
@@ -141,6 +144,13 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
         const body = JSON.stringify({ data: data ?? null });
         if (action === 'getState') stateBytes += Buffer.byteLength(body);
         return route.fulfill({ contentType: 'application/json', body });
+      }
+      if (url.pathname === '/cover.png') {
+        await wait(options.coverDelay ?? 0);
+        return route.fulfill({
+          contentType: 'image/png',
+          body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X8z8AAAAASUVORK5CYII=', 'base64'),
+        });
       }
       const response = await fetch(source + url.pathname + url.search);
       return route.fulfill({
@@ -475,12 +485,104 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
       const el = document.querySelector('.chat-scrollbar');
       return el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
     });
+    // Typing follow (task 171 supplement): the indicator is a real
+    // observed timeline row (data-row-id), and the bottom follow is
+    // an rAF glide — scrollTop must pass through intermediate
+    // values (no single-frame teleport by the row's height) and
+    // land on the bottom when the entrance settles.
+    const glideSamples = app.page.evaluate(async () => {
+      const el = document.querySelector('.chat-scrollbar');
+      const samples = [];
+      const start = performance.now();
+      const first = el.scrollTop;
+      let last = first;
+      let lastChange = 0;
+      await new Promise(resolve => {
+        const tick = () => {
+          const now = performance.now();
+          samples.push(el.scrollTop);
+          if (el.scrollTop !== last) { last = el.scrollTop; lastChange = now; }
+          // Settle = the scroll has actually travelled (the typing
+          // entrance moved it) and has then been still for 600ms.
+          // The poll that delivers the signal can take over a
+          // second to land, and an unrelated blip before it must
+          // not end the sampling early.
+          const travelled = Math.abs(el.scrollTop - first) > 20;
+          if ((travelled && now - lastChange > 600) || now - start > 8000) resolve();
+          else requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+      return samples;
+    });
     await app.poll({ typingSignals: [{ id: 1, memberId: 2, assistantNo: null, triggerAt: date(101), signalAt: date(101) }] });
     await app.page.getByRole('status', { name: /正在输入/ }).waitFor();
-    check((await metrics(app.page)).gap <= 2, 'typing expansion follows before paint');
+    check(await app.page.locator('[data-row-id="typing-1"]').count() === 1,
+      'typing indicator is an observed timeline row');
+    const samples = await glideSamples;
+    const steps = samples.slice(1).map((value, index) => Math.abs(value - samples[index]));
+    check(samples[samples.length - 1] - samples[0] > 20, 'typing expansion scrolls the stream up');
+    check(Math.max(...steps) < 40, 'typing expansion glides without a teleport step');
+    await app.page.waitForFunction(() => {
+      const el = document.querySelector('.chat-scrollbar');
+      return el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
+    });
+    check((await metrics(app.page)).gap <= 2, 'typing expansion lands on the bottom');
     await app.poll({ typingSignals: [] });
+    // Task 171 (CEO report 2026-12-13): the exiting copy re-mounts,
+    // and its entrance effect used to press the height to 0 so the
+    // exit effect measured 0 and unmounted instantly — the smooth
+    // collapse never played. The row must still be collapsing a
+    // beat after the signal is gone.
+    await app.page.waitForTimeout(80);
+    check(await app.page.locator('[data-row-id="typing-1"]').count() === 1,
+      'typing exit collapses smoothly instead of vanishing instantly');
     await app.page.getByRole('status', { name: /正在输入/ }).waitFor({ state: 'hidden' });
-    check((await metrics(app.page)).gap <= 2, 'typing removal follows before paint');
+    await app.page.waitForFunction(() => {
+      const el = document.querySelector('.chat-scrollbar');
+      return el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
+    });
+    check((await metrics(app.page)).gap <= 2, 'typing removal stays on the bottom');
+    // Task 171: a first stage bar landing as 已归入已有任务 in the
+    // same poll that extinguishes typing. The bar's entrance shrink
+    // plus its tuck re-measure used to read as the reader scrolling
+    // away, dropping following mode so the growth left the newest
+    // message below the fold (gap 54) for good. Fresh createdAt so
+    // the entrance actually plays.
+    await app.poll({ typingSignals: [{ id: 2, memberId: 2, assistantNo: 1, triggerAt: date(101), signalAt: date(101) }] });
+    await app.page.getByRole('status', { name: /正在输入/ }).waitFor();
+    await app.poll({
+      typingSignals: [],
+      stageEvents: [{
+        id: 1, stage: 'attached', messageId: 101, assistantNo: 1,
+        detail: '归入任务 7：继续推进', createdAt: new Date().toISOString(),
+      }],
+    });
+    await app.page.getByText(/已归入已有任务/).first().waitFor();
+    await app.page.waitForTimeout(900);
+    check((await metrics(app.page)).gap <= 2, 'attached stage entrance keeps the bottom pinned');
+    // Task 171 (CEO report 2026-12-13): task card + reply landing
+    // in the SAME poll that extinguishes typing, with a tap on the
+    // stream while the entrances/glide are still playing. The tap
+    // used to abort the bottom-follow glide halfway and leave the
+    // stream offset above the bottom for good.
+    await app.poll({ typingSignals: [{ id: 3, memberId: 2, assistantNo: 1, triggerAt: date(101), signalAt: date(101) }] });
+    await app.page.getByRole('status', { name: /正在输入/ }).waitFor();
+    await app.page.waitForTimeout(700);
+    const sentRow171 = { ...message(101), senderId: 1 };
+    const assignment171 = { ...message(102), kind: 'assignment', taskId: 7, body: '' };
+    await app.poll({
+      typingSignals: [], tasks: [task],
+      messages: [...starting.messages.slice(3), sentRow171, assignment171, message(103)],
+    });
+    await app.page.locator('[data-message-id="102"]').getByText('测试任务').waitFor();
+    await app.page.evaluate(() => {
+      document.querySelector('.chat-scrollbar')
+        .dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'touch', clientY: 200, bubbles: true }));
+    });
+    await app.page.waitForTimeout(1500);
+    check((await metrics(app.page)).gap <= 2,
+      'simultaneous task card + reply with typing exit stays pinned after tap mid-entrance');
     await app.page.getByRole('button', { name: /更新到新版本/ }).waitFor();
     console.log({ rowCounts, latestGap: (await metrics(app.page)).gap });
     await app.page.close();
@@ -509,8 +611,13 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
         },
       };
       withTask.messages[49] = { ...withTask.messages[49], kind: 'assignment', taskId: 7, body: '' };
-      app = await open({ ...withTask, tasks: [task] });
+      app = await open({ ...withTask, tasks: [task] }, { taskDetailsDelay: 900 });
       await app.page.locator(scroller).getByRole('button', { name: /查看任务详情/ }).click();
+      await app.page.waitForTimeout(350);
+      // Task 174: the detail text loads BEFORE the window opens, so
+      // mid-load there is no half-empty popup on screen at all.
+      check(await app.page.locator('.task-details-panel').count() === 0,
+        'task details window waits for its content before opening');
       await app.page.getByText('按需任务输入').waitFor();
       await app.page.getByText('按需上下文').waitFor();
       check(app.calls.getTaskDetails === 1, 'task input is loaded when opened');
@@ -519,6 +626,23 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
       await app.page.getByRole('button', { name: '关闭预览' }).waitFor();
       await app.page.keyboard.press('Escape');
       await app.page.getByRole('button', { name: '关闭预览' }).waitFor({ state: 'hidden' });
+      await app.page.close();
+
+      // Task 174: same for the member profile — the cover image
+      // resolves/decodes before the sheet opens.
+      const withCover = snapshot();
+      withCover.members[1] = {
+        ...withCover.members[1],
+        coverUrl: 'http://muse.test/cover.png', coverBlobKey: 'cover-task174',
+        avatarUrl: null, avatarBlobKey: null,
+      };
+      app = await open(withCover, { coverDelay: 900 });
+      await app.page.locator(scroller).getByRole('button', { name: '查看成员的资料' }).first().click();
+      await app.page.waitForTimeout(350);
+      check(await app.page.getByRole('dialog', { name: '成员资料' }).count() === 0,
+        'member profile waits for its cover image before opening');
+      await app.page.getByRole('dialog', { name: '成员资料' }).waitFor();
+      await app.page.keyboard.press('Escape');
       await app.page.close();
 
       app = await open(snapshot());
@@ -542,6 +666,46 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
       await app.page.locator('[data-message-id="101"]').waitFor();
       check(await original.evaluate(el => el.isConnected && el.dataset.messageId === '101'),
         'optimistic and confirmed DOM row have the same identity');
+      await app.page.close();
+
+      // Task 173: typing in a multi-line composer must not bounce the
+      // stream. The old autosize collapsed the textarea to one line on
+      // every keystroke to measure scrollHeight; the chat viewport
+      // grew for that instant, scrollTop clamped to the taller
+      // viewport's bottom, and restoring the height left the stream
+      // a line-height or two above the bottom, gliding back down —
+      // once per character. Sample the gap every frame while typing
+      // (and deleting) inside a three-line draft: it must stay 0.
+      app = await open(snapshot());
+      const composer = app.page.locator('#composer');
+      await composer.fill('第一行文字\n第二行文字\n第三行');
+      await app.page.waitForTimeout(500);
+      const multiHeight = await composer.evaluate(el => el.offsetHeight);
+      check(multiHeight > 60, 'composer grows to three lines, got ' + multiHeight);
+      check((await metrics(app.page)).gap <= 2, 'stream pinned before multiline typing');
+      await app.page.evaluate(() => {
+        window.__composerGaps = [];
+        const el = document.querySelector('.chat-scrollbar');
+        const tick = () => {
+          window.__composerGaps.push(el.scrollHeight - el.clientHeight - el.scrollTop);
+          if (window.__composerGaps.length < 240) requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+      await composer.pressSequentially('abcd', { delay: 70 });
+      await app.page.waitForTimeout(700);
+      await composer.press('Backspace');
+      await app.page.waitForTimeout(500);
+      const gaps = await app.page.evaluate(() => window.__composerGaps);
+      check(Math.max(...gaps) <= 2,
+        'multiline typing/deleting keeps the stream at the bottom, max gap ' + Math.max(...gaps));
+      check(await composer.evaluate(el => el.offsetHeight) === multiHeight,
+        'composer height unchanged while typing within the same lines');
+      await composer.fill('只剩一行');
+      await app.page.waitForTimeout(500);
+      check(await composer.evaluate(el => el.offsetHeight) < multiHeight,
+        'composer shrinks back when the draft returns to one line');
+      check((await metrics(app.page)).gap <= 2, 'stream pinned after composer shrinks');
       await app.page.close();
     }
 
