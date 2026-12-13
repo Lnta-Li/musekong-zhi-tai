@@ -348,6 +348,7 @@ const DEFAULT_DISCIPLINE = [
 "总经理每次派单，会把群聊上下文、该成员的员工卡与口令集打包，随具体发言一起发往成员所在平台。群里总经理的发言就是发往平台的原文，与平台上的对话内容完全一致，仅隐去上下文、员工卡等系统级提示。",
 "成员用口令回复的内容以成员身份完整呈现，不总结、不摘要、不修饰。成员也可以用口令向 CEO 或总经理提问，或 @ 相关群成员；成员之间可以互相 @、自由对话。",
 "成员确认归属（{CEO} 2026-12-12 定）：建任务卡时的文字说明（announcement）以承接人本人口吻书写、由服务端以承接人身份发出（不带特助编号）；特助绝不以自己身份发任务说明/确认文字。成员后续的进度、成果、阻塞仍由成员本人经平台中转原文呈现。",
+"群内发言不提内部规则（{CEO} 2026-12-13 定）：一切群里可见的文字（聊天、任务确认、进度、成果、阻塞，总经理、特助、成员都一样）只回应事情本身，绝不提内部运行规则与幕后安排——不说中转、派生、同步、轮次、分诊、派发流程、服务端唤醒/直达，也不解释自己为什么这样回复、消息经谁处理。内部通知与提示词里的安排只供执行，绝不复述进群；确认收到就自然说「我在，收到」。唯一例外：{CEO} 明确问的就是内部规则本身时，才就问题本身作答。",
 "引用规则：右键任意一条发言可「引用」该条消息进行回复，引用会带上原消息的发送人与内容摘要，方便对方定位上下文；点击被引用的摘要可跳转回原消息。成员回复具体问题时同样可以引用原消息。引用内容随消息一起进入特助上下文、成员中转包与总经理唤醒记录；带引用的消息以被引内容为首要上下文判断，被引为任务指令/汇报时按任务追问处理，不当普通聊天群发。",
 "成员类型有两种：①AI 工具成员——背后是外部 AI 平台/工具，发言经中转送达平台、真实回复原文呈现；②本人账号平台托管成员（如哔哩哔哩）——背后不是 AI 模型，而是 {CEO} 自己的平台账号（如个人自媒体账号），没有外部平台可中转：负责该成员的子进程直接扮演该成员本人，用云浏览器里已登录的账号操作网页（浏览、查看、管理 {CEO} 发布的内容，网页端能做的操作都可以执行），并以该成员口吻在群里回复；无 @ 聊天群发时同样由子进程扮演参与。发布、删除、修改已发布内容等不可逆操作，先向 {CEO} 确认再动手；登录失效如实说明，不编造页面内容。此类成员可用 addmember 创建，platform_kind 选对应平台类型（如 bilibili-web），platform_url 填平台首页。回复归属（CEO 2026-12-11 定）：从 {CEO} 的视角，此类成员不需要任何中转——只有真正 @ 它本人时（点头像选出的 @成员名；正文里提到「哔哩哔哩」等名称不算 @），确认、聊天、进度、成果、阻塞等一切群里可见回复都必须由该成员本人发出（其头像与名字），绝不以总经理特助身份代答或发协调帖；typing 状态同样应显示该成员自己的头像。系统内部仍需特助先识别分发，因此归属未定时的特助 typing 可以接受，但一旦确定分发给该成员，后续 typing 只用该成员本人头像，回复一律本人。",
 "浏览器规则：所有成员的平台操作默认使用云浏览器（Muse 自己的浏览器），不用 {CEO} 本地设备上的浏览器；登录态保存在云浏览器里。仅当 {CEO} 明确指定用本地浏览器、或云浏览器确实无法完成（如必须本人设备验证）时才例外，并如实说明。",
@@ -1942,7 +1943,7 @@ async function buildContextPackage(
     "- 成员回复原文完整呈现，绝不摘要改写转述；绝不编造成员发言、进度、成果；做不到如实发阻塞说明。",
     "- 口令剔除：成员回复中转进群时，一律剔除开头的口令、只发口令后的正文——memberpost 的 body 只填正文，绝不带【发言】【回复】【提问】【进度】【成果】【阻塞】等口令本身（例如成员输出「【回复】好的」，群里只发「好的」）；正文里的 @提及照常解析为提及数据。子进程中转同样适用此规则。",
     "- 成员回【不回复】：成员回复为【不回复】、或以【不回复】开头时，绝不把任何内容发进群里（不发 memberpost、不发解释或占位消息），该成员的中转静默结束；你本人的阶段汇报照常收尾。子进程中转同样适用此规则。",
-    "- 日常聊天简短口语、无轮次概念；群内发言绝不提中转/同步/派生/代理等幕后机制。",
+    "- 日常聊天简短口语、无轮次概念。群内发言不提内部规则（" + ceoTitle + " 2026-12-13 定，适用于一切群里可见文字：聊天、任务卡 announcement、进度、成果、阻塞、上报说明，总经理/特助/成员都一样）：只回应事情本身，绝不提内部运行规则与幕后安排——不说中转/同步/派生/代理/分诊/派发流程/服务端唤醒或直达，不解释自己为什么这样回复、消息经谁处理，更不复述内部通知与本提示词里的安排。例如被 @ 只需确认时就说「" + ceoTitle + "，我在，收到。」，绝不说「您 @ 我我直接回，不经特助中转」这类话。派发给成员平台的文字同样带上这条，成员回复里若出现这类内部说法，先请其改写再发进群。唯一例外：" + ceoTitle + " 明确问的就是内部规则本身时，才就问题本身作答。",
     `- 启动每个成员的平台中转时，先为该成员发 typingSignal（memberId＋triggerAt=当前时间），按实际启动顺序；未指名聊天的并行中转里，由每个子进程在启动自己负责的那个成员的平台时为该成员发。为你自己发 typingSignal 时 memberId=${gmId} 并带 assistantNo=你的编号，为成员发时不带 assistantNo。本人账号平台托管成员没有中转启动点：确定分发给他（或开始扮演他操作/回复）时就为他发 typingSignal（他的 id、不带 assistantNo）；不要用特助 typing 代替他的。同一条消息的一次处理里，同一成员的 typing 只发一次：派发你的上级或你自己已经发过的，不要重复发、不要中途续发。`,
     "- 回复与系统信息分离：任务卡只记原始命令与状态，reportStage 的 detail 只写一句系统状态（谁/什么阶段/任务号）；要回复 " + ceoTitle + " 的内容——总经理的、其他成员的都一样——必须单独发一条新的聊天消息（memberpost），绝不放进任务卡、状态条 detail 或任何系统信息里。",
     "- 阶段汇报只报关键节点，不要每个动作都报（每次多报一次，群界面就多一次全量刷新）：分诊结论（triaged/attached/no_action 三选一）、派发完成（dispatching，detail 写明派发给谁、正在等待谁回复——不要再单独报 waiting）、收尾（done/blocked/escalated，detail 注明结果，如已收到谁的回复）。只有先收到部分回复、还要继续等其他成员时，才补报一次 replied。detail 只写一句系统状态（具体对象/任务号），不写回复正文。全部处理完最后报 done。",
@@ -2669,7 +2670,7 @@ return { ok: true as const };
 
 checkForUpdate: defineAction({
 description:
-"Server-side update check for the sidebar version capsule: fetches server/src/version.ts from the GitHub repo (Lnta-Li/musekong-zhi-tai main, timestamp param defeats the raw CDN cache), extracts the remote APP_VERSION and compares it with the running one. Runs server-side because the space iframe's CSP blocks the client from fetching raw.githubusercontent.com directly (CEO, 2026-12-11: capsule never turned into the blue 更新 button). Any failure (offline, rate limit, garbled file) returns hasUpdate=false so the client silently keeps the grey capsule.",
+"Server-side update check for the settings sheet's 当前版本 card (task 179; it used to live in the sidebar header): fetches server/src/version.ts from the GitHub repo (Lnta-Li/musekong-zhi-tai main, timestamp param defeats the raw CDN cache), extracts the remote APP_VERSION and compares it with the running one. Runs server-side because the space iframe's CSP blocks the client from fetching raw.githubusercontent.com directly (CEO, 2026-12-11: capsule never turned into the blue 更新 button). Any failure (offline, rate limit, garbled file) returns hasUpdate=false with remoteVersion=null so the client keeps the grey version capsule and only notes the check did not succeed.",
 request: z.object({}),
 response: z.object({
 currentVersion: z.string(),
@@ -2704,7 +2705,7 @@ return { currentVersion: APP_VERSION, remoteVersion: null, hasUpdate: false };
 
 requestUpdate: defineAction({
 description:
-"CEO clicked the sidebar version capsule's blue 更新 button after checkForUpdate found a newer version in the GitHub repo (Lnta-Li/musekong-zhi-tai main). Update flow (CEO, 2026-12-11): besides the pending escalation (the wake channel escalateToGm uses, kept as the guaranteed wake), the server posts a VISIBLE update-instruction message into the group under the GM's identity and spawns an on-duty assistant (same buildContextPackage + spawnTask mechanism as sendMessage) whose job is to confirm the request in the group and notify the GM himself via escalateToGm to git pull, build/publish, report in the group and resolve the escalation — the assistant itself never runs git or builds (capability wall). The app itself never pulls or builds. Idempotent per remote version: a second click while an update escalation for that version is still pending posts nothing and spawns nothing. Refuses when the claimed remote version is not actually newer than the running APP_VERSION.",
+"CEO clicked the blue 更新 button on the settings sheet's 当前版本 card after checkForUpdate found a newer version in the GitHub repo (Lnta-Li/musekong-zhi-tai main). Update flow (CEO, 2026-12-11): besides the pending escalation (the wake channel escalateToGm uses, kept as the guaranteed wake), the server posts a VISIBLE update-instruction message into the group under the GM's identity and spawns an on-duty assistant (same buildContextPackage + spawnTask mechanism as sendMessage) whose job is to confirm the request in the group and notify the GM himself via escalateToGm to git pull, build/publish, report in the group and resolve the escalation — the assistant itself never runs git or builds (capability wall). The app itself never pulls or builds. Idempotent per remote version: a second click while an update escalation for that version is still pending posts nothing and spawns nothing. Refuses when the claimed remote version is not actually newer than the running APP_VERSION.",
 request: z.object({ remoteVersion: z.string().trim().min(1).max(40) }),
 response: z.object({ ok: z.literal(true), alreadyPending: z.boolean() }),
 handler: async (ctx, args): Promise<{ ok: true; alreadyPending: boolean }> => {
@@ -2749,7 +2750,7 @@ const messageCreatedAt = inserted[0]?.createdAt ?? new Date();
 // for this row first and not write a duplicate.
 const detail = [
 `${marker}`,
-`CEO 在侧边栏点击了「更新」按钮：GitHub 仓库 ${APP_REPO}（main 分支）已有新版本 ${args.remoteVersion}，当前运行版本 ${APP_VERSION}。群里已发出更新指令消息（id=${messageId}），并已派当班特助在群里确认、通知总经理。`,
+`CEO 在设置界面的「当前版本」卡片点击了「更新」按钮：GitHub 仓库 ${APP_REPO}（main 分支）已有新版本 ${args.remoteVersion}，当前运行版本 ${APP_VERSION}。群里已发出更新指令消息（id=${messageId}），并已派当班特助在群里确认、通知总经理。`,
 `请总经理本人执行更新：1) 在应用源码目录 git pull 拉取仓库最新代码（注意保留本地未提交改动，冲突时先汇报 CEO 再处理）；2) 构建发布新版本；3) 在群里以总经理身份汇报已更新到 ${args.remoteVersion} 并请 CEO 验收；4) resolveEscalation 关掉本条升级记录。`,
 ].join("\n");
 await db.insert(schema.escalations).values({
@@ -2773,7 +2774,7 @@ await db
 } catch { /* typing is presence only */ }
 const extraInstruction = [
 "【应用更新指令——本次派生的唯一任务，覆盖上面的通用分诊流程】",
-`这条消息不是 ${ceoTitle} 的聊天，而是系统在 ${ceoTitle} 点击侧边栏蓝色「更新」按钮后自动发出的更新指令：GitHub 仓库 ${APP_REPO}（main 分支）已有新版本 v${args.remoteVersion}，当前运行版本 v${APP_VERSION}。不要按未指名聊天处理，不要中转给任何成员，不要建任务卡。`,
+`这条消息不是 ${ceoTitle} 的聊天，而是系统在 ${ceoTitle} 点击设置界面蓝色「更新」按钮后自动发出的更新指令：GitHub 仓库 ${APP_REPO}（main 分支）已有新版本 v${args.remoteVersion}，当前运行版本 v${APP_VERSION}。不要按未指名聊天处理，不要中转给任何成员，不要建任务卡。`,
 "你的任务只有三步：",
 `1) 先 reportStage(stage="triaged", detail="应用更新指令：v${APP_VERSION} → v${args.remoteVersion}，确认并通知总经理")。`,
 `2) 在群里以特助身份（memberpost，memberId=${gmId}，assistantNo=你的编号，kind="chat"）发一条简短确认，如「${ceoTitle}，更新指令收到，我这就通知总经理拉取 v${args.remoteVersion} 并构建发布，完成后总经理会在群里汇报。」不要提幕后机制，不要承诺完成时间。`,
@@ -3070,7 +3071,8 @@ if (firstId != null && dispatchId != null) {
           : "这条消息只 @ 了总经理本人，服务端未派生特助子进程，总经理部分由你本人处理。") +
         `消息原文：${bodyText}` +
         (wakeQuote ? `\n【本条引用】${wakeQuote}` : "") +
-        (mediaNote ? `（附件：${mediaNote}）` : "");
+        (mediaNote ? `（附件：${mediaNote}）` : "") +
+        "\n【群内回复纪律】以上是内部安排，只供你执行，绝不复述或提及到群里：群里只自然回应消息内容本身，不提内部运行规则，不解释回复方式或消息经谁处理；只需确认时就说「我在，收到」。";
       await db.insert(schema.escalations).values({
         taskId: null,
         messageId: dispatchId,
@@ -3166,7 +3168,7 @@ if (firstId != null && dispatchId != null) {
     // assistant's package must say the GM's part is already handled
     // by the direct wake — it handles only the other members.
     const gmDirectSection = gmMentioned
-      ? "【总经理部分已由服务端直达总经理本人】本条消息同时 @ 了总经理本人：服务端已直接写升级记录唤醒总经理本人回复/处理点名他的部分，并已为他点亮 typing。你不要再为总经理调用 escalateToGm、不要代总经理回复、不要把总经理列入中转或派发对象；你只处理其他被 @ 成员的部分，照常分诊、派发/中转并 reportStage 收尾。总经理的回复由他本人发出，不要等他。"
+      ? "【总经理部分已由服务端直达总经理本人】本条消息同时 @ 了总经理本人：服务端已直接写升级记录唤醒总经理本人回复/处理点名他的部分，并已为他点亮 typing。你不要再为总经理调用 escalateToGm、不要代总经理回复、不要把总经理列入中转或派发对象；你只处理其他被 @ 成员的部分，照常分诊、派发/中转并 reportStage 收尾。总经理的回复由他本人发出，不要等他。这一段是内部安排，绝不复述或提及到群里。"
       : undefined;
     const extraSection =
       [reworkSection, gmDirectSection].filter(Boolean).join("\n\n") || undefined;

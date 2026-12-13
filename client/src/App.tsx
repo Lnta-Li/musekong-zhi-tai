@@ -75,7 +75,7 @@ X,
 import { api, type ApiResponse } from "./api";
 import { useMessages } from "./timeline/useMessages";
 import { createDraft, DraftFields } from "./timeline/draft";
-import { TimelineViewport } from "./timeline/viewport";
+import { TimelineViewport, snapTimelineToBottom, trackTimelineHeight } from "./timeline/viewport";
 import { clipboardFiles } from "./clipboardFiles";
 import { prepareMemberImage } from "./memberImage";
 import { resolveCachedImage, useCachedImageSrc } from "./imageCache";
@@ -135,6 +135,7 @@ function readStateCache(): StateCacheEntry | null {
 function writeStateCache(state: State) {
   try {
     const taskIds = new Set(state.messages.map((message) => message.taskId));
+    const messageIds = new Set(state.messages.map((message) => message.id));
     const entry: StateCacheEntry = {
       savedAt: Date.now(),
       state: {
@@ -150,7 +151,17 @@ function writeStateCache(state: State) {
         })),
         commands: [],
         discipline: "",
-        stageEvents: [],
+        // Stage events ARE persisted (CEO report 2026-12-13): the
+        // seed used to zero them, so every open rendered the chat
+        // WITHOUT its stage bars and the first real snapshot then
+        // grew them in a beat later — a visible late appearance
+        // (and, before the entrance/scroll-sync rework, a bounce).
+        // Seeded bars render settled on the first frame and the
+        // background refresh simply confirms them. Only events for
+        // messages inside the cached window are kept, so the seed
+        // stays small; events for messages the size fallback later
+        // truncates away are inert (no row ever looks them up).
+        stageEvents: state.stageEvents.filter((event) => messageIds.has(event.messageId)),
         typingSignals: [],
         escalations: [],
       },
@@ -2516,34 +2527,28 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
 // it arrived within 15 seconds of the triggering message, and the
 // member's real message removes it instantly (the parent stops
 // rendering it).
+// Member signals only (task 180, CEO 2026-12-13; capsule removed on
+// rework): a signal carrying an assistant number is the GM assistant
+// dispatching work, not typing a reply, so it never renders here —
+// the stage status bar under the CEO's message already shows the
+// dispatch state, and a floating assistant indicator only covers
+// the chat. The parent filters assistant signals out entirely.
 
 type TypingSignal = State["typingSignals"][number];
 
 const TypingIndicator = memo(function TypingIndicator({
   signal,
   member,
-  assistantAvatarUrl,
-  assistantAvatarKey,
   exiting = false,
   onExited,
 }: {
   signal: TypingSignal;
   member: Member;
-  assistantAvatarUrl: string | null;
-  assistantAvatarKey?: string | null;
   exiting?: boolean;
   onExited?: (id: number) => void;
 }) {
-  // A signal carrying an assistant number (memberId is the GM's) is
-  // the assistant typing, and renders with the shared assistant
-  // avatar and name; a member's own signal is unchanged.
-  const assistantNo = rowAssistantNo(member, signal.assistantNo);
-  const displayName =
-    assistantNo != null ? assistantDisplayName(assistantNo) : member.name;
-  const displayDeptTitle =
-    assistantNo != null
-      ? `${ASSISTANT_DEPARTMENT} ${ASSISTANT_TITLE}`
-      : `${member.department} ${member.title}`;
+  const displayName = member.name;
+  const displayDeptTitle = `${member.department} ${member.title}`;
   const [phase, setPhase] = useState<"typing" | "paused">("typing");
   // Entrance/exit (task 171, CEO 2026-12-13): the indicator used to
   // snap into the stream at full height with only a fade — the
@@ -2693,11 +2698,7 @@ const TypingIndicator = memo(function TypingIndicator({
     <div ref={rootRef} data-row-id={`typing-${signal.id}`} style={timelineRowStyle}>
     <div ref={innerRef} className="flex justify-start px-3 py-[3px]">
       <div className="mr-2 w-9 shrink-0">
-        {assistantNo != null ? (
-          <AssistantAvatar url={assistantAvatarUrl} cacheKey={assistantAvatarKey} size={36} />
-        ) : (
-          <Avatar member={member} size={36} />
-        )}
+        <Avatar member={member} size={36} />
       </div>
       <div className="flex flex-col items-start">
         <p className="mb-0.5 ml-1 text-xs" style={{ color: "var(--dim)" }}>
@@ -2732,8 +2733,7 @@ const TypingIndicator = memo(function TypingIndicator({
   previous.member.department === next.member.department &&
   previous.member.title === next.member.title &&
   previous.member.role === next.member.role &&
-  previous.member.avatarBlobKey === next.member.avatarBlobKey &&
-  previous.assistantAvatarKey === next.assistantAvatarKey,
+  previous.member.avatarBlobKey === next.member.avatarBlobKey,
 );
 
 /* ---------------------------- media display box ---------------------------- */
@@ -3242,8 +3242,8 @@ const StageBar = memo(function StageBar({
   // — the root height opens 0 → natural on the same quint-style
   // ease as the fold, the frame fades/rises the last few pixels —
   // so the stream below slides down to make room instead of
-  // jumping (the viewport's resize reconcile pins a reader at the
-  // bottom through the growth, exactly like a new row's entrance).
+  // jumping. The growth is scroll-synced through the viewport's
+  // height track (below), not chased by the follow glide.
   // "Live" is judged by the first event's age at mount: a bar whose
   // first stage just landed animates; a bar mounted from history
   // (first paint, an older page prepended, the 显示状态条 switch
@@ -3255,60 +3255,138 @@ const StageBar = memo(function StageBar({
     return Number.isFinite(age) && age >= -2000 && age < 12_000;
   });
   const frameRef = useRef<HTMLDivElement>(null);
+  // Entrance state machine (CEO report 2026-12-13): the unfold no
+  // longer starts from height 0. The root carries marginTop:
+  // -tuckPx, so at height 0 its net contribution to the row is
+  // -tuckPx — the stream SHRANK by the tuck the moment the bar
+  // mounted, the browser clamped scrollTop down by that much
+  // (measured: a 37px drop), and the growth then had to win it
+  // back: half the visible bounce. And the old target height was
+  // measured in the mount commit, where the row's tuck was still
+  // its unmeasured default — when the real tuck landed a frame
+  // later the natural height grew past the animation's target and
+  // the bar stepped up by the difference the moment the animation
+  // ended. So the entrance now:
+  //   armed   — root pinned to height == tuckPx (net contribution
+  //             exactly 0: the bar sits fully tucked under the
+  //             bubble, invisible, the stream bit-for-bit as if
+  //             the bar were not there). A [tuckPx] layout effect
+  //             below re-pins whenever the row's measured tuck
+  //             lands, so the invariant survives the re-render.
+  //   running — one frame later (tuck settled), the true natural
+  //             height is measured and the root unfolds tuck →
+  //             natural on the quint ease, scroll-synced through
+  //             the viewport's height track (the task-182 fold
+  //             mechanism): pinned, scrollTop advances by exactly
+  //             the measured growth every frame on the
+  //             animation's own curve, gap 0 throughout, no glide
+  //             chase and no yank back. Reading history, no track
+  //             is registered and the bar simply extends downward.
+  const enterRef = useRef<{
+    phase: "idle" | "armed" | "running" | "done";
+    raf: number;
+    grow: Animation | null;
+    rise: Animation | null;
+    stopTrack: (() => void) | null;
+  }>({ phase: "idle", raf: 0, grow: null, rise: null, stopTrack: null });
   useLayoutEffect(() => {
-    if (!enterLive || prefersReducedMotion()) return;
     const root = rootRef.current;
     const frame = frameRef.current;
-    if (!root || typeof root.animate !== "function") return;
-    // Task 171: collapse the detail region BEFORE measuring. Its own
-    // mount effect (declared below) runs after this one, so the root
-    // still carried the region's full natural height here — the
-    // entrance animated 0 → header + detail list, overshot the
-    // settled collapsed height by the whole detail block, then
-    // snapped back down when the animation landed.
+    if (!enterLive || prefersReducedMotion() || !root || typeof root.animate !== "function") {
+      // Settled appearance (CEO report 2026-12-13): the bar lands
+      // at its full height inside this commit — a snapshot that
+      // brings a bar the cache seed did not have (first-ever open,
+      // a stage that landed after the last cache write), a history
+      // page, 显示状态条 flipping back on. That instant growth used to be
+      // chased by the follow GLIDE, which lags any growth that is
+      // not itself animated: the bottom gaped open by the bar's
+      // height and the pin then yanked the stream back — the
+      // whole chat visibly bounced a beat after opening. Arm the
+      // one-shot instant pin instead: this layout effect runs
+      // before the app-level commit in the same flush, so the pin
+      // lands in the same commit as the growth and the gap stays
+      // 0 on every painted frame.
+      enterRef.current.phase = "done";
+      snapTimelineToBottom();
+      return;
+    }
+    const st = enterRef.current;
+    // Task 171: collapse the detail region BEFORE measuring. Its
+    // own mount effect (declared below) runs after this one, so
+    // the root still carried the region's full natural height
+    // here — the entrance animated toward header + detail list,
+    // overshot the settled collapsed height by the whole detail
+    // block, then snapped back down when the animation landed.
     const region = root.querySelector<HTMLElement>(".stage-region");
     if (region) region.style.height = "0px";
-    const height = root.getBoundingClientRect().height;
-    if (!(height > 0)) return;
-    // Task 171: pin the root to 0 synchronously, in this layout
-    // effect. A WAAPI height animation with fill backwards does not
-    // affect layout until the next frame, so the viewport commit in
-    // this same commit measured the bar at natural height and pinned
-    // the stream to that bottom; a frame later the animation's 0px
-    // shrank the content, the browser clamped scrollTop down, and
-    // the viewport read that clamp as the reader scrolling away —
-    // it dropped out of following mode and the growing bar pushed
-    // the newest message below the fold for good (most visible on
-    // 已归入已有任务： terminal, typing extinguishes in the same
-    // poll, and no reply ever arrives to re-pin). Inline height 0
-    // makes the shrink part of this commit, so the pin, the clamp
-    // and the growth all agree on one bottom.
+    st.phase = "armed";
     root.style.overflow = "hidden";
-    root.style.height = "0px";
-    const grow = root.animate(
-      [{ height: "0px" }, { height: `${height}px` }],
-      { duration: 480, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" },
-    );
-    const rise = frame?.animate(
-      [
-        { opacity: 0, transform: "translateY(-8px)" },
-        { opacity: 1, transform: "translateY(0px)" },
-      ],
-      { duration: 480, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" },
-    );
-    grow.onfinish = () => {
-      root.style.overflow = "";
+    root.style.height = `${tuckPx}px`;
+    const start = () => {
+      st.raf = 0;
+      if (st.phase !== "armed") return;
+      const from = root.getBoundingClientRect().height;
       root.style.height = "";
+      const natural = root.getBoundingClientRect().height;
+      if (!(natural > from)) {
+        root.style.overflow = "";
+        st.phase = "done";
+        return;
+      }
+      root.style.height = `${from}px`;
+      st.phase = "running";
+      st.stopTrack = trackTimelineHeight(
+        () => root.getBoundingClientRect().height,
+        true,
+      );
+      const grow = root.animate(
+        [{ height: `${from}px` }, { height: `${natural}px` }],
+        { duration: 480, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" },
+      );
+      const rise = frame?.animate(
+        [
+          { opacity: 0, transform: "translateY(-8px)" },
+          { opacity: 1, transform: "translateY(0px)" },
+        ],
+        { duration: 480, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" },
+      );
+      st.grow = grow;
+      st.rise = rise ?? null;
+      grow.onfinish = () => {
+        root.style.overflow = "";
+        root.style.height = "";
+        st.stopTrack?.();
+        st.stopTrack = null;
+        st.phase = "done";
+      };
     };
+    st.raf = requestAnimationFrame(start);
     return () => {
-      grow.cancel();
-      rise?.cancel();
+      if (st.raf) cancelAnimationFrame(st.raf);
+      st.raf = 0;
+      st.grow?.cancel();
+      st.rise?.cancel();
+      st.grow = null;
+      st.rise = null;
+      st.stopTrack?.();
+      st.stopTrack = null;
+      st.phase = "idle";
       root.style.overflow = "";
       root.style.height = "";
     };
-    // Mount only: the entrance plays once, when the bar first appears.
+    // Mount only: the entrance arms once, when the bar first appears.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  // While armed (the frame before the unfold starts), keep the
+  // root pinned at the CURRENT tuck: the row's measured tuck lands
+  // in a synchronous re-render before the first paint, and the
+  // invariant height == tuckPx (net contribution 0) must hold for
+  // the value that actually paints, not the mount commit's default.
+  useLayoutEffect(() => {
+    if (enterRef.current.phase !== "armed") return;
+    const root = rootRef.current;
+    if (root) root.style.height = `${tuckPx}px`;
+  }, [tuckPx]);
   const sorted = useMemo(() => [...events].sort((a, b) => a.id - b.id), [events]);
   const first = sorted[0];
   const last = sorted[sorted.length - 1];
@@ -3387,6 +3465,23 @@ const StageBar = memo(function StageBar({
     regionAnimRef.current?.cancel();
     innerAnimRef.current?.cancel();
     region.style.height = `${from}px`;
+    // Scroll sync for the fold (task 182, CEO 2026-12-13): hand
+    // the running height animation to the timeline viewport before
+    // it starts. Pinned to the bottom, the viewport now moves
+    // scrollTop by exactly the region's measured height change
+    // every frame — the same curve the region itself grows on —
+    // so the bottom stays put while the stream rolls up (the old
+    // follow glide ran on a different curve/duration from a
+    // coarse first resize step: the growth first outran it and
+    // the stream drifted up, then the pin yanked it back — the
+    // visible bounce). Reading history, the viewport freezes
+    // scrollTop for the fold's duration and the region simply
+    // extends downward. Released when the animation lands; a
+    // reverse tap's cleanup releases it too, and that tap's own
+    // effect run starts a fresh sync from the current height.
+    const stopHeightTrack = trackTimelineHeight(
+      () => region.getBoundingClientRect().height,
+    );
     const duration = expanded ? 520 : 440;
     const easing = expanded
       ? "cubic-bezier(0.22, 1, 0.36, 1)"
@@ -3427,12 +3522,14 @@ const StageBar = memo(function StageBar({
         anim.cancel();
         innerAnim.cancel();
         if (!expanded) setDetailVisible(false);
+        stopHeightTrack?.();
       })
       .catch(() => {
         // Cancelled by a reverse tap; that tap's effect owns it now.
       });
     return () => {
       superseded = true;
+      stopHeightTrack?.();
     };
   }, [expanded]);
   if (!first || !last) return null;
@@ -4848,23 +4945,31 @@ function MemberGridAddCell({
   );
 }
 
-/* --------------------- version capsule + update check --------------------
-   CEO 2026-12-11: the sidebar header's old 添加成员 button is gone;
-   in its place a grey capsule shows the running app version
-   (大.小.月日-当天第几次构建, server/src/version.ts). On every app
-   open the capsule asynchronously asks the server (checkForUpdate)
-   to read the same file from the GitHub repo's main branch — the
-   check runs server-side because the space iframe's CSP blocks the
-   client fetching raw.githubusercontent.com directly (the capsule
-   never turned blue when the client fetched it itself). When the
-   remote version is newer the capsule turns into a blue 更新 button.
-   Clicking it calls requestUpdate, which writes an escalation
-   waking the GM to git pull + build/publish — the app itself never
-   pulls. Any check failure silently keeps the grey capsule.
-   Capsule height matches the neighbouring 34px round header
-   buttons (CEO, 2026-12-11). */
-function VersionCapsule() {
+/* --------------------- version card + update check --------------------
+   Task 179 (CEO 2026-12-13): the current version and the 更新 button
+   moved out of the sidebar header into the settings sheet, as its
+   first card — same rounded-2xl / surface-2 card, 14px semibold
+   title and 12px dim description as every other settings row, with
+   the old 34px capsule/button kept as the right-hand control (its
+   grey fill flips to --surface so it still reads on the card). The
+   sidebar header keeps only the 设置 / 折叠 round buttons. Opening
+   settings mounts this card, which asynchronously asks the server
+   (checkForUpdate) to read server/src/version.ts from the GitHub
+   repo's main branch — the check runs server-side because the space
+   iframe's CSP blocks the client fetching raw.githubusercontent.com
+   directly (the capsule never turned blue when the client fetched
+   it itself). When the remote version is newer the capsule turns
+   into a blue 更新 button and the description names both versions,
+   so the current version stays visible. Clicking it calls
+   requestUpdate, which writes an escalation waking the GM to git
+   pull + build/publish — the app itself never pulls. A failed check
+   (remoteVersion null) only changes the description line; the grey
+   capsule stays. */
+function VersionUpdateCard() {
   const [remoteVersion, setRemoteVersion] = useState<string | null>(null);
+  const [checkState, setCheckState] = useState<"checking" | "current" | "update" | "failed">(
+    "checking",
+  );
   const [updateState, setUpdateState] = useState<"idle" | "requesting" | "requested">("idle");
   // 诊断开关入口之二（任务 166）：长按版本号 800ms 切换性能诊断
   // 面板，与设置页开关等价，状态持久化在 diagnostics 模块。
@@ -4892,11 +4997,17 @@ function VersionCapsule() {
     (async () => {
       try {
         const r = await api.checkForUpdate({});
-        if (!cancelled && r.hasUpdate && r.remoteVersion) {
+        if (cancelled) return;
+        if (r.hasUpdate && r.remoteVersion) {
           setRemoteVersion(r.remoteVersion);
+          setCheckState("update");
+        } else if (r.remoteVersion) {
+          setCheckState("current");
+        } else {
+          setCheckState("failed");
         }
       } catch {
-        /* silent: grey capsule stays */
+        if (!cancelled) setCheckState("failed");
       }
     })();
     return () => {
@@ -4904,42 +5015,59 @@ function VersionCapsule() {
     };
   }, []);
 
-  if (!remoteVersion) {
-    return (
-      <span
-        className="flex items-center rounded-full px-3.5 text-[13px] font-medium tabular-nums"
-        style={{ background: "var(--surface-2)", color: "var(--dim-2)", height: 34 }}
-        title={`当前版本 v${APP_VERSION}（长按开启/关闭 debug窗口）`}
-        aria-label={`当前版本 ${APP_VERSION}，长按切换 debug窗口`}
-        {...versionLongPressProps}
-      >
-        v{APP_VERSION}
-      </span>
-    );
-  }
+  const description =
+    checkState === "update" && remoteVersion
+      ? `当前 v${APP_VERSION}，发现新版本 v${remoteVersion}`
+      : checkState === "current"
+        ? "已是最新版本"
+        : checkState === "failed"
+          ? "更新检查暂时没成功，稍后再打开设置重试"
+          : "正在检查更新…";
 
   return (
-    <button
-      type="button"
-      disabled={updateState !== "idle"}
-      onClick={async () => {
-        setUpdateState("requesting");
-        try {
-          await api.requestUpdate({ remoteVersion });
-          setUpdateState("requested");
-        } catch {
-          setUpdateState("idle");
-        }
-      }}
-      className="pressable flex items-center gap-1.5 rounded-full px-3.5 text-[13px] font-semibold text-white tabular-nums"
-      style={{ background: "var(--accent)", height: 34, opacity: updateState === "idle" ? 1 : 0.75 }}
-      title={`发现新版本 v${remoteVersion}（当前 v${APP_VERSION}），点击更新，长按切换 debug窗口`}
-      aria-label={`更新到新版本 ${remoteVersion}，长按切换 debug窗口`}
-      {...versionLongPressProps}
-    >
-      <RefreshCw size={14} className={updateState === "requesting" ? "animate-spin" : undefined} />
-      {updateState === "requested" ? "更新中…" : "更新"}
-    </button>
+    <div className="mb-6 rounded-2xl px-3.5 py-3" style={{ background: "var(--surface-2)" }}>
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-sm font-semibold">当前版本</p>
+          <p className="mt-0.5 text-xs leading-relaxed tabular-nums" style={{ color: "var(--dim)" }}>
+            {description}
+          </p>
+        </div>
+        {checkState === "update" && remoteVersion ? (
+          <button
+            type="button"
+            disabled={updateState !== "idle"}
+            onClick={async () => {
+              setUpdateState("requesting");
+              try {
+                await api.requestUpdate({ remoteVersion });
+                setUpdateState("requested");
+              } catch {
+                setUpdateState("idle");
+              }
+            }}
+            className="pressable flex shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[13px] font-semibold text-white tabular-nums"
+            style={{ background: "var(--accent)", height: 34, opacity: updateState === "idle" ? 1 : 0.75 }}
+            title={`发现新版本 v${remoteVersion}（当前 v${APP_VERSION}），点击更新，长按切换 debug窗口`}
+            aria-label={`更新到新版本 ${remoteVersion}，长按切换 debug窗口`}
+            {...versionLongPressProps}
+          >
+            <RefreshCw size={14} className={updateState === "requesting" ? "animate-spin" : undefined} />
+            {updateState === "requested" ? "更新中…" : "更新"}
+          </button>
+        ) : (
+          <span
+            className="flex shrink-0 items-center rounded-full px-3.5 text-[13px] font-medium tabular-nums"
+            style={{ background: "var(--surface)", color: "var(--dim-2)", height: 34 }}
+            title={`当前版本 v${APP_VERSION}（长按开启/关闭 debug窗口）`}
+            aria-label={`当前版本 ${APP_VERSION}，长按切换 debug窗口`}
+            {...versionLongPressProps}
+          >
+            v{APP_VERSION}
+          </span>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -5285,7 +5413,6 @@ const Sidebar = memo(function Sidebar({
       <div className="flex items-center justify-between px-4 pb-1 pt-4">
         <h2 className="text-xl font-bold">成员</h2>
         <div className="flex items-center gap-1.5">
-          <VersionCapsule />
           <button
             type="button"
             onClick={(e) => onOpenSettings(captureExpandOrigin(e.currentTarget))}
@@ -7947,6 +8074,7 @@ function SettingsSheet({
         </>
       }
     >
+      <VersionUpdateCard />
       <div
         className="mb-6 rounded-2xl px-3.5 py-3"
         style={{ background: "var(--surface-2)" }}
@@ -8035,7 +8163,7 @@ function SettingsSheet({
           />
         </label>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-          性能检测与 debug 工具集中放在这个窗口里：打开时，聊天区右下角悬浮显示挂载次数、getState 抓取次数与耗时、变更戳轮询/变化次数与戳询问往返耗时、渲染提交次数、长任务与最近事件日志。默认关闭；开关状态会存档——打开一次以后每次进入都自动打开，关了以后保持关闭，切换立即生效、无需保存；也可以长按侧边栏版本号开关，窗口内的关闭按钮同样会同步存档。关闭后只保留整数计数，不产生额外开销。
+          性能检测与 debug 工具集中放在这个窗口里：打开时，聊天区右下角悬浮显示挂载次数、getState 抓取次数与耗时、变更戳轮询/变化次数与戳询问往返耗时、渲染提交次数、长任务与最近事件日志。默认关闭；开关状态会存档——打开一次以后每次进入都自动打开，关了以后保持关闭，切换立即生效、无需保存；也可以长按上方「当前版本」的版本号开关，窗口内的关闭按钮同样会同步存档。关闭后只保留整数计数，不产生额外开销。
         </p>
       </div>
       <div
@@ -8833,13 +8961,7 @@ const TimelineRows = memo(function TimelineRows({
     {typing.map((s) => {
       const m = memberById.get(s.memberId);
       return m ? (
-        <TypingIndicator
-          key={s.id}
-          signal={s}
-          member={m}
-          assistantAvatarUrl={assistantAvatarUrl}
-          assistantAvatarKey={assistantAvatarKey}
-        />
+        <TypingIndicator key={s.id} signal={s} member={m} />
       ) : null;
     })}
     {exitingTyping
@@ -8851,8 +8973,6 @@ const TimelineRows = memo(function TimelineRows({
             key={s.id}
             signal={s}
             member={m}
-            assistantAvatarUrl={assistantAvatarUrl}
-            assistantAvatarKey={assistantAvatarKey}
             exiting
             onExited={dropExitingTyping}
           />
@@ -9141,8 +9261,11 @@ export function App() {
       void loadOlderMessages();
     }
   }, [viewport, streamReady, measureBelowFold, loadOlderMessages]);
-  const jumpToLatest = useCallback(() => {
-    viewport.latest();
+  // smooth=true only for the 最新消息 capsule tap (task 178):
+  // fast-smooth-scroll to the bottom. Sending your own message
+  // keeps the instant jump.
+  const jumpToLatest = useCallback((smooth = false) => {
+    viewport.latest(smooth);
     setUnreadPillCount(0);
   }, [viewport]);
   /* ---------------------- overlay close-with-fade ---------------------- */
@@ -10150,6 +10273,16 @@ export function App() {
       : [];
   }, [data?.messages, data?.stageEvents, data?.typingSignals, typingActive, visibleMessages]);
 
+  // Task 180 rework (CEO 2026-12-13): assistant signals (assistantNo
+  // set — the assistant is triaging/dispatching, not composing) show
+  // nothing at all: no typing bubble, no floating capsule (it covered
+  // the chat; the stage status bar already shows dispatch progress).
+  // Member signals keep their typing bubble rows.
+  const streamTypingSignals = useMemo(
+    () => activeTypingSignals.filter((s) => s.assistantNo == null),
+    [activeTypingSignals],
+  );
+
   // ESC closes whatever is open, innermost first — popups go through
   // their fade-out close so ESC looks the same as every other close path.
   useEffect(() => {
@@ -10599,7 +10732,7 @@ export function App() {
                         members={data.members}
                         tasks={data.tasks}
                         stageEvents={data.showStageBar === false ? noStageEvents : data.stageEvents}
-                        typing={activeTypingSignals}
+                        typing={streamTypingSignals}
                         ceoId={ceo?.id}
                         rowKeys={rowKeys}
                         flashId={flashId}
@@ -10621,8 +10754,9 @@ export function App() {
                     area's lower right, above the composer, below every
                     popup and the drawer. Shown while the reader is
                     away from the bottom and off-screen arrivals were
-                    counted; tapping jumps to the newest message and
-                    clears the count. A quiet fade-in only.
+                    counted; tapping fast-smooth-scrolls to the
+                    newest message (task 178) and clears the count.
+                    A quiet fade-in only.
                     Task 104: the same pill, same style and spot, also
                     serves as the way back from history — once the
                     reader has scrolled up past more than 10 messages
@@ -10646,7 +10780,7 @@ export function App() {
                         ? `${unreadPillCount} 条新消息，点按查看最新消息`
                         : "最新消息，点按回到底部"
                     }
-                    onClick={jumpToLatest}
+                    onClick={() => jumpToLatest(true)}
                     className="fade-in pressable absolute bottom-3 right-3 z-10 flex items-center gap-1.5 rounded-full py-2 pl-3 pr-3.5 text-sm font-medium shadow-lg"
                     style={{ background: "var(--accent)", color: "var(--on-accent)" }}
                   >

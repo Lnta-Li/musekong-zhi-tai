@@ -239,6 +239,13 @@
       "when": 1797131881110,
       "tag": "0034_add_message_media_thumbnail",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1797159995699,
+      "tag": "0035_append_no_internal_rules_in_group_speech_to_discipline",
+      "breakpoints": true
     }
   ]
 }

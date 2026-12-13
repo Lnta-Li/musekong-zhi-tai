@@ -116,7 +116,13 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
         calls[action] = (calls[action] || 0) + 1;
         requestTimes.push({ action, time: Date.now() });
         let data;
-        if (action === 'getState') data = { ...state, changeStamp: String(stamp) };
+        if (action === 'getState') {
+          // Mutable on purpose: a test can raise this after the
+          // first load (e.g. before a reload) to hold the snapshot
+          // back while it inspects what the persisted seed renders.
+          if (options.stateDelayMs) await wait(options.stateDelayMs);
+          data = { ...state, changeStamp: String(stamp) };
+        }
         if (action === 'getChangeStamp') data = { stamp: String(stamp) };
         if (action === 'getConsoleSettings') data = { discipline: state.discipline, commands: state.commands };
         if (action === 'getMessagesBefore') {
@@ -239,8 +245,18 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
     const typing = [{ id: 1, memberId: 2, assistantNo: delayedAck ? 1 : null, triggerAt, signalAt: triggerAt }];
     await app.poll({ stageEvents: stages.slice(0, 1), typingSignals: typing,
       members: [start.members[0], { ...start.members[1], status: 'working' }] });
-    await page.locator('[role=status][aria-label$="正在输入中"]').waitFor();
+    // Task 180 rework: an assistant signal shows nothing (no typing
+    // bubble, no floating capsule — the stage bar carries dispatch
+    // state); a plain GM signal still shows the typing bubble.
+    if (!delayedAck) {
+      await page.locator('[role=status][aria-label$="正在输入中"]').waitFor();
+    }
     await send.locator('button[aria-label="展开阶段明细"]').waitFor();
+    if (delayedAck) {
+      check(await page.locator('[data-assistant-capsule]').count() === 0 &&
+        await page.locator('[data-row-id^="typing-"]').count() === 0,
+        'assistant signal shows no capsule and no typing row');
+    }
     samples.push(await read('typing/attached'));
     await app.poll({ stageEvents: stages.slice(0, 2) });
     await send.getByText(/正在派发/).first().waitFor();
@@ -264,10 +280,9 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
       await page.locator('[data-message-id="102"] [aria-label="进行中"]').waitFor();
       const blocked = await scroller.evaluate(el => el.inert);
       await page.waitForFunction(() => {
-        const typing = document.querySelector('.typing-dot');
         const task = document.querySelector('[data-message-id="102"] .status-wave-char');
-        return [typing, task].every(el => el?.getAnimations().some(animation =>
-          animation.playState === 'running' && animation.currentTime > 0));
+        return task?.getAnimations().some(animation =>
+          animation.playState === 'running' && animation.currentTime > 0);
       });
       const target = send.locator('button[aria-label="展开阶段明细"]');
       const box = await target.boundingBox();
@@ -295,7 +310,12 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
       messages: [...start.messages.slice(3), sentRow, assignment, reply] });
     await page.locator('[data-message-id="103"] .md-body').waitFor();
     await send.getByText(/处理完成/).first().waitFor();
-    await page.locator('[role=status][aria-label$="正在输入中"]').waitFor({ state: 'hidden' });
+    if (delayedAck) {
+      check(await page.locator('[data-assistant-capsule]').count() === 0,
+        'assistant capsule never appears');
+    } else {
+      await page.locator('[role=status][aria-label$="正在输入中"]').waitFor({ state: 'hidden' });
+    }
     await page.waitForTimeout(1700);
     samples.push(await read('reply'));
     const replacement = [...start.messages.slice(3), sentRow, assignment, reply].map(row =>
@@ -468,6 +488,169 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
     console.log({ stageGap: [stageBefore.gap, stageAfter.gap], growth });
     await app.page.close();
 
+    // Task 182: stage-bar fold/unfold scroll sync. Pinned to the
+    // bottom, clicking 展开 grows the detail region on its WAAPI
+    // curve while the viewport moves scrollTop by the same
+    // measured growth every frame — the gap must stay ~0 at every
+    // sampled frame with no reverse jump (the old follow glide ran
+    // on a different curve/duration: the stream first drifted up,
+    // then the pin yanked it back). Collapse is symmetric. In
+    // reading mode the fold must leave scrollTop untouched.
+    app = await open({
+      ...starting,
+      stageEvents: [stage(1, 'triaged'), stage(2, 'dispatching'), stage(3, 'waiting'), stage(4, 'done')],
+    });
+    check((await metrics(app.page)).gap <= 2, 'stage fold test starts pinned to the bottom');
+    // Painted-state sampling: a ResizeObserver callback runs
+    // after the frame's rAF callbacks (where the viewport's track
+    // writes scrollTop) and before paint, so each read is the
+    // state that actually reaches the screen — an rAF sampler can
+    // land before the track's write in the same frame and record
+    // a one-frame growth step that is never painted.
+    const sampleFold = ms => app.page.evaluate(async duration => {
+      const el = document.querySelector('.chat-scrollbar');
+      const content = el.querySelector('[data-message-scroll-content]');
+      const out = [];
+      const read = () => out.push({
+        top: el.scrollTop, gap: el.scrollHeight - el.clientHeight - el.scrollTop,
+      });
+      read();
+      const ro = new ResizeObserver(read);
+      ro.observe(content);
+      await new Promise(resolve => setTimeout(resolve, duration));
+      ro.disconnect();
+      read();
+      return out;
+    }, ms);
+    const expandSampling = sampleFold(850);
+    await app.page.getByRole('button', { name: '展开阶段明细' }).click();
+    const expandSamples = await expandSampling;
+    check(expandSamples.length > 10, 'pinned expand sampled across the animation');
+    check(Math.max(...expandSamples.map(sample => sample.gap)) <= 3,
+      'pinned expand keeps the gap at ~0 every frame, max ' +
+      Math.max(...expandSamples.map(sample => sample.gap)));
+    check(expandSamples.every((sample, index) =>
+      index === 0 || sample.top >= expandSamples[index - 1].top - 1),
+      'pinned expand never scrolls backwards (no reverse jump)');
+    check(expandSamples[expandSamples.length - 1].top - expandSamples[0].top > 40,
+      'pinned expand actually scrolled up with the growth');
+    check((await metrics(app.page)).gap <= 2, 'pinned expand lands on the bottom');
+    const collapseSampling = sampleFold(800);
+    await app.page.getByRole('button', { name: '收起阶段明细' }).click();
+    const collapseSamples = await collapseSampling;
+    check(Math.max(...collapseSamples.map(sample => sample.gap)) <= 3,
+      'pinned collapse keeps the gap at ~0 every frame, max ' +
+      Math.max(...collapseSamples.map(sample => sample.gap)));
+    check(collapseSamples.every((sample, index) =>
+      index === 0 || sample.top <= collapseSamples[index - 1].top + 1),
+      'pinned collapse never scrolls backwards (no reverse jump)');
+    check((await metrics(app.page)).gap <= 2, 'pinned collapse lands on the bottom');
+    await wheel(app.page, -300);
+    const readTop = (await metrics(app.page)).top;
+    check((await metrics(app.page)).gap > 40, 'reading fold test starts away from the bottom');
+    const readSampling = sampleFold(850);
+    // DOM click: a Playwright click could scroll the button into
+    // view first and move scrollTop before the fold even starts.
+    await app.page.getByRole('button', { name: '展开阶段明细' })
+      .evaluate(el => el.click());
+    const readSamples = await readSampling;
+    check(readSamples.length > 10, 'reading expand sampled across the animation');
+    check(readSamples.every(sample => Math.abs(sample.top - readTop) <= 1),
+      'reading expand freezes scrollTop for the whole fold');
+    check(Math.abs((await metrics(app.page)).top - readTop) <= 1,
+      'reading expand leaves scrollTop unchanged after settling');
+    console.log({
+      foldExpandMaxGap: Math.max(...expandSamples.map(sample => sample.gap)),
+      foldCollapseMaxGap: Math.max(...collapseSamples.map(sample => sample.gap)),
+      foldReadSamples: readSamples.length,
+    });
+    await app.page.close();
+
+    // Task 183 (CEO report 2026-12-13): opening the chat showed no
+    // stage bar at first; a beat later the bar arrived with the
+    // first snapshot and the whole stream bounced (the growth
+    // shoved the bottom open, then the pin yanked it back). Two
+    // halves: (1) a stage bar that arrives LATE, while the stream
+    // is already pinned, must keep the gap at ~0 on every painted
+    // frame with no reverse step — for a settled bar (old stages,
+    // instant growth) and for a live one (the entrance unfold)
+    // alike; (2) the persisted seed must carry stage events, so a
+    // reopened chat renders its bars on the first frame instead of
+    // waiting for the first snapshot.
+    {
+      const late = await open({ ...snapshot(), stageEvents: [] });
+      const sampleLate = ms => late.page.evaluate(async duration => {
+        const el = document.querySelector('.chat-scrollbar');
+        const content = el.querySelector('[data-message-scroll-content]');
+        const out = [];
+        const read = () => out.push({
+          top: el.scrollTop, gap: el.scrollHeight - el.clientHeight - el.scrollTop,
+        });
+        read();
+        const ro = new ResizeObserver(read);
+        ro.observe(content);
+        await new Promise(resolve => setTimeout(resolve, duration));
+        ro.disconnect();
+        read();
+        return out;
+      }, ms);
+      check((await metrics(late.page)).gap <= 2, 'late stage test starts pinned to the bottom');
+      const settledSampling = sampleLate(1200);
+      await late.poll({ stageEvents: [stage(1, 'triaged'), stage(2, 'done')] });
+      await late.page.getByRole('button', { name: '展开阶段明细' }).waitFor();
+      const settledSamples = await settledSampling;
+      check(Math.max(...settledSamples.map(sample => sample.gap)) <= 2,
+        'late settled stage bar keeps the gap at ~0 every frame, max ' +
+        Math.max(...settledSamples.map(sample => sample.gap)));
+      check(settledSamples.every((sample, index) =>
+        index === 0 || sample.top >= settledSamples[index - 1].top - 1),
+        'late settled stage bar never scrolls backwards');
+      const liveSampling = sampleLate(1400);
+      await late.poll({
+        stageEvents: [stage(1, 'triaged'), stage(2, 'done'), {
+          id: 3, stage: 'triaged', messageId: 99, assistantNo: 1,
+          detail: '阶段说明', createdAt: new Date().toISOString(),
+        }],
+      });
+      await late.page.waitForTimeout(200);
+      const liveSamples = await liveSampling;
+      check(Math.max(...liveSamples.map(sample => sample.gap)) <= 2,
+        'late live stage bar keeps the gap at ~0 every frame, max ' +
+        Math.max(...liveSamples.map(sample => sample.gap)));
+      check(liveSamples.every((sample, index) =>
+        index === 0 || sample.top >= liveSamples[index - 1].top - 1),
+        'late live stage bar never scrolls backwards (no clamp drop, no yank back)');
+      console.log({
+        lateSettledMaxGap: Math.max(...settledSamples.map(sample => sample.gap)),
+        lateLiveMaxGap: Math.max(...liveSamples.map(sample => sample.gap)),
+        lateLiveFrames: liveSamples.length,
+      });
+      await late.page.close();
+
+      const seedOptions = { stateDelayMs: 0 };
+      const seeded = await open(
+        { ...snapshot(), stageEvents: [stage(1, 'triaged'), stage(2, 'done')] },
+        seedOptions,
+      );
+      await seeded.page.getByRole('button', { name: '展开阶段明细' }).waitFor();
+      // The cache write is debounced + idle-scheduled; give it time.
+      await seeded.page.waitForTimeout(4500);
+      const seedEventCount = await seeded.page.evaluate(() => {
+        const raw = window.localStorage.getItem('muse-console-state-v3');
+        return raw ? (JSON.parse(raw).state.stageEvents ?? []).length : -1;
+      });
+      check(seedEventCount > 0, 'persisted seed carries stage events, found ' + seedEventCount);
+      // Hold the next snapshot back: whatever renders now can only
+      // come from the seed.
+      seedOptions.stateDelayMs = 4000;
+      await seeded.page.reload();
+      await seeded.page.waitForTimeout(600);
+      check(await seeded.page.getByRole('button', { name: '展开阶段明细' }).count() > 0,
+        'stage bar renders from the seed before the first snapshot returns');
+      check((await metrics(seeded.page)).gap <= 2, 'seeded open starts pinned to the bottom');
+      await seeded.page.close();
+    }
+
     app = await open(starting);
     await wheel(app.page, -450);
     await app.page.evaluate(() => {
@@ -550,7 +733,14 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
     // message below the fold (gap 54) for good. Fresh createdAt so
     // the entrance actually plays.
     await app.poll({ typingSignals: [{ id: 2, memberId: 2, assistantNo: 1, triggerAt: date(101), signalAt: date(101) }] });
-    await app.page.getByRole('status', { name: /正在输入/ }).waitFor();
+    // Task 180 rework: the assistant signal shows nothing at all —
+    // no floating capsule covering the chat, no typing row in the
+    // stream; the stage status bar carries the dispatch state.
+    await app.page.waitForTimeout(450);
+    check(await app.page.locator('[data-assistant-capsule]').count() === 0,
+      'assistant signal shows no floating capsule');
+    check(await app.page.locator('[data-row-id^="typing-"]').count() === 0,
+      'assistant signal leaves no typing row in the stream');
     await app.poll({
       typingSignals: [],
       stageEvents: [{
@@ -567,8 +757,9 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
     // used to abort the bottom-follow glide halfway and leave the
     // stream offset above the bottom for good.
     await app.poll({ typingSignals: [{ id: 3, memberId: 2, assistantNo: 1, triggerAt: date(101), signalAt: date(101) }] });
-    await app.page.getByRole('status', { name: /正在输入/ }).waitFor();
     await app.page.waitForTimeout(700);
+    check(await app.page.locator('[data-assistant-capsule]').count() === 0,
+      'assistant signal still shows no capsule before the reply lands');
     const sentRow171 = { ...message(101), senderId: 1 };
     const assignment171 = { ...message(102), kind: 'assignment', taskId: 7, body: '' };
     await app.poll({
@@ -583,6 +774,14 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
     await app.page.waitForTimeout(1500);
     check((await metrics(app.page)).gap <= 2,
       'simultaneous task card + reply with typing exit stays pinned after tap mid-entrance');
+    // Task 179: version + 更新 moved from the sidebar header into the
+    // settings sheet's first card — no update button before opening
+    // settings, and the card (current version + blue 更新) inside it.
+    check(await app.page.getByRole('button', { name: /更新到新版本/ }).count() === 0,
+      'no update button in the sidebar header');
+    await app.page.getByRole('button', { name: '设置', exact: true }).click();
+    await app.page.getByText('当前版本', { exact: true }).waitFor();
+    await app.page.getByText(/发现新版本 v0\.99\.1211-2/).waitFor();
     await app.page.getByRole('button', { name: /更新到新版本/ }).waitFor();
     console.log({ rowCounts, latestGap: (await metrics(app.page)).gap });
     await app.page.close();

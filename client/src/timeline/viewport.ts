@@ -53,6 +53,17 @@ const followEase = cubicBezier(0.32, 0.72, 0.24, 1);
 function followDuration(delta: number) {
   return Math.round(Math.min(520, Math.max(300, 260 + delta * 0.35)));
 }
+// Explicit pill tap (task 178, CEO 2026-12-13): clicking the
+// 最新消息 capsule fast-smooth-scrolls to the bottom instead of
+// teleporting. The distance can be many viewports, so the
+// duration scales with screens travelled but caps hard — the
+// whole trip stays quick (240–480ms) however far up the reader
+// was, on the same ease-out curve as the follow glide (fast
+// start, gentle landing exactly on the bottom).
+function latestDuration(delta: number, viewportHeight: number) {
+  const screens = delta / Math.max(1, viewportHeight);
+  return Math.round(Math.min(480, Math.max(240, 200 + screens * 90)));
+}
 function reducedMotionPreferred() {
   return (
     typeof window !== "undefined" &&
@@ -91,6 +102,17 @@ export class TimelineViewport {
   // Set by latest()/attach so the next pin lands instantly (an
   // explicit jump and the first paint are not entrances).
   private snapNextPin = false;
+  // Explicit pill-tap glide (task 178): latest(true) brakes any
+  // leftover momentum for one frame, then glides to the bottom
+  // on the follow curve. While this is set (brake frame pending
+  // or glide running) the pin must not snap or restart the
+  // interpolation, and residual momentum steps must not snap
+  // back either — the glide writes absolute curve positions
+  // every frame, so a coast step cannot accumulate, and the
+  // landing is exact. A deliberate grab on the scroller
+  // (touch/pointer/scroll-up key) cancels it into reading,
+  // like interrupting a native smooth scroll.
+  private latestGlide = false;
   // Bottom-pinning rule (task 171, CEO 2026-12-13): once the stream
   // sits at the very bottom it stays there through ANY geometry
   // change — stage bar appearing/updating/expanding/collapsing, new
@@ -133,12 +155,24 @@ export class TimelineViewport {
   private momentumGuardCap = 0;
   // Pending overflow restore from latest()'s momentum brake.
   private momentumBrakeRestore: (() => void) | null = null;
+  // Stage-bar fold/unfold scroll sync (task 182, CEO 2026-12-13):
+  // while a fold animation is tracked (trackAnimatedHeight), this
+  // holds its stop function. The track owns scrollTop for the
+  // fold's duration: pinBottom must not start a competing follow
+  // glide from a coarse resize step, and reconcile must not run
+  // its reading-mode anchor adjustment — the glide's curve and
+  // duration never matched the region's own height animation, so
+  // mid-fold the growth outran the follow, the bottom gaped open,
+  // and the pin then yanked the stream back down (the visible
+  // bounce on tapping 展开 while pinned).
+  private heightTrackStop: (() => void) | null = null;
   mode: ViewportMode = "following";
 
   get revision() { return this.generation; }
 
   attach(element: HTMLDivElement, onGesture: () => void, onGeometry: () => void) {
     this.element = element;
+    activeTimelineViewport = this;
     this.content = element.querySelector("[data-message-scroll-content]");
     // A gesture alone never leaves the bottom (see awayGestureAt):
     // it only arms the away detection and, while reading, rebases
@@ -190,12 +224,16 @@ export class TimelineViewport {
     const touchstart = (event: TouchEvent) => {
       // A finger landing on the scroller is a deliberate grab (and
       // brakes native momentum by itself): the leftover-momentum
-      // guard from a pill tap ends here (task 176).
+      // guard from a pill tap ends here (task 176). It also
+      // interrupts a pill-tap glide mid-flight (task 178) — the
+      // reader is taking over the stream.
       this.momentumGuardUntil = 0;
+      this.interruptLatestGlide();
       this.touchY = event.touches[0]?.clientY ?? null;
       // Direction unknown yet: a plain tap must neither cancel a
-      // glide nor leave the bottom. touchmove arms away detection
-      // once the drag direction is known.
+      // follow glide nor leave the bottom (a pill-tap glide is
+      // the exception, interrupted above). touchmove arms away
+      // detection once the drag direction is known.
       this.awayGestureAt = 0;
       this.generation++;
       if (this.mode === "jumping") {
@@ -220,6 +258,7 @@ export class TimelineViewport {
     };
     const pointerdown = (event: PointerEvent) => {
       this.momentumGuardUntil = 0;
+      this.interruptLatestGlide();
       this.pointerY = event.clientY;
       // A press alone (tap, stage-bar toggle, long-press menu) is
       // not scrolling away; only a drag that actually moves the
@@ -258,6 +297,7 @@ export class TimelineViewport {
         event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home" ||
         (event.key === " " && event.shiftKey);
       this.momentumGuardUntil = 0;
+      if (away) this.interruptLatestGlide();
       gesture(away);
     };
     element.addEventListener("wheel", wheel, { passive: true });
@@ -291,6 +331,8 @@ export class TimelineViewport {
       element.removeEventListener("pointercancel", pointerend);
       element.removeEventListener("keydown", keydown);
       this.cancelGlide();
+      this.releaseHeightTrack();
+      if (activeTimelineViewport === this) activeTimelineViewport = null;
       this.observer?.disconnect();
       this.observer = null;
       this.element = null;
@@ -306,6 +348,7 @@ export class TimelineViewport {
       this.pointerY = null;
       this.momentumGuardUntil = 0;
       this.momentumGuardCap = 0;
+      this.latestGlide = false;
       this.momentumBrakeRestore?.();
       this.momentumBrakeRestore = null;
     };
@@ -407,10 +450,17 @@ export class TimelineViewport {
         this.capture();
         return;
       }
-      if (this.momentumGuardActive() && el.scrollTop < this.positionedAt - 1) {
+      if (
+        this.momentumGuardActive() &&
+        !this.latestGlide &&
+        el.scrollTop < this.positionedAt - 1
+      ) {
         // Leftover momentum step (task 176): snap straight back —
         // gliding back on the entrance ease while momentum keeps
         // stepping up is exactly the up/down twitch reported.
+        // During a pill-tap glide (task 178) there is no snap:
+        // the glide's absolute per-frame writes override the
+        // coast step and land exactly, so nothing accumulates.
         this.extendMomentumGuard();
         this.snapNextPin = true;
       }
@@ -429,6 +479,7 @@ export class TimelineViewport {
     this.awayGestureAt = 0;
     this.momentumGuardUntil = 0;
     this.cancelGlide();
+    this.releaseHeightTrack();
     this.mode = "jumping";
     this.capture();
     return ++this.generation;
@@ -448,15 +499,35 @@ export class TimelineViewport {
     return Boolean(el && target && el.contains(target));
   }
 
-  latest() {
+  // Jump to the latest message. By default this lands instantly
+  // (sending your own message, first paint catch-up). With
+  // smooth=true — the 最新消息 capsule tap (task 178) — it
+  // fast-smooth-scrolls to the bottom instead: brake any
+  // leftover momentum first (below), then glide on the follow
+  // curve over latestDuration, landing exactly on the bottom.
+  // Reduced motion, no rAF, or already at the bottom fall back
+  // to the instant write.
+  latest(smooth = false) {
     ++this.generation;
     this.awayGestureAt = 0;
     this.cancelGlide();
+    this.releaseHeightTrack();
     this.mode = "following";
     this.capture();
-    // An explicit jump to the latest message lands instantly; the
-    // glide is only for growth that arrives while already following.
-    this.snapNextPin = true;
+    const el = this.element;
+    const delta = el ? this.maxScroll() - el.scrollTop : 0;
+    const wantSmooth =
+      smooth &&
+      el != null &&
+      delta > 0.5 &&
+      !reducedMotionPreferred() &&
+      typeof requestAnimationFrame === "function";
+    this.snapNextPin = !wantSmooth;
+    // Set before the brake frame so reconcile/onScroll during
+    // that frame neither snap nor start a follow glide; the
+    // brake-restore frame starts the pill glide (pinBottom is
+    // the fallback if that frame never lands).
+    this.latestGlide = wantSmooth;
     // Brake leftover native momentum before writing the bottom
     // (task 176): if the reader flicked toward older messages and
     // tapped the pill while the scroller was still coasting, the
@@ -466,11 +537,12 @@ export class TimelineViewport {
     // cancel momentum on iOS/WebKit, but making the element
     // momentarily non-scrollable does; restore on the next frame
     // and re-pin in case a step landed in between. The guard
-    // covers WebViews where the brake does not take.
+    // covers WebViews where the brake does not take. The smooth
+    // path brakes the same way, then glides from wherever the
+    // stream sits once the coast is stopped (task 178).
     const now = Date.now();
     this.momentumGuardUntil = now + 1000;
     this.momentumGuardCap = now + 2500;
-    const el = this.element;
     if (el && typeof requestAnimationFrame === "function") {
       this.momentumBrakeRestore?.();
       const previousOverflowY = el.style.overflowY;
@@ -489,8 +561,21 @@ export class TimelineViewport {
       };
       this.momentumBrakeRestore = restore;
       requestAnimationFrame(() => {
+        // A newer latest() already restored this brake and armed
+        // its own; this stale frame must not re-pin (it could
+        // snap a smooth glide the newer tap just started).
+        const wasCurrent = this.momentumBrakeRestore === restore;
         restore();
+        if (!wasCurrent) return;
         if (this.element === el && this.mode === "following") {
+          if (this.latestGlide) {
+            // Coast braked: start the fast smooth scroll from
+            // the current position to the live bottom.
+            this.startGlide(
+              latestDuration(this.maxScroll() - el.scrollTop, el.clientHeight),
+            );
+            return;
+          }
           // Snap only a leftover-momentum displacement (moved up
           // from the pinned spot); plain growth since the jump —
           // e.g. the just-sent row's entrance — keeps its glide.
@@ -502,7 +587,7 @@ export class TimelineViewport {
         }
       });
     }
-    this.reconcile();
+    if (!wantSmooth) this.reconcile();
   }
 
   belowFoldCount() {
@@ -510,6 +595,100 @@ export class TimelineViewport {
     const bottom = this.viewportTop() + this.element.clientHeight;
     return this.rows.length - firstMatching(this.rows.length,
       (index) => this.rows[index]!.getBoundingClientRect().top >= bottom);
+  }
+
+  // Track a running height animation (the stage bar's fold/unfold,
+  // task 182): `measure` returns the animated element's current
+  // height, read live every frame. Two modes, decided by where the
+  // stream sits when the animation starts:
+  // - Following (pinned to the bottom): a rAF loop writes
+  //   scrollTop = startScroll + (measured height − start height)
+  //   every frame, so the scroll position follows the growth on
+  //   the animation's OWN curve — the bottom never moves, the
+  //   stream rolls up exactly as fast as the region opens (and
+  //   back down as it folds). No second easing, no coarse resize
+  //   step, no yank back at the end.
+  // - Reading (scrolled up into history): nothing is written at
+  //   all — scrollTop stays frozen for the fold's whole duration
+  //   and the region simply extends downward, pushing the content
+  //   below it down; reconcile's anchor adjustment stands down
+  //   while the track is held (see there), and stop() rebases the
+  //   anchors at the landed geometry.
+  // The caller (the stage bar) stops the track when its animation
+  // lands, or when a reverse tap supersedes it; stop() settles a
+  // following stream exactly on the bottom and rebases anchors.
+  // If the reader scrolls away mid-fold, the loop notices the mode
+  // flip and releases silently — their scroll is never fought.
+  trackAnimatedHeight(measure: () => number, followingOnly = false): () => void {
+    const el = this.element;
+    if (!el) return () => {};
+    // followingOnly (stage-bar entrance): the track exists to keep a
+    // pinned stream glued to the bottom while the height animates.
+    // In reading mode there is nothing to glue — registering the
+    // track would only stand the anchor adjustment down and let
+    // growth above the reader shift their view, so don't register.
+    if (followingOnly && this.mode !== "following") return () => {};
+    this.releaseHeightTrack();
+    this.cancelGlide();
+    const startScroll = el.scrollTop;
+    const startHeight = measure();
+    let raf = 0;
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+      if (this.heightTrackStop === stop) this.heightTrackStop = null;
+      if (!this.element) return;
+      if (this.mode === "following") this.write(this.maxScroll());
+      this.capture();
+    };
+    this.heightTrackStop = stop;
+    if (this.mode === "following" && typeof requestAnimationFrame === "function") {
+      const step = () => {
+        raf = 0;
+        if (stopped) return;
+        if (!this.element || this.mode !== "following") {
+          // The reader took over mid-fold (or the view went
+          // away): release without a settle write against them.
+          stopped = true;
+          if (this.heightTrackStop === stop) this.heightTrackStop = null;
+          return;
+        }
+        this.write(startScroll + (measure() - startHeight));
+        this.capture();
+        raf = requestAnimationFrame(step);
+      };
+      raf = requestAnimationFrame(step);
+    }
+    return stop;
+  }
+
+  // Arm a one-shot instant pin for the next pinBottom, only while
+  // following. A stage bar that mounts SETTLED (its stages are
+  // history — the first snapshot after opening the chat, a history
+  // page, the 显示状态条 switch flipped back on) grows its row by
+  // the bar's full height inside one commit. The follow glide is
+  // built to chase growth that is itself spread over an entrance
+  // animation; against instant growth it just lags — the bottom
+  // gaps open by the bar's height, then the glide (or a clamp)
+  // yanks the stream back: the visible bounce on a late-appearing
+  // stage bar. Snapping in the same commit keeps the gap at 0 on
+  // every painted frame. The flag is consumed by the first
+  // pinBottom that runs, which the app-level commit layout effect
+  // issues in this very commit (child layout effects run first),
+  // so it can never linger into an unrelated later entrance; in
+  // reading mode nothing is armed and the anchor logic owns the
+  // position, as before.
+  snapNextPinIfFollowing() {
+    if (this.mode === "following") this.snapNextPin = true;
+  }
+
+  private releaseHeightTrack() {
+    const stop = this.heightTrackStop;
+    this.heightTrackStop = null;
+    stop?.();
   }
 
   private viewportTop() {
@@ -565,11 +744,14 @@ export class TimelineViewport {
       } else {
         if (
           this.momentumGuardActive() &&
+          !this.latestGlide &&
           nativeDelta < -1 &&
           el.scrollTop < this.positionedAt - 1
         ) {
           // Leftover momentum landed before its scroll event
           // (task 176): snap back, never glide against the coast.
+          // A pill-tap glide (task 178) is exempt: its absolute
+          // per-frame writes override the step (see onScroll).
           this.extendMomentumGuard();
           this.snapNextPin = true;
         }
@@ -601,6 +783,16 @@ export class TimelineViewport {
       this.pinBottom();
       return;
     }
+    if (this.heightTrackStop) {
+      // A stage-bar fold is animating in reading mode (task 182):
+      // scrollTop is frozen for its duration — the region extends
+      // downward and pushes the content below it down, so no
+      // anchor adjustment may compensate the growth (growth above
+      // the anchor rows would otherwise be written straight into
+      // scrollTop). The track's stop() rebases the anchors at the
+      // landed geometry.
+      return;
+    }
     const saved = this.anchors.find(({ key }) => this.byKey.has(key));
     if (!saved) {
       this.capture();
@@ -628,6 +820,17 @@ export class TimelineViewport {
     if (this.glideRaf) cancelAnimationFrame(this.glideRaf);
     this.glideRaf = 0;
     this.glidePausedAt = 0;
+    this.latestGlide = false;
+  }
+
+  // The reader grabbed the stream during a pill-tap glide
+  // (task 178): stop where they caught it and hand control
+  // back — reading, unless the glide had effectively arrived.
+  // The caller's own capture() then records the anchors.
+  private interruptLatestGlide() {
+    if (!this.latestGlide) return;
+    this.cancelGlide();
+    this.mode = this.gap <= 2 ? "following" : "reading";
   }
 
   // Pin to the bottom. Small growth while following (a tail row's
@@ -640,12 +843,39 @@ export class TimelineViewport {
   // Anything else — an explicit snap request (latest()/attach), a
   // shrink (typing collapsing, composer growth), a jump larger
   // than the viewport (first load, catch-up), reduced motion —
-  // writes the bottom directly, exactly as before.
+  // writes the bottom directly, exactly as before. The one
+  // exception is a pill-tap glide (task 178): however large the
+  // gap, it smooth-scrolls (fast, capped duration) and the pin
+  // never snaps or restarts it mid-flight.
   private pinBottom() {
     const el = this.element;
     if (!el) return;
+    if (this.latestGlide) {
+      this.snapNextPin = false;
+      if (this.glideRaf) {
+        this.capture();
+        return;
+      }
+      // Brake frame still pending: its restore starts the glide.
+      if (this.momentumBrakeRestore) return;
+      // The brake frame never landed (hidden tab): start here
+      // rather than strand the stream away from the bottom.
+      this.startGlide(
+        latestDuration(this.maxScroll() - el.scrollTop, el.clientHeight),
+      );
+      return;
+    }
     const snap = this.snapNextPin;
     this.snapNextPin = false;
+    if (this.heightTrackStop) {
+      // A stage-bar fold owns the bottom right now (task 182):
+      // its track loop writes the exact position every frame on
+      // the fold's own curve. The pin must not start a competing
+      // glide from a coarse resize step — that fight (growth
+      // outrunning the glide, then the yank back) was the bounce.
+      this.capture();
+      return;
+    }
     const max = this.maxScroll();
     const delta = max - el.scrollTop;
     if (
@@ -667,15 +897,33 @@ export class TimelineViewport {
       this.capture();
       return;
     }
+    this.startGlide(followDuration(delta));
+  }
+
+  // The shared glide loop: follow growth (pinBottom) and the
+  // pill-tap smooth scroll (latest(true), task 178) both
+  // interpolate scrollTop toward the live bottom on
+  // requestAnimationFrame; they differ only in duration and in
+  // how large a gap may glide instead of snapping.
+  private startGlide(duration: number) {
+    const el = this.element;
+    if (!el) return;
+    if (this.maxScroll() - el.scrollTop <= 0.5) {
+      this.latestGlide = false;
+      this.write(this.maxScroll());
+      this.capture();
+      return;
+    }
     this.glideFrom = el.scrollTop;
     this.glideStart = performance.now();
-    this.glideDuration = followDuration(delta);
+    this.glideDuration = duration;
     this.glideGeneration = this.generation;
     this.glidePausedAt = 0;
     const step = (now: number) => {
       this.glideRaf = 0;
       if (!this.element || this.mode !== "following") {
         this.glidePausedAt = 0;
+        this.latestGlide = false;
         return;
       }
       // A gesture mid-glide (tap, touch, wheel toward the bottom,
@@ -700,6 +948,7 @@ export class TimelineViewport {
         // onScroll needs to flip to reading.
         if (this.element.scrollTop < this.positionedAt - 1) {
           this.glidePausedAt = 0;
+          this.latestGlide = false;
           return;
         }
         if (!this.glidePausedAt) this.glidePausedAt = now;
@@ -710,9 +959,13 @@ export class TimelineViewport {
         this.glidePausedAt = 0;
         this.glideFrom = this.element.scrollTop;
         this.glideStart = now;
-        this.glideDuration = followDuration(
-          Math.max(0, this.maxScroll() - this.element.scrollTop),
+        const resumeDelta = Math.max(
+          0,
+          this.maxScroll() - this.element.scrollTop,
         );
+        this.glideDuration = this.latestGlide
+          ? latestDuration(resumeDelta, this.element.clientHeight)
+          : followDuration(resumeDelta);
       }
       if (this.generation !== this.glideGeneration) {
         this.glideGeneration = this.generation;
@@ -728,15 +981,23 @@ export class TimelineViewport {
       // Landed on the curve's end: if the bottom is still moving
       // (a taller row still opening, a second entrance stacked
       // behind it), chase the remaining gap with a fresh glide
-      // from the current position; otherwise settle exactly.
+      // from the current position; otherwise settle exactly. A
+      // pill-tap glide chases however far the bottom moved
+      // while it travelled — it never snaps the last stretch.
       const remaining = target - this.element.scrollTop;
-      if (remaining > 0.5 && remaining <= this.element.clientHeight) {
+      if (
+        remaining > 0.5 &&
+        (this.latestGlide || remaining <= this.element.clientHeight)
+      ) {
         this.glideFrom = this.element.scrollTop;
         this.glideStart = performance.now();
-        this.glideDuration = followDuration(remaining);
+        this.glideDuration = this.latestGlide
+          ? latestDuration(remaining, this.element.clientHeight)
+          : followDuration(remaining);
         this.glideRaf = requestAnimationFrame(step);
         return;
       }
+      this.latestGlide = false;
       this.write(target);
       this.capture();
       this.glidePausedAt = 0;
@@ -753,4 +1014,30 @@ export class TimelineViewport {
     el.scrollTop = clamped;
     this.expectedScroll = el.scrollTop;
   }
+}
+
+// The app mounts exactly one timeline viewport; attach() registers
+// it here so a deeply nested row (the stage bar, several memoized
+// components below the screen that owns the instance) can hand its
+// fold/unfold height animation to the viewport's scroll sync
+// without threading the instance through every row in between.
+// Returns the track's stop function, or null when no viewport is
+// attached (the fold then animates unsynced, as before).
+let activeTimelineViewport: TimelineViewport | null = null;
+
+export function trackTimelineHeight(
+  measure: () => number,
+  followingOnly = false,
+): (() => void) | null {
+  return activeTimelineViewport
+    ? activeTimelineViewport.trackAnimatedHeight(measure, followingOnly)
+    : null;
+}
+
+// Companion for a SETTLED stage bar mounting (see
+// snapNextPinIfFollowing): arm the one-shot instant pin so the
+// growth lands in the same commit as the pin. No-op when no
+// viewport is attached or the reader is up in history.
+export function snapTimelineToBottom(): void {
+  activeTimelineViewport?.snapNextPinIfFollowing();
 }

@@ -216,7 +216,115 @@ const assert = require('node:assert/strict');
       await frame();
       const wheelAfterGuardMode = viewport.mode;
       const wheelAfterGuardGap = viewport.gap;
+      // Pill-tap fast smooth scroll (task 178): latest(true)
+      // glides to the bottom instead of teleporting — through
+      // intermediate positions, monotonically, landing exactly
+      // on the bottom within the capped duration however far
+      // away the reader was. Residual momentum steps during
+      // must not snap it to the bottom, and a deliberate grab
+      // mid-glide interrupts it into reading.
+      const dragAway = async (distance) => {
+        touch('touchstart', 100);
+        touch('touchmove', 170);
+        sc.scrollTop -= distance;
+        await frame();
+        touch('touchend', 170);
+      };
+      viewport.latest();
+      await frame();
+      await dragAway(3000);
+      const smoothStartGap = viewport.gap;
+      const smoothT0 = performance.now();
+      viewport.latest(true);
+      const smoothSamples = [];
+      while (viewport.gap > 0 && performance.now() - smoothT0 < 1500) {
+        await frame();
+        smoothSamples.push(sc.scrollTop);
+      }
+      const smoothMs = performance.now() - smoothT0;
+      const smoothFinalGap = viewport.gap;
+      const smoothMode = viewport.mode;
+      await dragAway(3000);
+      viewport.latest(true);
+      await frame();
+      let smoothMomentumMinGap = Infinity;
+      for (let i = 0; i < 6; i++) {
+        sc.scrollTop -= 60;
+        sc.dispatchEvent(new Event('scroll'));
+        smoothMomentumMinGap = Math.min(smoothMomentumMinGap, viewport.gap);
+        await frame();
+      }
+      const smoothMomentumFinalGap = await waitBottom();
+      const smoothMomentumMode = viewport.mode;
+      await dragAway(3000);
+      viewport.latest(true);
+      await waitMs(90);
+      const smoothInterruptMidGap = viewport.gap;
+      touch('touchstart', 200);
+      touch('touchend', 200);
+      await waitMs(700);
+      const smoothInterruptGap = viewport.gap;
+      const smoothInterruptMode = viewport.mode;
+      // Stage-bar fold scroll sync (task 182): while a height
+      // animation is tracked, a pinned stream's scrollTop follows
+      // the measured height frame by frame — the same curve the
+      // height itself animates on — so the gap stays ~0 with no
+      // reverse jump in either direction; in reading mode the
+      // track freezes scrollTop outright, even for growth above
+      // the anchor rows, which the anchor reconcile would
+      // otherwise compensate by writing scrollTop.
+      const sampleTrack = async (durationMs, collect) => {
+        await new Promise(resolve => {
+          const start = performance.now();
+          const tick = () => {
+            collect();
+            if (performance.now() - start > durationMs) resolve();
+            else requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        });
+      };
+      viewport.latest();
+      await frame();
+      const foldGaps = [];
+      const foldTops = [];
+      const stopFold = viewport.trackAnimatedHeight(() => tail().getBoundingClientRect().height);
+      const foldAnim = tail().animate(
+        [{ height: '1260px' }, { height: '1560px' }],
+        { duration: 520, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' });
+      await sampleTrack(700, () => { foldGaps.push(viewport.gap); foldTops.push(sc.scrollTop); });
+      await foldAnim.finished;
+      stopFold();
+      const foldEndGap = viewport.gap;
+      const unfoldGaps = [];
+      const unfoldTops = [];
+      const stopUnfold = viewport.trackAnimatedHeight(() => tail().getBoundingClientRect().height);
+      const unfoldAnim = tail().animate(
+        [{ height: '1560px' }, { height: '1260px' }],
+        { duration: 440, easing: 'cubic-bezier(0.32, 0.72, 0.24, 1)', fill: 'forwards' });
+      await sampleTrack(640, () => { unfoldGaps.push(viewport.gap); unfoldTops.push(sc.scrollTop); });
+      await unfoldAnim.finished;
+      stopUnfold();
+      const unfoldEndGap = viewport.gap;
+      await dragAway(600);
+      const readStartTop = sc.scrollTop;
+      const readFirst = content.firstElementChild;
+      const stopRead = viewport.trackAnimatedHeight(() => readFirst.getBoundingClientRect().height);
+      const readAnim = readFirst.animate(
+        [{ height: '80px' }, { height: '320px' }],
+        { duration: 520, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' });
+      const readTops = [];
+      await sampleTrack(700, () => { readTops.push(sc.scrollTop); });
+      await readAnim.finished;
+      stopRead();
+      const readEndTop = sc.scrollTop;
+      const readMode = viewport.mode;
       return {
+        foldGaps, foldTops, foldEndGap, unfoldGaps, unfoldTops, unfoldEndGap,
+        readTops, readStartTop, readEndTop, readMode,
+        smoothStartGap, smoothSamples, smoothMs, smoothFinalGap, smoothMode,
+        smoothMomentumMinGap, smoothMomentumFinalGap, smoothMomentumMode,
+        smoothInterruptMidGap, smoothInterruptGap, smoothInterruptMode,
         brakeOverflow, restoredOverflow, momentumMaxGap, momentumMode,
         wheelMomentumMode, wheelMomentumGap,
         grabAfterLatestMode, grabAfterLatestGap,
@@ -267,6 +375,40 @@ const assert = require('node:assert/strict');
     assert.ok(result.grabAfterLatestGap > 100, 'touch drag after latest() moves away');
     assert.equal(result.wheelAfterGuardMode, 'reading', 'wheel-up leaves once the momentum guard expires');
     assert.ok(result.wheelAfterGuardGap > 100, 'wheel-up after guard moves away');
+    assert.ok(result.smoothStartGap > 2000, 'smooth scroll starts far from the bottom');
+    assert.ok(result.smoothSamples.length >= 5, 'pill tap passes through intermediate positions, no teleport');
+    assert.ok(result.smoothSamples.every((value, index) =>
+      index === 0 || value >= result.smoothSamples[index - 1] - 1),
+      'pill-tap glide moves monotonically toward the bottom');
+    assert.ok(result.smoothMs < 900, 'pill-tap glide is fast (capped duration)');
+    assert.equal(result.smoothFinalGap, 0, 'pill-tap glide lands exactly on the bottom');
+    assert.equal(result.smoothMode, 'following', 'pill-tap glide ends following');
+    assert.ok(result.smoothMomentumMinGap > 0, 'residual momentum during the glide does not snap to the bottom');
+    assert.equal(result.smoothMomentumFinalGap, 0, 'glide with residual momentum still lands on the bottom');
+    assert.equal(result.smoothMomentumMode, 'following', 'glide with residual momentum ends following');
+    assert.ok(result.smoothInterruptMidGap > 200, 'glide was underway when the grab landed');
+    assert.ok(result.smoothInterruptGap > 200, 'grab mid-glide stops the smooth scroll');
+    assert.equal(result.smoothInterruptMode, 'reading', 'grab mid-glide hands control back to the reader');
+    assert.ok(result.foldTops[result.foldTops.length - 1] - result.foldTops[0] > 200,
+      'tracked expand actually grew the stream');
+    assert.ok(result.foldGaps.every(gap => gap <= 2),
+      'tracked expand keeps the bottom pinned every frame, max gap ' + Math.max(...result.foldGaps));
+    assert.ok(result.foldTops.every((value, index) =>
+      index === 0 || value >= result.foldTops[index - 1] - 1),
+      'tracked expand never scrolls backwards (no reverse jump)');
+    assert.equal(result.foldEndGap, 0, 'tracked expand lands exactly on the bottom');
+    assert.ok(result.unfoldGaps.every(gap => gap <= 2),
+      'tracked collapse keeps the bottom pinned every frame, max gap ' + Math.max(...result.unfoldGaps));
+    assert.ok(result.unfoldTops.every((value, index) =>
+      index === 0 || value <= result.unfoldTops[index - 1] + 1),
+      'tracked collapse never scrolls backwards (no reverse jump)');
+    assert.equal(result.unfoldEndGap, 0, 'tracked collapse lands exactly on the bottom');
+    assert.ok(result.readTops.length > 10, 'reading-mode track sampled across the animation');
+    assert.ok(result.readTops.every(top => Math.abs(top - result.readStartTop) <= 1),
+      'tracked growth in reading mode never moves scrollTop');
+    assert.ok(Math.abs(result.readEndTop - result.readStartTop) <= 1,
+      'reading-mode track leaves scrollTop unchanged after settling');
+    assert.equal(result.readMode, 'reading', 'reading-mode track does not flip the mode');
     console.log(result);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode=1; });
