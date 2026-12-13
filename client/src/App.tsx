@@ -4451,10 +4451,26 @@ function MemberRow({
 // last cell is the add-member entry. Each cell is the Gemini scheme:
 // circular avatar with a floating name capsule below it, status dot
 // before the name inside the capsule, no department/status text.
-function MemberGridContent({ member }: { member: Member }) {
+function MemberGridContent({
+  member,
+  bouncing = false,
+  onBounceEnd,
+}: {
+  member: Member;
+  bouncing?: boolean;
+  onBounceEnd?: () => void;
+}) {
   return (
     <span className="flex flex-col items-center">
-      <Avatar member={member} size={54} />
+      {/* Task 156: hover scales only this avatar wrapper (theme.css
+          .member-grid-avatar); a click adds .is-bouncing for one
+          shrink-and-recover bounce. */}
+      <span
+        className={`member-grid-avatar${bouncing ? " is-bouncing" : ""}`}
+        onAnimationEnd={onBounceEnd}
+      >
+        <Avatar member={member} size={54} />
+      </span>
       <span
         className="relative z-10 -mt-3 flex max-w-full items-center gap-1 rounded-full px-2 py-[3px]"
         style={{
@@ -4485,16 +4501,77 @@ function MemberGridCell({
   ) => void;
   onPressStart: (e: RPointerEvent<HTMLButtonElement>, m: Member) => void;
 }) {
+  // Task 156: one shrink-and-recover bounce per click; the class is
+  // dropped on animationend so the next click replays it.
+  const [bouncing, setBouncing] = useState(false);
   return (
     <button
       type="button"
-      onClick={(e) => onOpen(member, captureExpandOrigin(e.currentTarget))}
+      onClick={(e) => {
+        setBouncing(true);
+        onOpen(member, captureExpandOrigin(e.currentTarget));
+      }}
       onContextMenu={(e) => onMenu(e, member)}
       onPointerDown={(e) => onPressStart(e, member)}
       aria-label={`${member.name}，点击查看资料，长按拖动调整顺序`}
-      className="pressable long-press-target flex w-full select-none flex-col items-center px-1 pb-2 pt-3"
+      className="member-grid-cell long-press-target flex w-full select-none flex-col items-center px-1 pb-2 pt-3"
     >
-      <MemberGridContent member={member} />
+      <MemberGridContent
+        member={member}
+        bouncing={bouncing}
+        onBounceEnd={() => setBouncing(false)}
+      />
+    </button>
+  );
+}
+
+// Task 156: the grid's last cell (拉入新成员) shares the member
+// cells' hover treatment — no grey wash, its dashed disc scales on
+// hover and bounces once on click, same as a member avatar.
+function MemberGridAddCell({
+  onAddMember,
+}: {
+  onAddMember: (origin?: ExpandOrigin | null) => void;
+}) {
+  const [bouncing, setBouncing] = useState(false);
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        setBouncing(true);
+        onAddMember(captureExpandOrigin(e.currentTarget));
+      }}
+      aria-label="拉入新成员"
+      className="member-grid-cell flex w-full select-none flex-col items-center px-1 pb-2 pt-3"
+      style={{ color: "var(--accent)" }}
+    >
+      <span className="flex flex-col items-center">
+        <span
+          className={`member-grid-avatar${bouncing ? " is-bouncing" : ""}`}
+          onAnimationEnd={() => setBouncing(false)}
+        >
+          <span
+            className="flex items-center justify-center rounded-full"
+            style={{
+              width: 54,
+              height: 54,
+              border: "1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent)",
+            }}
+          >
+            <UserPlus size={20} />
+          </span>
+        </span>
+        <span
+          className="relative z-10 -mt-3 flex max-w-full items-center rounded-full px-2 py-[3px]"
+          style={{
+            background: "var(--surface)",
+            border: "1px solid var(--border)",
+            boxShadow: "0 2px 8px rgba(0,0,0,0.12)",
+          }}
+        >
+          <span className="truncate text-[11px] font-medium leading-none">拉入新成员</span>
+        </span>
+      </span>
     </button>
   );
 }
@@ -4986,38 +5063,7 @@ const Sidebar = memo(function Sidebar({
           {memberDrag && memberDrag.index >= visibleMembers.length && memberPlaceholder}
           {/* 添加成员入口 (CEO 2026-12-11): bottom of the member list;
               in grid layout (task 151) it is the last grid cell. */}
-          {gridLayout ? (
-            <button
-              type="button"
-              onClick={(e) => onAddMember(captureExpandOrigin(e.currentTarget))}
-              aria-label="拉入新成员"
-              className="pressable flex w-full select-none flex-col items-center px-1 pb-2 pt-3"
-              style={{ color: "var(--accent)" }}
-            >
-              <span className="flex flex-col items-center">
-                <span
-                  className="flex items-center justify-center rounded-full"
-                  style={{
-                    width: 54,
-                    height: 54,
-                    border: "1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent)",
-                  }}
-                >
-                  <UserPlus size={20} />
-                </span>
-                <span
-                  className="relative z-10 -mt-3 flex max-w-full items-center rounded-full px-2 py-[3px]"
-                  style={{
-                    background: "var(--surface)",
-                    border: "1px solid var(--border)",
-                    boxShadow: "0 2px 8px rgba(0,0,0,0.12)",
-                  }}
-                >
-                  <span className="truncate text-[11px] font-medium leading-none">拉入新成员</span>
-                </span>
-              </span>
-            </button>
-          ) : null}
+          {gridLayout ? <MemberGridAddCell onAddMember={onAddMember} /> : null}
         </div>
         {!gridLayout && (
           <button

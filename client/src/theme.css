@@ -570,6 +570,65 @@ body {
   transform: scale(0.985);
 }
 
+/* Sidebar member grid hover (task 156, CEO 2026-12-12): no grey
+   hover wash on the cell — the host shell paints one on <button>
+   :hover/:active, so the cell opts out in every state (same
+   treatment as .stage-toggle). Hover feedback is the avatar alone:
+   it scales up slightly on a silky ease-out curve and settles back
+   when the pointer leaves; the name capsule stays put. A click
+   plays one shrink-and-recover bounce (.is-bouncing, added by
+   MemberGridCell / MemberGridAddCell and dropped on animationend).
+   --member-avatar-rest is the scale the avatar rests at (1, or the
+   hover scale), so the bounce shrinks from and returns to wherever
+   the avatar currently sits — hovered or not. */
+.member-grid-cell,
+.member-grid-cell:hover,
+.member-grid-cell:active,
+.member-grid-cell:focus {
+  -webkit-tap-highlight-color: transparent;
+  background-image: none !important;
+  background-color: transparent;
+}
+.member-grid-avatar {
+  --member-avatar-rest: 1;
+  display: inline-flex;
+  border-radius: 9999px;
+  transform: scale(var(--member-avatar-rest));
+  transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (hover: hover) and (pointer: fine) {
+  .member-grid-cell:hover {
+    position: relative;
+    z-index: 1;
+  }
+  .member-grid-cell:hover .member-grid-avatar {
+    --member-avatar-rest: 1.08;
+  }
+}
+.member-grid-cell:focus-visible .member-grid-avatar {
+  --member-avatar-rest: 1.08;
+}
+.member-grid-avatar.is-bouncing {
+  animation: member-avatar-click 0.5s cubic-bezier(0.32, 0.72, 0.24, 1);
+}
+@keyframes member-avatar-click {
+  0% {
+    transform: scale(var(--member-avatar-rest));
+  }
+  32% {
+    transform: scale(calc(var(--member-avatar-rest) * 0.88));
+  }
+  62% {
+    transform: scale(calc(var(--member-avatar-rest) * 1.05));
+  }
+  82% {
+    transform: scale(calc(var(--member-avatar-rest) * 0.985));
+  }
+  100% {
+    transform: scale(var(--member-avatar-rest));
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .bubble-in,
   .sheet-up,
@@ -597,8 +656,12 @@ body {
   }
   .panel-slide,
   .pressable,
-  .wheel-column-band {
+  .wheel-column-band,
+  .member-grid-avatar {
     transition: none;
+  }
+  .member-grid-avatar.is-bouncing {
+    animation: none;
   }
 }
 

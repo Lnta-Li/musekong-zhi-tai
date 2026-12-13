@@ -61,6 +61,11 @@ Fal、MiniMax、Codex CLI……）是群成员。群里下令，成员干活，�
   （暖桃/深海军蓝/薄荷绿/暖沙黄/淡紫，带简单图案，logo 造型不变），
   经 `ops/set-member-image.py` 处理后 `setMemberImage` 入库；其余成员
   （Lnta 照片、Codex CLI、豆包、Bilibili、Fal）已有彩色背景，未改。
+  任务 156：网格格子悬浮不再显示灰色背景（豁免宿主按钮悬浮洗色），
+  改为被悬浮的那一个头像以丝滑曲线轻微放大（scale 1.08，名称胶囊
+  不动）、移开恢复；点击时头像播放一次先缩再恢复的回弹动画
+  （`client/src/theme.css` 的 `.member-grid-cell` / `.member-grid-avatar`，
+  「拉入新成员」格子同款；`prefers-reduced-motion` 下关闭）。
 - **窗口背景 2% 灰（任务 154）**：浅色模式下侧边栏与聊天窗口背景由纯白
   改为 2% 灰（`--window-bg: #fafafa`，`client/src/theme.css`；侧边栏根节点、
   主布局容器与顶部安全区遮罩在 `client/src/App.tsx` 引用该变量，输入区
