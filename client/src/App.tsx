@@ -4628,7 +4628,16 @@ const ImageGridRow = memo(function ImageGridRow({
 //     scrolling the chat strip (and the chat itself) first when
 //     that thumbnail sits outside the visible strip/viewport.
 //  4. The wheel zooms around the cursor (it no longer switches);
-//     two-finger pinch zooms around the pinch centre.
+//     two-finger pinch zooms around the pinch centre. Anchor fix
+//     (CEO, 2026-12-14): the point under the anchor stays fixed —
+//     the layout centre is derived from the rendered frame's own
+//     rect + transform pair (fast gesture events outrun React
+//     renders, and pairing a stale rect with the newest state
+//     translation drifted the centre by the render lag, amplified
+//     by the scale ratio each move), and in-progress zooming is
+//     bounded only by the loose clamp (the coverage clamp stole
+//     off-centre anchors at moderate scales). Verified by the
+//     coordinate assertions in tests/timeline/viewer-anchor.browser.cjs.
 //  5. At fit size a drag switches images; zoomed in (and the image
 //     overflows the screen) the same drag pans the image, with
 //     rubber-band edges and momentum. Swipe-down at fit size
@@ -4662,6 +4671,33 @@ const VIEWER_GREY = "#d3d3d8";
 
 function viewerMediaKey(m: Media): string {
   return m.blobKey ?? m.url ?? m.name;
+}
+
+// The untransformed (layout) centre of a viewer slide element, in
+// client coordinates. The bounding rect and the transform are read
+// from the SAME rendered frame — the matrix parsed out of the
+// computed style — so the pair is always self-consistent: centre =
+// rect centre − rendered translation, whatever zoom state that
+// frame happens to show. Deriving it with the newest state values
+// instead (liveRef zoom) breaks whenever a gesture event arrives
+// before React has rendered the previous one: the centre shifts by
+// the unrendered translation and every anchor computation built on
+// it drifts (task 189 anchor fix, 2026-12-14).
+function renderedLayoutCenter(el: HTMLElement): { cx: number; cy: number } {
+  const rect = el.getBoundingClientRect();
+  let tx = 0;
+  let ty = 0;
+  try {
+    const m = new DOMMatrixReadOnly(getComputedStyle(el).transform);
+    if (Number.isFinite(m.e)) tx = m.e;
+    if (Number.isFinite(m.f)) ty = m.f;
+  } catch {
+    // No parseable transform (e.g. "none"): translation is 0.
+  }
+  return {
+    cx: rect.left + rect.width / 2 - tx,
+    cy: rect.top + rect.height / 2 - ty,
+  };
 }
 
 // Documents that preview in-app (task 189): PDF and plain-text
@@ -5064,31 +5100,63 @@ function MediaViewer({
     },
     [currentEl],
   );
+  // Loose clamp for IN-PROGRESS zooming (wheel steps, task 189
+  // anchor fix, CEO 2026-12-14): the coverage clamp above must not
+  // run mid-zoom — at moderate scales the translation an off-centre
+  // anchor needs exceeds the coverage range (it is 0 while the
+  // scaled image still fits the viewport), so clamping stole the
+  // anchor and the focus visibly jumped toward centre on every
+  // wheel notch. While zooming, only keep a sliver of the image on
+  // screen; the coverage clamp still applies where a gesture ENDS
+  // framed (double-tap toggle, pinch/pan release settle).
+  const clampZoomLoose = useCallback(
+    (z: ViewerZoom): ViewerZoom => {
+      const el = currentEl();
+      const root = rootRef.current;
+      if (!el || !root) return z;
+      const maxTx = Math.max(0, (el.offsetWidth * z.s + root.clientWidth) / 2 - 48);
+      const maxTy = Math.max(0, (el.offsetHeight * z.s + root.clientHeight) / 2 - 48);
+      return {
+        s: z.s,
+        tx: Math.max(-maxTx, Math.min(maxTx, z.tx)),
+        ty: Math.max(-maxTy, Math.min(maxTy, z.ty)),
+      };
+    },
+    [currentEl],
+  );
   // Zoom keeping the content point under (clientX, clientY) fixed.
+  // The layout centre comes from renderedLayoutCenter (the rendered
+  // frame's own rect + transform pair), never from liveRef zoom:
+  // gesture events outrun React renders (120Hz touch, trackpad
+  // wheel), and pairing a stale rect with the newest tx/ty shifts
+  // the derived centre by the render lag — the anchor formula then
+  // amplifies that shift by the scale ratio on every event, which
+  // is the drift the CEO's screen recording showed.
   const zoomAt = useCallback(
     (clientX: number, clientY: number, nextS: number, animate: boolean) => {
       const el = currentEl();
       if (!el) return;
       const z = liveRef.current.zoom;
-      const rect = el.getBoundingClientRect();
-      const layoutCx = rect.left + rect.width / 2 - z.tx;
-      const layoutCy = rect.top + rect.height / 2 - z.ty;
+      const { cx: layoutCx, cy: layoutCy } = renderedLayoutCenter(el);
       const px = clientX - layoutCx;
       const py = clientY - layoutCy;
       const s = Math.max(1, Math.min(maxScale(), nextS));
+      const raw: ViewerZoom = {
+        s,
+        tx: px - (px - z.tx) * (s / z.s),
+        ty: py - (py - z.ty) * (s / z.s),
+      };
       const next =
         s <= 1.001
           ? VIEWER_ZOOM_IDENTITY
-          : clampPan({
-              s,
-              tx: px - (px - z.tx) * (s / z.s),
-              ty: py - (py - z.ty) * (s / z.s),
-            });
+          : animate
+            ? clampPan(raw)
+            : clampZoomLoose(raw);
       setZoomAnim(animate);
       setZoom(next);
       liveRef.current.zoom = next;
     },
-    [clampPan, currentEl, maxScale],
+    [clampPan, clampZoomLoose, currentEl, maxScale],
   );
 
   // Wheel = zoom around the cursor for images (task 189, replacing
@@ -5219,10 +5287,15 @@ function MediaViewer({
         const max = maxScale();
         if (s < 1) s = 1 - (1 - s) * 0.35;
         if (s > max) s = max + (s - max) * 0.2;
-        const rect = el.getBoundingClientRect();
-        const z = live.zoom;
-        const layoutCx = rect.left + rect.width / 2 - z.tx;
-        const layoutCy = rect.top + rect.height / 2 - z.ty;
+        // Anchor = the content point that sat under the pinch
+        // midpoint when the gesture began; it must render under
+        // the CURRENT midpoint at the new scale (midpoint travel
+        // pans 1:1). The layout centre comes from the rendered
+        // frame's own rect + transform pair — pairing the rect
+        // with live.zoom here mixed two different frames whenever
+        // a pointermove landed before React rendered the previous
+        // zoom, and the error compounded move after move.
+        const { cx: layoutCx, cy: layoutCy } = renderedLayoutCenter(el);
         const qx = (g.pinchCx - layoutCx - g.startZoom.tx) / g.startZoom.s;
         const qy = (g.pinchCy - layoutCy - g.startZoom.ty) / g.startZoom.s;
         const next: ViewerZoom = {
@@ -5264,8 +5337,18 @@ function MediaViewer({
         const root = rootRef.current;
         if (!el || !root) return;
         const s = g.startZoom.s;
-        const maxTx = Math.max(0, (el.offsetWidth * s - root.clientWidth) / 2);
-        const maxTy = Math.max(0, (el.offsetHeight * s - root.clientHeight) / 2);
+        // The grab may start beyond the coverage range (a wheel
+        // zoom resting on its anchor): rubber-band around the
+        // farther of the coverage limit and the grabbed position,
+        // so the first move never snaps the image back.
+        const maxTx = Math.max(
+          Math.max(0, (el.offsetWidth * s - root.clientWidth) / 2),
+          Math.abs(g.startZoom.tx),
+        );
+        const maxTy = Math.max(
+          Math.max(0, (el.offsetHeight * s - root.clientHeight) / 2),
+          Math.abs(g.startZoom.ty),
+        );
         const next: ViewerZoom = {
           s,
           tx: rubber(g.startZoom.tx + dx, maxTx),
@@ -5531,11 +5614,13 @@ function MediaViewer({
     }
     // Untransformed layout rect of the (possibly zoomed/panned)
     // slide element, so the shrink lands exactly on the thumbnail.
-    const rect = el.getBoundingClientRect();
-    const z = liveRef.current.zoom;
+    // Centre from the rendered frame's own rect + transform pair
+    // (renderedLayoutCenter), not liveRef zoom — same mixed-frame
+    // hazard as the zoom anchors.
+    const { cx: layoutCx, cy: layoutCy } = renderedLayoutCenter(el);
     const layoutRect = {
-      left: rect.left + rect.width / 2 - z.tx - el.offsetWidth / 2,
-      top: rect.top + rect.height / 2 - z.ty - el.offsetHeight / 2,
+      left: layoutCx - el.offsetWidth / 2,
+      top: layoutCy - el.offsetHeight / 2,
       width: el.offsetWidth,
       height: el.offsetHeight,
     };
