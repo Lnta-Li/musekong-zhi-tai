@@ -48,19 +48,50 @@ def connect():
     return sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5)
 
 
-def check_message(msg_id):
-    """30s after send: assistant gone? -> insert escalation."""
+def check_message(msg_id, retries=0):
+    """30s after send: assistant gone? -> insert escalation.
+
+    Batched sends (2026-12-14): rows sharing a batch_key are ONE send
+    that dispatches exactly once, keyed to the batch's anchor (its
+    text row, else its first row) — stage events live on the anchor
+    only. Non-anchor rows are covered by the anchor's own check and
+    never escalate on their own; the anchor's check defers while the
+    batch is still arriving (its newest row younger than the delay),
+    because the dispatch — and with it any stage event — only
+    happens on the final call. Before this, every chunk row of a
+    multi-image send collected its own false escalation.
+    """
     try:
         con = connect()
+        row = con.execute(
+            "SELECT body, created_at, reply_to_id, batch_key FROM messages WHERE id=?", (msg_id,)
+        ).fetchone()
+        if row and row[3]:
+            batch = con.execute(
+                "SELECT id, body, created_at FROM messages WHERE batch_key=? ORDER BY id",
+                (row[3],),
+            ).fetchall()
+            if batch:
+                anchor = next((r for r in batch if (r[1] or "").strip()), batch[0])
+                if anchor[0] != msg_id:
+                    log(f"msg {msg_id}: covered by batch anchor {anchor[0]}")
+                    con.close()
+                    return
+                newest = max(r[2] for r in batch)
+                if time.time() * 1000 - newest < delay_secs() * 1000 and retries < 10:
+                    d = delay_secs()
+                    log(f"msg {msg_id}: batch still arriving, recheck in {d}s")
+                    con.close()
+                    t = threading.Timer(d, check_message, args=(msg_id, retries + 1))
+                    t.daemon = True
+                    t.start()
+                    return
         stage = con.execute(
             "SELECT count(*) FROM stage_events WHERE message_id=?", (msg_id,)
         ).fetchone()[0]
         reply = con.execute(
             "SELECT count(*) FROM messages WHERE id>? AND sender_id!=1", (msg_id,)
         ).fetchone()[0]
-        row = con.execute(
-            "SELECT body, created_at, reply_to_id FROM messages WHERE id=?", (msg_id,)
-        ).fetchone()
         quote_note = ""
         if row and row[2]:
             q = con.execute(
@@ -73,7 +104,7 @@ def check_message(msg_id):
         if row is None or stage > 0 or reply > 0:
             log(f"msg {msg_id}: ok (stage={stage} reply={reply})")
             return
-        body, created_at, _reply_to = row
+        body, created_at, _reply_to, _batch_key = row
         # assistant number from prompt archive if present
         con = connect()
         arch = con.execute(

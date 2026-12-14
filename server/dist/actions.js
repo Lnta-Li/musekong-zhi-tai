@@ -6363,6 +6363,7 @@ var messages = sqliteTable("messages", {
   mediaName: text("media_name").notNull().default(""),
   mediaMime: text("media_mime").notNull().default(""),
   replyToId: integer2("reply_to_id"),
+  batchKey: text("batch_key"),
   mentions: text("mentions").notNull().default('{"all":false,"ids":[]}'),
   createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
 });
@@ -6509,7 +6510,7 @@ function validateMemberImage(kind, bytes, mimeType) {
 }
 
 // src/version.ts
-var APP_VERSION = "0.2.1213-48";
+var APP_VERSION = "0.2.1214-11";
 var APP_REPO = "Lnta-Li/musekong-zhi-tai";
 var APP_VERSION_FILE = "server/src/version.ts";
 var VERSION_RE = /^(\d+)\.(\d+)\.(\d{3,4})-(\d+)$/;
@@ -6718,6 +6719,7 @@ var messageOut = object({
   mentions: mentionsOut,
   taskId: number2().nullable(),
   media: mediaOut.nullable(),
+  batchKey: string2().nullable(),
   replyTo: object({ id: number2(), senderName: string2(), snippet: string2() }).nullable(),
   createdAt: string2()
 });
@@ -7160,11 +7162,27 @@ async function sweepUnresponsiveAssistants(db) {
     return;
   const staged = await db.select({ messageId: stageEvents.messageId }).from(stageEvents).where(inArray(stageEvents.messageId, candidates.map((m) => m.id)));
   const stagedIds = new Set(staged.map((s) => s.messageId));
+  const batchAnchorCache = new Map;
   for (const m of candidates) {
     if (stagedIds.has(m.id))
       continue;
     let isAnchor = m.body.trim().length > 0;
-    if (!isAnchor) {
+    if (m.batchKey) {
+      let batchInfo = batchAnchorCache.get(m.batchKey);
+      if (!batchInfo) {
+        const rows = await db.select({ id: messages.id, body: messages.body, createdAt: messages.createdAt }).from(messages).where(eq(messages.batchKey, m.batchKey)).orderBy(asc(messages.id));
+        const textRow = rows.find((r) => r.body.trim().length > 0);
+        const newest = rows[rows.length - 1];
+        batchInfo = {
+          anchorId: (textRow ?? rows[0])?.id ?? null,
+          stillArriving: newest != null && newest.createdAt.getTime() > now - 60000
+        };
+        batchAnchorCache.set(m.batchKey, batchInfo);
+      }
+      if (batchInfo.stillArriving)
+        continue;
+      isAnchor = batchInfo.anchorId != null && batchInfo.anchorId === m.id;
+    } else if (!isAnchor) {
       const t = m.createdAt.getTime();
       const siblings = await db.select({ id: messages.id, body: messages.body, mediaKind: messages.mediaKind, createdAt: messages.createdAt }).from(messages).where(and(eq(messages.senderId, ceo.id), gt(messages.createdAt, new Date(t - 1e4)), lte(messages.createdAt, new Date(t + 1e4)))).orderBy(asc(messages.id));
       const hasTextAfter = siblings.some((s) => s.body.trim().length > 0 && s.createdAt.getTime() > t && s.createdAt.getTime() <= t + 5000);
@@ -7364,6 +7382,7 @@ async function composeMessages(ctx, db, messageRows, memberRows, taskRows, blobU
       mentions: parseMentions(r.mentions),
       taskId: r.taskId,
       media,
+      batchKey: r.batchKey ?? null,
       replyTo,
       createdAt: new Date(displayTimeOf(r)).toISOString()
     });
@@ -8371,23 +8390,31 @@ var Actions = {
     }
   }),
   sendMessage: defineAction({
-    description: "Posts a CEO message to the group chat (image attachments may carry a compressed WebP thumbnail the chat bubbles render instead of the original, task 162; optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message \u2014 so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} \u2014 the composer's picker selections merged server-side with an '@\u6240\u6709\u4EBA'/'@\u540D\u79F0' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) \u2014 the agent it is about to spawn is that number's \u603B\u7ECF\u7406\u7279\u52A9 \u2014 synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @\u6240\u6709\u4EBA/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action \u2014 the message is already stored. The app itself never replies, assigns, or speaks for anyone. Rework (task 100): quoting a task card \u2014 replyToTaskId (the card's \u8FD4\u5DE5 button; the server resolves the task's card message as the quote target) or quoting the card message itself via replyToId \u2014 marks the send as a rework continuation of that task: the task is flipped back to \u8FDB\u884C\u4E2D at send time (from \u5F85\u9A8C\u6536/\u5DF2\u5B8C\u6210/\u5DF2\u963B\u585E\uFF1B countdown cleared, card bumped to the newest stream position), and the context package gains a \u8FD4\u5DE5\u7EED\u529E section carrying the task's full handling record (task detail, dispatch context, linked messages, stage events, prompt-archive excerpts) with instructions to continue under the task's ORIGINAL assistant number and never create a new card. Task 103: when the mentions include the GM member himself (@Muse, @\u6240\u6709\u4EBA included), the server ALSO wakes the GM directly, bypassing the assistant for the GM's part \u2014 it writes a pending escalations row whose detail carries the message text and states the CEO @'d Muse asking the GM himself to reply/handle it (the external watcher relays pending rows to the GM), lights the GM's OWN typing signal (assistantNo null, inserted before the generic signal so it wins the unique member+trigger slot), and records an escalated stage event so the stage bar honestly shows the GM has been notified. When the GM is the ONLY mentioned member, no on-duty assistant is spawned at all; when other members are mentioned too, the assistant still spawns for their part and its package gains a section saying the GM's part is already handled directly \u2014 it must not escalate for the GM, answer for him, or relay to him.",
+    description: "Posts a CEO message to the group chat (image attachments may carry a compressed WebP thumbnail the chat bubbles render instead of the original, task 162; optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message \u2014 so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} \u2014 the composer's picker selections merged server-side with an '@\u6240\u6709\u4EBA'/'@\u540D\u79F0' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) \u2014 the agent it is about to spawn is that number's \u603B\u7ECF\u7406\u7279\u52A9 \u2014 synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @\u6240\u6709\u4EBA/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action \u2014 the message is already stored. The app itself never replies, assigns, or speaks for anyone. Rework (task 100): quoting a task card \u2014 replyToTaskId (the card's \u8FD4\u5DE5 button; the server resolves the task's card message as the quote target) or quoting the card message itself via replyToId \u2014 marks the send as a rework continuation of that task: the task is flipped back to \u8FDB\u884C\u4E2D at send time (from \u5F85\u9A8C\u6536/\u5DF2\u5B8C\u6210/\u5DF2\u963B\u585E\uFF1B countdown cleared, card bumped to the newest stream position), and the context package gains a \u8FD4\u5DE5\u7EED\u529E section carrying the task's full handling record (task detail, dispatch context, linked messages, stage events, prompt-archive excerpts) with instructions to continue under the task's ORIGINAL assistant number and never create a new card. Task 103: when the mentions include the GM member himself (@Muse, @\u6240\u6709\u4EBA included), the server ALSO wakes the GM directly, bypassing the assistant for the GM's part \u2014 it writes a pending escalations row whose detail carries the message text and states the CEO @'d Muse asking the GM himself to reply/handle it (the external watcher relays pending rows to the GM), lights the GM's OWN typing signal (assistantNo null, inserted before the generic signal so it wins the unique member+trigger slot), and records an escalated stage event so the stage bar honestly shows the GM has been notified. When the GM is the ONLY mentioned member, no on-duty assistant is spawned at all; when other members are mentioned too, the assistant still spawns for their part and its package gains a section saying the GM's part is already handled directly \u2014 it must not escalate for the GM, answer for him, or relay to him. Batched sends (2026-12-14): the host caps one action request at ~12 MiB, so a send whose attachments exceed one request travels as several sequential calls sharing batch.key \u2014 every row stores it in messages.batch_key. A non-final call (batch.final=false) ONLY stores its attachment rows (no typing, no spawn, no escalation, no rework flip) and returns just those rows' ids; the final call stores its own rows, then dispatches exactly once for the whole batch: its response messageIds covers every batch row in creation order (attachments in send order, the text row last), the dispatch anchor/media note span all batch rows, and the quote \u2014 passed on the first call \u2014 stays on the batch's first row (a later call's replyToId/replyToTaskId still resolves rework/context but never re-attaches the quote).",
     request: object({
       body: string2().trim().max(2000),
       replyToId: number2().int().positive().optional(),
       replyToTaskId: number2().int().positive().optional(),
-      attachments: array(fileArg).max(9).optional(),
-      mentions: mentionsArg.optional()
+      attachments: array(fileArg).max(30).optional(),
+      mentions: mentionsArg.optional(),
+      batch: object({
+        key: string2().trim().min(1).max(64),
+        final: boolean2()
+      }).optional()
     }),
     response: sendMessageResponse,
     handler: async (ctx, args) => {
       const db = ctx.db();
       const files = args.attachments ?? [];
-      if (!args.body && files.length === 0)
+      const batchKey = args.batch?.key ?? null;
+      const batchRowsBefore = batchKey ? await db.select({ id: messages.id }).from(messages).where(eq(messages.batchKey, batchKey)).orderBy(asc(messages.id)) : [];
+      if (!args.body && files.length === 0 && batchRowsBefore.length === 0)
         throw new Error("\u6D88\u606F\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A");
+      if (args.batch && !args.batch.final && files.length === 0)
+        throw new Error("\u5206\u6279\u53D1\u9001\u7684\u4E2D\u95F4\u6279\u5FC5\u987B\u5E26\u9644\u4EF6");
       const attachBase64Total = files.reduce((n, f) => n + f.dataBase64.length + (f.thumbnail?.dataBase64.length ?? 0), 0);
       if (attachBase64Total > 11200000) {
-        throw new Error("\u9644\u4EF6\u592A\u5927\u4E86\uFF1A\u5355\u6B21\u53D1\u9001\u6240\u6709\u9644\u4EF6\u5408\u8BA1\u4E0D\u80FD\u8D85\u8FC7 8MB\uFF0C\u8BF7\u538B\u7F29\u6216\u62C6\u5206\u540E\u518D\u53D1\uFF1B\u6587\u5B57\u53EF\u4EE5\u5148\u5355\u72EC\u53D1\u9001\u3002");
+        throw new Error("\u9644\u4EF6\u592A\u5927\u4E86\uFF1A\u5355\u6B21\u4E0A\u4F20\u7684\u6240\u6709\u9644\u4EF6\u5408\u8BA1\u8D85\u8FC7\u4E0A\u9650\uFF0C\u8BF7\u51CF\u5C11\u5355\u6279\u9644\u4EF6\u540E\u91CD\u8BD5\uFF1B\u6587\u5B57\u53EF\u4EE5\u5148\u5355\u72EC\u53D1\u9001\u3002");
       }
       const ceo = (await db.select().from(members).where(eq(members.role, "ceo")).limit(1))[0];
       if (!ceo)
@@ -8404,6 +8431,7 @@ var Actions = {
         if (quoted?.taskId != null)
           reworkTaskId = quoted.taskId;
       }
+      const rowReplyToId = batchRowsBefore.length > 0 ? null : replyToId;
       const messageIds = [];
       let firstRow = true;
       let firstMentions = { all: false, ids: [] };
@@ -8414,7 +8442,8 @@ var Actions = {
           senderId: ceo.id,
           kind: "chat",
           body: "",
-          replyToId: firstRow ? replyToId : null,
+          replyToId: firstRow ? rowReplyToId : null,
+          batchKey,
           mediaKind: media.kind,
           mediaBlobKey: media.blobKey,
           mediaThumbBlobKey: media.thumbBlobKey,
@@ -8434,7 +8463,8 @@ var Actions = {
           kind: "chat",
           body: args.body,
           mentions: JSON.stringify(mentions),
-          replyToId: firstRow ? replyToId : null
+          replyToId: firstRow ? rowReplyToId : null,
+          batchKey
         }).returning({ id: messages.id });
         const rowId = inserted[0]?.id;
         if (rowId != null) {
@@ -8442,6 +8472,22 @@ var Actions = {
           anchorId = rowId;
         }
         firstRow = false;
+      }
+      if (args.batch && !args.batch.final) {
+        return { ok: true, messageIds };
+      }
+      if (batchKey) {
+        const ownTextId = args.body ? messageIds[messageIds.length - 1] ?? null : null;
+        const ownMediaIds = args.body ? messageIds.slice(0, -1) : messageIds;
+        const widened = [
+          ...batchRowsBefore.map((r) => r.id),
+          ...ownMediaIds,
+          ...ownTextId != null ? [ownTextId] : []
+        ];
+        messageIds.length = 0;
+        messageIds.push(...widened);
+        if (anchorId == null)
+          anchorId = messageIds[0] ?? null;
       }
       if (anchorId == null)
         anchorId = messageIds[0] ?? null;

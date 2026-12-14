@@ -40,6 +40,7 @@ ArrowUp,
 AtSign,
 Ban,
 ChevronDown,
+ChevronLeft,
 ChevronRight,
 CircleCheck,
 CircleHelp,
@@ -80,6 +81,7 @@ import { clipboardFiles } from "./clipboardFiles";
 import { prepareMemberImage } from "./memberImage";
 import { resolveCachedImage, useCachedImageSrc } from "./imageCache";
 import { makeChatThumbnail } from "./chatThumbnail";
+import { prepareImageForSend } from "./sendImage";
 import { APP_VERSION } from "../../server/src/version";
 import type { Actions } from "../../server/src/actions";
 import logoMuse from "./assets/logo-muse.svg";
@@ -2072,8 +2074,12 @@ function expandFrames(
 function mediaExpandFrames(
   panel: HTMLElement,
   origin: ExpandOrigin,
+  layoutRect?: { left: number; top: number; width: number; height: number },
 ): Keyframe[] | null {
-  const target = panel.getBoundingClientRect();
+  // Task 189: closing from a zoomed/panned preview — the caller
+  // passes the element's untransformed layout rect, so the shrink
+  // geometry is computed from the fit box, not the zoomed box.
+  const target = layoutRect ?? panel.getBoundingClientRect();
   if (!target.width || !target.height) return null;
   if (origin.top + origin.height <= 0 || origin.top >= window.innerHeight) return null;
   const k = Math.max(origin.width / target.width, origin.height / target.height);
@@ -2852,16 +2858,21 @@ function ImageMedia({
   );
   const { ref, src } = useTimelineImage(media);
   const box = mediaBox(natural, 4 / 3);
+  const [imgLoaded, setImgLoaded] = useState(false);
   return (
     <button
       ref={ref}
       type="button"
       aria-label={`查看图片 ${media.name}`}
+      data-media-thumb={media.blobKey ?? media.url ?? media.name}
       className="pressable block overflow-hidden rounded-2xl"
       style={{
         border: "1px solid var(--border)",
         lineHeight: 0,
-        background: "var(--surface-2)",
+        // Task 189 (CEO): an image that has not loaded yet is a
+        // plain grey block — never the browser's broken-image
+        // icon with the filename beside it.
+        background: "#d3d3d8",
         width: box.width,
         maxWidth: "100%",
       }}
@@ -2870,10 +2881,13 @@ function ImageMedia({
       <span className="relative block w-full" style={{ aspectRatio: String(box.ratio) }}>
         <img
           src={src ?? undefined}
-          alt={media.name}
+          alt=""
           loading="lazy"
+          draggable={false}
           className="absolute inset-0 h-full w-full object-cover"
+          style={{ opacity: imgLoaded ? 1 : 0, transition: "opacity 180ms ease" }}
           onLoad={(e) => {
+            setImgLoaded(true);
             const size = {
               w: e.currentTarget.naturalWidth,
               h: e.currentTarget.naturalHeight,
@@ -2908,6 +2922,7 @@ function VideoMedia({
   const box = mediaBox(natural, 16 / 9);
   return (
     <div
+      data-media-thumb={media.blobKey ?? media.url ?? media.name}
       className="relative overflow-hidden rounded-2xl"
       style={{
         border: "1px solid var(--border)",
@@ -2992,6 +3007,7 @@ const MediaCard = memo(function MediaCard({
   if (media.kind === "audio") {
     return media.url ? (
       <div
+        data-media-thumb={media.blobKey ?? media.url ?? media.name}
         className="rounded-2xl px-3 py-2.5"
         style={{
           background: isCeo ? "rgba(10,132,255,0.12)" : "var(--surface)",
@@ -3012,6 +3028,7 @@ const MediaCard = memo(function MediaCard({
   return (
     <button
       type="button"
+      data-media-thumb={media.blobKey ?? media.url ?? media.name}
       className="pressable flex items-center gap-2.5 rounded-2xl px-3 py-2.5 text-left"
       style={{
         background: isCeo ? "rgba(10,132,255,0.12)" : "var(--surface)",
@@ -3904,7 +3921,7 @@ const MessageRow = memo(function MessageRow({
     message: Message,
     selectWord?: () => void,
   ) => void;
-  onOpenMedia: (media: Media, origin?: ExpandOrigin | null) => void;
+  onOpenMedia: (media: Media, origin?: ExpandOrigin | null, gallery?: Media[]) => void;
   onOpenTask: (taskId: number) => void;
   onReworkTask: (task: Task) => void;
   onJumpTo: (id: number) => void;
@@ -4173,16 +4190,178 @@ const MessageRow = memo(function MessageRow({
 // image, long-press opens that message's menu, and the cell carries
 // the msg-<id> anchor so quote-jumps and the flash highlight land on
 // the exact image.
+// Strip cells (CEO 2026-12-14, resized the same day): fixed 120px
+// squares — 0.8× the 150px the enlarged strip shipped with earlier
+// that day — laid out in a SINGLE row that never wraps. The strip
+// caps at 362px (453 × 0.8) or the message column width, whichever
+// is smaller, and scrolls horizontally when a batch overflows it
+// (touch pan, mouse-wheel and mouse-drag alike, no visible
+// scrollbar — see HStrip), so a large batch never stretches the
+// bubble or squeezes the cells. This is the shared row for every
+// sender — the grouping above is sender-agnostic, so a member's
+// multi-image batch renders exactly like the CEO's.
+
+/* ------------------------- horizontal strip -------------------------
+   Single-row strip that scrolls sideways when its content overflows
+   (CEO, 2026-12-14 rework). Touch pans natively (pan-x / pan-y lets
+   the browser hand a vertical gesture back to the page), a mouse
+   wheel's dominant delta turns into horizontal scroll while the
+   strip can still move that way (at the edge the event falls
+   through to the page), and a mouse drag scrolls it too — the click
+   a real drag ends with is swallowed in the capture phase, so a
+   drag never opens a cell, stages a removal, or taps anything else
+   inside. The scrollbar is never shown (.image-strip in theme.css);
+   an edge whose side still hides content fades its cells out under
+   a gradient mask (see the fade state inside), replacing the
+   clipped-cell-only affordance. Touch panning works from the cells
+   themselves: .image-strip .long-press-target in theme.css lifts
+   the app-wide pan-y-only constraint inside strips, so a swipe
+   starting on an image scrolls instead of dying as pointer events.
+   Shared by the chat multi-image strip and the composer's
+   staged-attachment row, so both behave identically. */
+function HStrip({
+  className = "",
+  style,
+  elementRef,
+  children,
+}: {
+  className?: string;
+  style?: React.CSSProperties;
+  elementRef?: RefObject<HTMLDivElement | null>;
+  children: ReactNode;
+}) {
+  const ownRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{ x: number; scrollLeft: number; moved: boolean } | null>(null);
+  const suppressClickUntilRef = useRef(0);
+  // Edge fades (CEO, 2026-12-14): when the strip can scroll further
+  // in a direction, that edge's cells fade out under a 28px gradient
+  // mask — the "more this way" affordance the clipped last cell used
+  // to carry alone. The mask rides the scroller itself (it does not
+  // scroll with the content), is backdrop-agnostic (it fades the
+  // cells, not a colored overlay), and tracks the live scroll
+  // position: an edge's fade exists only while content is actually
+  // hidden on that side.
+  const [fade, setFade] = useState({ left: false, right: false });
+  const updateFade = useCallback(() => {
+    const el = ownRef.current;
+    if (!el) return;
+    const max = el.scrollWidth - el.clientWidth;
+    const next = {
+      left: el.scrollLeft > 1,
+      right: max > 1 && el.scrollLeft < max - 1,
+    };
+    setFade((prev) =>
+      prev.left === next.left && prev.right === next.right ? prev : next,
+    );
+  }, []);
+  useEffect(() => {
+    const el = ownRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      const delta =
+        Math.abs(e.deltaX) >= Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (delta === 0) return;
+      const max = el.scrollWidth - el.clientWidth;
+      const next = Math.min(max, Math.max(0, el.scrollLeft + delta));
+      if (next === el.scrollLeft) return;
+      el.scrollLeft = next;
+      e.preventDefault();
+    };
+    // React's root wheel listener is passive; this one must be able
+    // to keep the page from scrolling while the strip still moves.
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+  // Re-measure the fades whenever the strip re-renders (cells mount,
+  // a batch grows) and whenever its own box changes size; scroll
+  // position changes ride the onScroll prop below.
+  useLayoutEffect(updateFade);
+  useEffect(() => {
+    const el = ownRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateFade);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [updateFade]);
+  const FADE_PX = 28;
+  const maskImage =
+    fade.left || fade.right
+      ? `linear-gradient(to right, ${
+          fade.left ? `transparent 0, black ${FADE_PX}px` : "black 0"
+        }, ${
+          fade.right
+            ? `black calc(100% - ${FADE_PX}px), transparent 100%`
+            : "black 100%"
+        })`
+      : undefined;
+  return (
+    <div
+      ref={(el) => {
+        ownRef.current = el;
+        if (elementRef) elementRef.current = el;
+      }}
+      className={`image-strip ${className}`}
+      onScroll={updateFade}
+      style={{
+        overflowX: "auto",
+        overflowY: "hidden",
+        overscrollBehaviorX: "contain",
+        WebkitOverflowScrolling: "touch",
+        touchAction: "pan-x pan-y",
+        ...(maskImage
+          ? { WebkitMaskImage: maskImage, maskImage }
+          : null),
+        ...style,
+      }}
+      onPointerDown={(e) => {
+        if (e.pointerType !== "mouse" || e.button !== 0) return;
+        const el = ownRef.current;
+        if (!el || el.scrollWidth <= el.clientWidth) return;
+        dragRef.current = { x: e.clientX, scrollLeft: el.scrollLeft, moved: false };
+        const move = (ev: PointerEvent) => {
+          const drag = dragRef.current;
+          if (!drag) return;
+          const dx = ev.clientX - drag.x;
+          if (Math.abs(dx) > 6) drag.moved = true;
+          if (drag.moved) el.scrollLeft = drag.scrollLeft - dx;
+        };
+        const up = () => {
+          if (dragRef.current?.moved) {
+            suppressClickUntilRef.current = Date.now() + 120;
+          }
+          dragRef.current = null;
+          window.removeEventListener("pointermove", move);
+          window.removeEventListener("pointerup", up);
+        };
+        window.addEventListener("pointermove", move);
+        window.addEventListener("pointerup", up);
+      }}
+      onClickCapture={(e) => {
+        if (Date.now() < suppressClickUntilRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
+    >
+      {children}
+    </div>
+  );
+}
 
 const ImageGridCell = memo(function ImageGridCell({
   message,
   flash,
   onOpenMedia,
   onMessageMenu,
+  gallery,
 }: {
   message: Message;
   flash: boolean;
-  onOpenMedia: (media: Media, origin?: ExpandOrigin | null) => void;
+  // The whole strip's images, in order: opening the preview from
+  // any cell carries the batch so the viewer can switch inside it.
+  gallery?: Media[];
+  onOpenMedia: (media: Media, origin?: ExpandOrigin | null, gallery?: Media[]) => void;
   onMessageMenu: (
     e: { clientX: number; clientY: number },
     message: Message,
@@ -4191,6 +4370,7 @@ const ImageGridCell = memo(function ImageGridCell({
 }) {
   const media = message.media!;
   const { ref, src } = useTimelineImage(media);
+  const [imgLoaded, setImgLoaded] = useState(false);
   const touchPressRef = useRef(false);
   const cellLongPress = useLongPress(
     (x, y, el) => {
@@ -4205,8 +4385,8 @@ const ImageGridCell = memo(function ImageGridCell({
   return (
     <div
       id={`msg-${message.id}`}
-      className={`long-press-target relative ${flash ? "flash-ring" : ""}`}
-      style={{ aspectRatio: "1", borderRadius: 10 }}
+      className={`long-press-target relative shrink-0 ${flash ? "flash-ring" : ""}`}
+      style={{ width: 120, height: 120, borderRadius: 10 }}
       {...cellLongPress.handlers}
       onPointerDown={(e) => {
         touchPressRef.current = e.pointerType === "touch";
@@ -4227,33 +4407,46 @@ const ImageGridCell = memo(function ImageGridCell({
         ref={ref}
         type="button"
         aria-label={`查看图片 ${media.name}`}
+        data-media-thumb={media.blobKey ?? media.url ?? media.name}
         className="pressable absolute inset-0 block h-full w-full overflow-hidden"
         style={{
           border: "1px solid var(--border)",
           borderRadius: 10,
-          background: "var(--surface-2)",
+          // Task 189: not-yet-loaded = plain grey, no placeholder
+          // icon, no filename (the img below also stays invisible
+          // until its bytes land, alt empty).
+          background: "#d3d3d8",
           lineHeight: 0,
           padding: 0,
         }}
         onClick={(e) => {
-          if (media.url) onOpenMedia(media, captureExpandOrigin(e.currentTarget));
+          if (media.url) onOpenMedia(media, captureExpandOrigin(e.currentTarget), gallery);
         }}
       >
         {media.url ? (
           <img
             src={src ?? undefined}
-            alt={media.name}
+            alt=""
             loading="lazy"
             draggable={false}
             className="absolute inset-0 h-full w-full object-cover"
+            style={{ opacity: imgLoaded ? 1 : 0, transition: "opacity 180ms ease" }}
+            onLoad={(e) => {
+              setImgLoaded(true);
+              // Task 189: remember the thumbnail's size so the
+              // carousel slide can pin its box to the right aspect
+              // before the original lands (no size jump on swap).
+              const sizeKey = media.thumbBlobKey ?? media.blobKey ?? media.url;
+              if (sizeKey) {
+                rememberNaturalSize(sizeKey, {
+                  w: e.currentTarget.naturalWidth,
+                  h: e.currentTarget.naturalHeight,
+                });
+              }
+            }}
           />
         ) : (
-          <span
-            className="flex h-full w-full items-center justify-center px-1.5 text-center text-[11px]"
-            style={{ color: "var(--dim)", lineHeight: 1.35 }}
-          >
-            {media.name}（附件暂不可用）
-          </span>
+          <span aria-hidden className="block h-full w-full" style={{ background: "#d3d3d8" }} />
         )}
       </button>
     </div>
@@ -4291,7 +4484,7 @@ const ImageGridRow = memo(function ImageGridRow({
     message: Message,
     selectWord?: () => void,
   ) => void;
-  onOpenMedia: (media: Media, origin?: ExpandOrigin | null) => void;
+  onOpenMedia: (media: Media, origin?: ExpandOrigin | null, gallery?: Media[]) => void;
   onJumpTo: (id: number) => void;
   stageEvents?: StageEvent[];
   assistantAvatarUrl: string | null;
@@ -4300,6 +4493,11 @@ const ImageGridRow = memo(function ImageGridRow({
   // Stage-bar tuck (task 96 rework): half the image grid's measured
   // height, same rule as the text-bubble rows.
   const gridWrapRef = useRef<HTMLDivElement>(null);
+  // The strip's images in order, for the viewer's in-batch gallery.
+  const galleryMedias = useMemo(
+    () => messages.map((m) => m.media).filter((m): m is Media => m != null),
+    [messages],
+  );
   const { tuckPx: stageTuck, compact: stageCompact, bubbleWidth: stageBubbleWidth } =
     useStageTuck(gridWrapRef, Boolean(stageEvents?.length));
   const first = messages[0];
@@ -4313,7 +4511,6 @@ const ImageGridRow = memo(function ImageGridRow({
     assistantNo != null
       ? `${ASSISTANT_DEPARTMENT} ${ASSISTANT_TITLE}`
       : `${sender.department} ${sender.title}`;
-  const cols = messages.length === 2 || messages.length === 4 ? 2 : 3;
   return (
     <div
       className={`flex px-3 ${isCeo ? "justify-end" : "justify-start"} py-[3px]`}
@@ -4350,12 +4547,13 @@ const ImageGridRow = memo(function ImageGridRow({
             <span style={{ color: "var(--dim)" }}>：{first.replyTo.snippet}</span>
           </button>
         )}
-        <div
-          ref={gridWrapRef}
-          className="grid gap-1"
+        <HStrip
+          elementRef={gridWrapRef}
+          className="flex gap-1.5"
           style={{
-            gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
-            width: "min(302px, 100%)",
+            width: "min(362px, 100%)",
+            maxWidth: "100%",
+            paddingBottom: 2,
             // Task 96: same upper layer as the text bubble — the
             // stage bar tucks under the image grid too.
             position: "relative",
@@ -4369,9 +4567,10 @@ const ImageGridRow = memo(function ImageGridRow({
               flash={flashId === m.id}
               onOpenMedia={onOpenMedia}
               onMessageMenu={onMessageMenu}
+              gallery={galleryMedias}
             />
           ))}
-        </div>
+        </HStrip>
         {stageEvents && stageEvents.length > 0 && (
           <StageBar
             events={stageEvents}
@@ -4414,60 +4613,382 @@ const ImageGridRow = memo(function ImageGridRow({
 );
 
 /* ------------------------------- media viewer ------------------------------ */
+// Task 189 (CEO, 2026-12-14): the preview is rebuilt to the iOS
+// Photos browser's behaviour, replacing the old one-image-at-a-time
+// viewer whose switch flashed the next image in:
+//  1. Carousel: every item is a full-width slide on one track; drag
+//     and button/keyboard switches translate the track, so images
+//     scroll continuously one after another (neighbours visible
+//     mid-gesture), rubber-banding at both ends, snapping with the
+//     iOS cubic-bezier(0.32,0.72,0,1) curve and flick velocity.
+//  2. The close / prev / next buttons (and the position + loading
+//     pills) are frosted glass: translucent dark, backdrop blur +
+//     saturate, hairline light border.
+//  3. Closing shrinks back into the CURRENT item's thumbnail —
+//     scrolling the chat strip (and the chat itself) first when
+//     that thumbnail sits outside the visible strip/viewport.
+//  4. The wheel zooms around the cursor (it no longer switches);
+//     two-finger pinch zooms around the pinch centre.
+//  5. At fit size a drag switches images; zoomed in (and the image
+//     overflows the screen) the same drag pans the image, with
+//     rubber-band edges and momentum. Swipe-down at fit size
+//     dismisses, backdrop fading with the travel, like iOS.
+//  6. Fit-to-screen by default; double-tap / double-click toggles
+//     100% (natural pixels; small images zoom to 2.5x so the toggle
+//     is never a no-op). Single tap toggles the chrome. Mixed
+//     batches: image/video/audio ride the carousel (video/audio
+//     playable, only the current one plays); documents open an
+//     independent in-app preview (PDF/text in a frame), other file
+//     types show an icon card with no open affordance.
+//  7. A not-yet-loaded image is a plain grey block everywhere —
+//     no broken-image icon, no filename (alt is empty, the <img>
+//     stays invisible until its bytes land).
+// Kept from before: thumbnail-first display with the original
+// preloaded once and swapped in (task 162), the 「原图加载中」 pill
+// (task 165), the grow-out-of-thumbnail entrance (task 137), the
+// browser-native image menu (task 160续2), clamped ends and the
+// 「N / 总数」 position pill.
+
+type ViewerZoom = { s: number; tx: number; ty: number };
+const VIEWER_ZOOM_IDENTITY: ViewerZoom = { s: 1, tx: 0, ty: 0 };
+const VIEWER_GLASS: React.CSSProperties = {
+  background: "rgba(28,28,30,0.42)",
+  backdropFilter: "blur(18px) saturate(1.6)",
+  WebkitBackdropFilter: "blur(18px) saturate(1.6)",
+  border: "1px solid rgba(255,255,255,0.18)",
+  boxShadow: "0 4px 18px rgba(0,0,0,0.28)",
+};
+const VIEWER_GREY = "#d3d3d8";
+
+function viewerMediaKey(m: Media): string {
+  return m.blobKey ?? m.url ?? m.name;
+}
+
+// Documents that preview in-app (task 189): PDF and plain-text
+// family render in a frame; everything else file-kind is an icon
+// card only. Office formats have no in-browser renderer here.
+function isPreviewableDoc(m: Media): boolean {
+  if (m.kind !== "file" || !m.url) return false;
+  const mime = (m.mime || "").toLowerCase();
+  if (
+    mime === "application/pdf" ||
+    mime.startsWith("text/") ||
+    mime === "application/json"
+  ) {
+    return true;
+  }
+  return /\.(pdf|txt|md|markdown|csv|json|log)$/i.test(m.name);
+}
+
+const ViewerSlide = memo(function ViewerSlide({
+  media,
+  active,
+  near,
+  zoom,
+  zoomAnim,
+  registerEl,
+  onOriginalState,
+}: {
+  media: Media;
+  active: boolean;
+  // Current ±1: only these preload their original bytes; farther
+  // slides show the thumbnail (or grey) until they approach.
+  near: boolean;
+  zoom: ViewerZoom | null;
+  zoomAnim: boolean;
+  registerEl: (key: string, el: HTMLElement | null) => void;
+  onOriginalState: (key: string, loading: boolean, failed: boolean) => void;
+}) {
+  const key = viewerMediaKey(media);
+  const thumbSrc =
+    media.kind === "image" && media.thumbUrl ? media.thumbUrl : null;
+  const [src, setSrc] = useState<string | null>(
+    media.kind === "image" ? (thumbSrc ?? media.url) : null,
+  );
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const [originalFailed, setOriginalFailed] = useState(false);
+  const [originalLoaded, setOriginalLoaded] = useState(false);
+  const [, setNaturalTick] = useState(0);
+
+  useEffect(() => {
+    if (media.kind !== "image" || !media.url || !thumbSrc || !near) return;
+    if (originalLoaded || originalFailed) return;
+    let cancelled = false;
+    const preload = new Image();
+    preload.onload = () => {
+      if (cancelled) return;
+      setOriginalLoaded(true);
+      setSrc(media.url);
+    };
+    preload.onerror = () => {
+      if (!cancelled) setOriginalFailed(true);
+    };
+    preload.src = media.url;
+    return () => {
+      cancelled = true;
+    };
+  }, [media.kind, media.url, thumbSrc, near, originalLoaded, originalFailed]);
+
+  const originalLoading =
+    media.kind === "image" &&
+    !!media.url &&
+    !!thumbSrc &&
+    !originalLoaded &&
+    !originalFailed;
+  useEffect(() => {
+    if (active) onOriginalState(key, originalLoading, originalFailed);
+  }, [active, key, originalLoading, originalFailed, onOriginalState]);
+
+  const originalNatural =
+    (media.blobKey ? naturalSizeCache.get(media.blobKey) : null) ??
+    (media.url ? (naturalSizeCache.get(media.url) ?? null) : null) ??
+    null;
+  const natural =
+    originalNatural ??
+    (media.thumbBlobKey ? naturalSizeCache.get(media.thumbBlobKey) : null) ??
+    null;
+  // Fit box: never past natural width for images (fit = min(100%,
+  // screen)), inside the viewport minus the chrome bands. When
+  // only the thumbnail's size is known, its aspect pins the box
+  // but its width does not cap it — the box is already the size
+  // the original will occupy, so the swap never jumps.
+  const boxStyle: React.CSSProperties | undefined = natural
+    ? {
+        width: `min(${media.kind === "image" ? (originalNatural ? `${originalNatural.w}px` : "100vw") : "960px"}, calc(100vw - 32px), calc((100dvh - 168px) * ${natural.w / natural.h}))`,
+        aspectRatio: `${natural.w} / ${natural.h}`,
+      }
+    : undefined;
+  const zoomStyle: React.CSSProperties = zoom
+    ? {
+        transform: `translate3d(${zoom.tx}px, ${zoom.ty}px, 0) scale(${zoom.s})`,
+        transition: zoomAnim
+          ? "transform 380ms cubic-bezier(0.32, 0.72, 0, 1)"
+          : "none",
+        willChange: "transform",
+      }
+    : {};
+
+  return (
+    <div
+      className="flex h-full w-full shrink-0 items-center justify-center px-4"
+      style={{
+        paddingTop: "calc(env(safe-area-inset-top, 0px) + 60px)",
+        paddingBottom: "calc(env(safe-area-inset-bottom, 0px) + 76px)",
+      }}
+      aria-hidden={!active}
+    >
+      {media.kind === "image" && media.url && (
+        <div
+          ref={(el) => registerEl(key, el)}
+          data-viewer-current={active ? "" : undefined}
+          className="relative overflow-hidden rounded-xl"
+          style={{ background: VIEWER_GREY, lineHeight: 0, ...boxStyle, ...zoomStyle }}
+        >
+          <img
+            src={src ?? undefined}
+            alt=""
+            draggable={false}
+            data-native-context-menu=""
+            className="viewer-native-image block max-h-[calc(100dvh-168px)] w-full max-w-[calc(100vw-32px)] object-contain"
+            style={{
+              opacity: imgLoaded ? 1 : 0,
+              transition: "opacity 180ms ease",
+              ...(natural ? { height: "100%" } : {}),
+            }}
+            onLoad={(e) => {
+              setImgLoaded(true);
+              if (src === media.url) {
+                setOriginalLoaded(true);
+                const sizeKey = media.blobKey ?? media.url;
+                if (sizeKey) {
+                  rememberNaturalSize(sizeKey, {
+                    w: e.currentTarget.naturalWidth,
+                    h: e.currentTarget.naturalHeight,
+                  });
+                  setNaturalTick((t) => t + 1);
+                }
+              }
+            }}
+            onError={() => {
+              if (thumbSrc && src !== thumbSrc) {
+                setSrc(thumbSrc);
+                setOriginalFailed(true);
+              } else if (!thumbSrc && src === media.url) {
+                setOriginalFailed(true);
+              }
+            }}
+          />
+        </div>
+      )}
+      {media.kind === "video" && media.url && (
+        <div
+          ref={(el) => registerEl(key, el)}
+          data-viewer-current={active ? "" : undefined}
+          className="relative overflow-hidden rounded-xl"
+          style={{ background: "#000", lineHeight: 0, ...boxStyle }}
+        >
+          <video
+            // Only the current slide carries a source: neighbours
+            // never decode or play off-screen, and switching away
+            // stops playback by unmounting the source.
+            src={active ? media.url : undefined}
+            controls={active}
+            autoPlay={active}
+            playsInline
+            preload={active ? "auto" : "none"}
+            className="block max-h-[calc(100dvh-168px)] w-full max-w-[calc(100vw-32px)]"
+            style={natural ? { height: "100%" } : undefined}
+            onLoadedMetadata={(e) => {
+              if (media.url) {
+                rememberNaturalSize(media.url, {
+                  w: e.currentTarget.videoWidth,
+                  h: e.currentTarget.videoHeight,
+                });
+                setNaturalTick((t) => t + 1);
+              }
+            }}
+          />
+          {!active && (
+            <span className="absolute inset-0 flex items-center justify-center">
+              <span
+                className="flex items-center justify-center rounded-full text-white"
+                style={{ width: 52, height: 52, ...VIEWER_GLASS }}
+              >
+                <Play size={24} fill="#fff" />
+              </span>
+            </span>
+          )}
+        </div>
+      )}
+      {media.kind === "audio" && media.url && (
+        <div
+          ref={(el) => registerEl(key, el)}
+          data-viewer-current={active ? "" : undefined}
+          className="w-full max-w-md rounded-2xl p-5"
+          style={{ background: "var(--surface)" }}
+        >
+          <p className="mb-3 flex items-center gap-2 text-sm font-medium">
+            <FileText size={16} /> {media.name}
+          </p>
+          <audio
+            src={active ? media.url : undefined}
+            controls={active}
+            autoPlay={active}
+            preload={active ? "auto" : "none"}
+            className="w-full"
+          />
+        </div>
+      )}
+      {(media.kind === "file" || !media.url) &&
+        (isPreviewableDoc(media) ? (
+          <div
+            ref={(el) => registerEl(key, el)}
+            data-viewer-current={active ? "" : undefined}
+            className="flex h-full w-full max-w-3xl flex-col overflow-hidden rounded-2xl"
+            style={{ background: "var(--surface)" }}
+          >
+            <p className="flex items-center gap-2 px-4 py-3 text-sm font-medium">
+              <FileText size={16} style={{ color: "var(--accent)" }} />
+              <span className="min-w-0 truncate">{media.name}</span>
+              <a
+                href={absoluteOriginalUrl(media.url)}
+                target="_blank"
+                rel="noreferrer"
+                className="ml-auto shrink-0 rounded-full px-3.5 py-1.5 text-xs font-semibold text-white"
+                style={{ background: "var(--accent)" }}
+              >
+                打开文件
+              </a>
+            </p>
+            <iframe
+              title={media.name}
+              src={media.url}
+              className="min-h-0 w-full flex-1"
+              style={{ border: 0, background: "#fff" }}
+            />
+          </div>
+        ) : (
+          <div
+            ref={(el) => registerEl(key, el)}
+            data-viewer-current={active ? "" : undefined}
+            className="w-full max-w-md rounded-2xl p-5 text-center"
+            style={{ background: "var(--surface)" }}
+          >
+            <FileText size={36} className="mx-auto" style={{ color: "var(--accent)" }} />
+            <p className="mt-2 break-all text-sm font-medium">{media.name}</p>
+            <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
+              {media.url ? "此格式不支持预览" : "附件暂不可用"}
+            </p>
+          </div>
+        ))}
+    </div>
+  );
+});
 
 function MediaViewer({
   media,
   onClose,
   closing = false,
   expandOrigin = null,
+  galleryItems = null,
 }: {
   media: Media;
   onClose: () => void;
   closing?: boolean;
-  // Task 137 (CEO 2026-12-11): rect of the chat image/video that was
-  // tapped. With it, the preview grows out of that thumbnail and
-  // shrinks back into it — the same iOS-icon-open expand the task
-  // cards, sidebar settings button, member rows and sidebar task
-  // cards use (task 114/119) — instead of the plain scale-fade.
-  // Opened from a menu (no tapped element) it keeps viewer-in/out.
+  galleryItems?: Media[] | null;
   expandOrigin?: ExpandOrigin | null;
 }) {
-  // Task 162 follow-up (CEO 2026-12-13, real-device report: every
-  // original failed to open, preview showed only the filename):
-  // since bubbles render the compressed thumbnail, the original
-  // bytes are no longer in the image cache when the preview opens,
-  // and the old viewer gated display on fetching them through the
-  // byte cache, then preloaded the absolute URL as a second full
-  // download to swap src for the native menu — display waited on
-  // that whole chain and could sit blank. Now the preview shows
-  // the already-stored thumbnail immediately (expand animation
-  // never waits, never blank), preloads the original exactly once
-  // via its in-document URL, and swaps src to the original when it
-  // arrives. The native menu then saves the original the <img>
-  // points at (task 160续2 exemptions below still apply). If the
-  // original cannot load, the thumbnail stays and the filename
-  // line says so instead of a blank preview.
-  const thumbImageSrc =
-    media.kind === "image" && media.thumbUrl ? media.thumbUrl : null;
-  const [viewerImageSrc, setViewerImageSrc] = useState<string | null>(
-    media.kind === "image" ? (thumbImageSrc ?? media.url) : null,
+  const items = useMemo(() => {
+    const base = galleryItems && galleryItems.length > 1 ? galleryItems : [media];
+    // Documents/files never ride the carousel (task 189); a lone
+    // file keeps its single independent preview.
+    const eligible = base.filter((m) => m.kind !== "file" && !!m.url);
+    return eligible.length > 0 ? eligible : [media];
+  }, [galleryItems, media]);
+  const carousel = items.length > 1;
+  const [index, setIndex] = useState(() => {
+    const found = items.findIndex(
+      (m) =>
+        m === media ||
+        (m.blobKey != null && m.blobKey === media.blobKey) ||
+        (m.url != null && m.url === media.url && m.name === media.name),
+    );
+    return found >= 0 ? found : 0;
+  });
+  const current = items[index] ?? media;
+  const currentKey = viewerMediaKey(current);
+
+  const [drag, setDrag] = useState({ x: 0, y: 0 });
+  const [trackAnim, setTrackAnim] = useState(false);
+  const [zoom, setZoom] = useState<ViewerZoom>(VIEWER_ZOOM_IDENTITY);
+  const [zoomAnim, setZoomAnim] = useState(false);
+  const [chromeVisible, setChromeVisible] = useState(true);
+  const [originalState, setOriginalState] = useState<{
+    key: string;
+    loading: boolean;
+    failed: boolean;
+  }>({ key: "", loading: false, failed: false });
+
+  const rootRef = useRef<HTMLDivElement>(null);
+  const slideEls = useRef(new Map<string, HTMLElement>());
+  const registerEl = useCallback((key: string, el: HTMLElement | null) => {
+    if (el) slideEls.current.set(key, el);
+    else slideEls.current.delete(key);
+  }, []);
+  const onOriginalState = useCallback(
+    (key: string, loading: boolean, failed: boolean) => {
+      setOriginalState((prev) =>
+        prev.key === key && prev.loading === loading && prev.failed === failed
+          ? prev
+          : { key, loading, failed },
+      );
+    },
+    [],
   );
-  const [originalFailed, setOriginalFailed] = useState(false);
-  const [originalLoaded, setOriginalLoaded] = useState(false);
-  // Task 165 (CEO 2026-12-13): while only the thumbnail is on
-  // screen and the original is still loading, say so — a floating
-  // 「原图加载中」 pill with an indeterminate progress bar over the
-  // image's bottom edge, gone the moment the original swaps in —
-  // so the thumbnail is never mistaken for the original. Shown
-  // only if loading outlasts a short grace period, so a cached /
-  // fast original never flashes the pill. No real percentage
-  // exists (an Image preload reports no progress), hence the
-  // indeterminate bar instead of a fabricated number. The pill
-  // is an overlay: no layout shift when it appears or leaves,
-  // and pointer-events-none keeps the native image menu (task
-  // 160续2) reachable everywhere except the pill itself.
   const originalLoading =
-    media.kind === "image" && !!media.url && !originalLoaded && !originalFailed;
+    originalState.key === currentKey && originalState.loading;
+  const originalFailed =
+    originalState.key === currentKey && originalState.failed;
   const [showOriginalLoading, setShowOriginalLoading] = useState(false);
   useEffect(() => {
     if (!originalLoading) {
@@ -4477,74 +4998,451 @@ function MediaViewer({
     const timer = window.setTimeout(() => setShowOriginalLoading(true), 150);
     return () => window.clearTimeout(timer);
   }, [originalLoading]);
+
+  // Live mirror for the window-level gesture handlers.
+  const liveRef = useRef({ index, zoom, drag, current, carousel, closing });
+  liveRef.current = { index, zoom, drag, current, carousel, closing };
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const goTo = useCallback(
+    (next: number) => {
+      const clamped = Math.max(0, Math.min(items.length - 1, next));
+      setTrackAnim(true);
+      setDrag({ x: 0, y: 0 });
+      setZoomAnim(false);
+      setZoom(VIEWER_ZOOM_IDENTITY);
+      setIndex(clamped);
+    },
+    [items.length],
+  );
+  const navigate = useCallback(
+    (dir: 1 | -1) => goTo(liveRef.current.index + dir),
+    [goTo],
+  );
+
   useEffect(() => {
-    if (media.kind !== "image" || !media.url || !thumbImageSrc) return;
-    let cancelled = false;
-    const preload = new Image();
-    preload.onload = () => {
-      if (!cancelled) {
-        setOriginalLoaded(true);
-        setViewerImageSrc(media.url);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "ArrowRight") navigate(1);
+      else if (e.key === "ArrowLeft") navigate(-1);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [navigate]);
+
+  /* ------------------------------ zoom math ------------------------------ */
+  const currentEl = useCallback(
+    () => slideEls.current.get(viewerMediaKey(liveRef.current.current)) ?? null,
+    [],
+  );
+  const naturalScale = useCallback(() => {
+    const el = currentEl();
+    const m = liveRef.current.current;
+    if (!el || !el.offsetWidth) return 1;
+    const natural =
+      (m.blobKey ? naturalSizeCache.get(m.blobKey) : null) ??
+      (m.url ? naturalSizeCache.get(m.url) : null) ??
+      null;
+    return natural ? natural.w / el.offsetWidth : 1;
+  }, [currentEl]);
+  const maxScale = useCallback(
+    () => Math.max(4, naturalScale()),
+    [naturalScale],
+  );
+  const clampPan = useCallback(
+    (z: ViewerZoom): ViewerZoom => {
+      const el = currentEl();
+      const root = rootRef.current;
+      if (!el || !root) return z;
+      const maxTx = Math.max(0, (el.offsetWidth * z.s - root.clientWidth) / 2);
+      const maxTy = Math.max(0, (el.offsetHeight * z.s - root.clientHeight) / 2);
+      return {
+        s: z.s,
+        tx: Math.max(-maxTx, Math.min(maxTx, z.tx)),
+        ty: Math.max(-maxTy, Math.min(maxTy, z.ty)),
+      };
+    },
+    [currentEl],
+  );
+  // Zoom keeping the content point under (clientX, clientY) fixed.
+  const zoomAt = useCallback(
+    (clientX: number, clientY: number, nextS: number, animate: boolean) => {
+      const el = currentEl();
+      if (!el) return;
+      const z = liveRef.current.zoom;
+      const rect = el.getBoundingClientRect();
+      const layoutCx = rect.left + rect.width / 2 - z.tx;
+      const layoutCy = rect.top + rect.height / 2 - z.ty;
+      const px = clientX - layoutCx;
+      const py = clientY - layoutCy;
+      const s = Math.max(1, Math.min(maxScale(), nextS));
+      const next =
+        s <= 1.001
+          ? VIEWER_ZOOM_IDENTITY
+          : clampPan({
+              s,
+              tx: px - (px - z.tx) * (s / z.s),
+              ty: py - (py - z.ty) * (s / z.s),
+            });
+      setZoomAnim(animate);
+      setZoom(next);
+      liveRef.current.zoom = next;
+    },
+    [clampPan, currentEl, maxScale],
+  );
+
+  // Wheel = zoom around the cursor for images (task 189, replacing
+  // wheel-switch); over video/audio it still steps the carousel.
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    let lastSwitchAt = 0;
+    let settleTimer = 0;
+    const onWheel = (e: WheelEvent) => {
+      if (liveRef.current.closing) return;
+      const m = liveRef.current.current;
+      if (m.kind === "image") {
+        e.preventDefault();
+        const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
+        const delta = e.deltaY * unit;
+        if (delta === 0) return;
+        const factor = Math.exp(-delta * (e.ctrlKey ? 0.01 : 0.0016));
+        zoomAt(e.clientX, e.clientY, liveRef.current.zoom.s * factor, false);
+        window.clearTimeout(settleTimer);
+        settleTimer = window.setTimeout(() => {
+          if (liveRef.current.zoom.s < 1.05) {
+            setZoomAnim(true);
+            setZoom(VIEWER_ZOOM_IDENTITY);
+            liveRef.current.zoom = VIEWER_ZOOM_IDENTITY;
+          }
+        }, 160);
+      } else if (liveRef.current.carousel) {
+        const delta =
+          Math.abs(e.deltaX) >= Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        if (delta === 0) return;
+        e.preventDefault();
+        const now = Date.now();
+        if (now - lastSwitchAt < 350) return;
+        lastSwitchAt = now;
+        navigate(delta > 0 ? 1 : -1);
       }
     };
-    preload.onerror = () => {
-      if (!cancelled) setOriginalFailed(true);
-    };
-    preload.src = media.url;
+    el.addEventListener("wheel", onWheel, { passive: false });
     return () => {
-      cancelled = true;
+      el.removeEventListener("wheel", onWheel);
+      window.clearTimeout(settleTimer);
     };
-  }, [media.kind, media.url, thumbImageSrc]);
+  }, [navigate, zoomAt]);
 
-  // Task 137 expand: the image/video element itself grows out of
-  // the tapped thumbnail's rect (position, non-uniform scale and
-  // corner radius on the one non-linear easing, exactly like
-  // expandFrames for the sheets — minus the panel shadow, which a
-  // bare image does not have) and shrinks back into it on close.
-  // The chrome (close button, filename) fades in once
-  // the media is mostly grown, like sheet content does. Audio and
-  // file previews keep the plain viewer-in/out entrance.
+  /* ------------------------------ gestures ------------------------------ */
+  type Gesture = {
+    pointers: Map<number, { x: number; y: number }>;
+    mode: "undecided" | "carousel" | "pan" | "pinch" | "dismiss" | "none";
+    startX: number;
+    startY: number;
+    startAt: number;
+    startZoom: ViewerZoom;
+    pinchDist: number;
+    pinchCx: number;
+    pinchCy: number;
+    samples: { x: number; y: number; t: number }[];
+    moved: boolean;
+  };
+  const gestureRef = useRef<Gesture | null>(null);
+  const lastTapRef = useRef<{ at: number; x: number; y: number } | null>(null);
+  const tapTimerRef = useRef(0);
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    if (closing) return;
+    const target = e.target as Element;
+    if (target.closest("button, a, iframe, audio")) return;
+    if (current.kind === "file") return;
+    const video = target.closest("video");
+    if (video) {
+      const r = video.getBoundingClientRect();
+      if (e.clientY > r.bottom - 56) return; // controls strip
+    }
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    window.clearTimeout(tapTimerRef.current);
+    let g = gestureRef.current;
+    if (!g) {
+      g = {
+        pointers: new Map(),
+        mode: "undecided",
+        startX: e.clientX,
+        startY: e.clientY,
+        startAt: Date.now(),
+        startZoom: liveRef.current.zoom,
+        pinchDist: 0,
+        pinchCx: 0,
+        pinchCy: 0,
+        samples: [{ x: e.clientX, y: e.clientY, t: performance.now() }],
+        moved: false,
+      };
+      gestureRef.current = g;
+    }
+    g.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (g.pointers.size === 2 && current.kind === "image") {
+      const [a, b] = [...g.pointers.values()];
+      g.mode = "pinch";
+      g.startZoom = liveRef.current.zoom;
+      g.pinchDist = Math.hypot(a!.x - b!.x, a!.y - b!.y) || 1;
+      g.pinchCx = (a!.x + b!.x) / 2;
+      g.pinchCy = (a!.y + b!.y) / 2;
+      setTrackAnim(false);
+      setDrag({ x: 0, y: 0 });
+      setZoomAnim(false);
+    }
+  };
+
+  useEffect(() => {
+    const rubber = (v: number, limit: number) =>
+      Math.abs(v) <= limit ? v : Math.sign(v) * (limit + (Math.abs(v) - limit) * 0.35);
+    const onMove = (e: PointerEvent) => {
+      const g = gestureRef.current;
+      if (!g || !g.pointers.has(e.pointerId)) return;
+      g.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const now = performance.now();
+      g.samples.push({ x: e.clientX, y: e.clientY, t: now });
+      g.samples = g.samples.filter((s) => now - s.t < 120);
+      const live = liveRef.current;
+
+      if (g.mode === "pinch" && g.pointers.size >= 2) {
+        const [a, b] = [...g.pointers.values()];
+        const dist = Math.hypot(a!.x - b!.x, a!.y - b!.y) || 1;
+        const cx = (a!.x + b!.x) / 2;
+        const cy = (a!.y + b!.y) / 2;
+        const el = currentEl();
+        if (!el) return;
+        // Rubber-band past both zoom limits; release settles.
+        let s = g.startZoom.s * (dist / g.pinchDist);
+        const max = maxScale();
+        if (s < 1) s = 1 - (1 - s) * 0.35;
+        if (s > max) s = max + (s - max) * 0.2;
+        const rect = el.getBoundingClientRect();
+        const z = live.zoom;
+        const layoutCx = rect.left + rect.width / 2 - z.tx;
+        const layoutCy = rect.top + rect.height / 2 - z.ty;
+        const qx = (g.pinchCx - layoutCx - g.startZoom.tx) / g.startZoom.s;
+        const qy = (g.pinchCy - layoutCy - g.startZoom.ty) / g.startZoom.s;
+        const next: ViewerZoom = {
+          s,
+          tx: cx - layoutCx - qx * s,
+          ty: cy - layoutCy - qy * s,
+        };
+        setZoom(next);
+        live.zoom = next;
+        g.moved = true;
+        return;
+      }
+      if (g.pointers.size !== 1) return;
+      const dx = e.clientX - g.startX;
+      const dy = e.clientY - g.startY;
+      if (g.mode === "undecided") {
+        if (Math.hypot(dx, dy) < 7) return;
+        g.moved = true;
+        if (live.current.kind === "image" && live.zoom.s > 1.01) {
+          g.mode = "pan";
+          setZoomAnim(false);
+        } else if (Math.abs(dx) >= Math.abs(dy)) {
+          g.mode = live.carousel ? "carousel" : "none";
+          setTrackAnim(false);
+        } else {
+          g.mode = "dismiss";
+          setTrackAnim(false);
+        }
+      }
+      if (g.mode === "carousel") {
+        const atEdge =
+          (dx > 0 && live.index === 0) ||
+          (dx < 0 && live.index === items.length - 1);
+        setDrag({ x: atEdge ? dx * 0.35 : dx, y: 0 });
+      } else if (g.mode === "dismiss") {
+        setDrag({ x: 0, y: dy * (dy > 0 ? 1 : 0.35) });
+      } else if (g.mode === "pan") {
+        const el = currentEl();
+        const root = rootRef.current;
+        if (!el || !root) return;
+        const s = g.startZoom.s;
+        const maxTx = Math.max(0, (el.offsetWidth * s - root.clientWidth) / 2);
+        const maxTy = Math.max(0, (el.offsetHeight * s - root.clientHeight) / 2);
+        const next: ViewerZoom = {
+          s,
+          tx: rubber(g.startZoom.tx + dx, maxTx),
+          ty: rubber(g.startZoom.ty + dy, maxTy),
+        };
+        setZoom(next);
+        live.zoom = next;
+      }
+    };
+    const onUp = (e: PointerEvent) => {
+      const g = gestureRef.current;
+      if (!g || !g.pointers.has(e.pointerId)) return;
+      g.pointers.delete(e.pointerId);
+      const live = liveRef.current;
+      const velocity = () => {
+        const s = g.samples;
+        if (s.length < 2) return { vx: 0, vy: 0 };
+        const first = s[0]!;
+        const last = s[s.length - 1]!;
+        const dt = Math.max(1, last.t - first.t);
+        return { vx: (last.x - first.x) / dt, vy: (last.y - first.y) / dt };
+      };
+      if (g.mode === "pinch") {
+        if (g.pointers.size > 0) {
+          // One finger remains: re-anchor as a pan/undecided drag.
+          const [p] = [...g.pointers.values()];
+          g.mode = "undecided";
+          g.startX = p!.x;
+          g.startY = p!.y;
+          g.startZoom = live.zoom;
+          g.samples = [{ x: p!.x, y: p!.y, t: performance.now() }];
+          return;
+        }
+        gestureRef.current = null;
+        if (live.zoom.s < 1.02) {
+          setZoomAnim(true);
+          setZoom(VIEWER_ZOOM_IDENTITY);
+          live.zoom = VIEWER_ZOOM_IDENTITY;
+        } else {
+          const settled = clampPan({
+            ...live.zoom,
+            s: Math.min(maxScale(), live.zoom.s),
+          });
+          setZoomAnim(true);
+          setZoom(settled);
+          live.zoom = settled;
+        }
+        return;
+      }
+      if (g.pointers.size > 0) return;
+      gestureRef.current = null;
+      const dx = e.clientX - g.startX;
+      const dy = e.clientY - g.startY;
+      const { vx, vy } = velocity();
+      if (g.mode === "carousel") {
+        const threshold = Math.min(80, (rootRef.current?.clientWidth ?? 360) * 0.18);
+        if (dx < -threshold || (vx < -0.45 && dx < -24)) goTo(live.index + 1);
+        else if (dx > threshold || (vx > 0.45 && dx > 24)) goTo(live.index - 1);
+        else {
+          setTrackAnim(true);
+          setDrag({ x: 0, y: 0 });
+        }
+        return;
+      }
+      if (g.mode === "dismiss") {
+        if (dy > 110 || (vy > 0.6 && dy > 40)) {
+          onCloseRef.current();
+        } else {
+          setTrackAnim(true);
+          setDrag({ x: 0, y: 0 });
+        }
+        return;
+      }
+      if (g.mode === "pan") {
+        const target = clampPan({
+          s: live.zoom.s,
+          tx: live.zoom.tx + vx * 170,
+          ty: live.zoom.ty + vy * 170,
+        });
+        setZoomAnim(true);
+        setZoom(target);
+        live.zoom = target;
+        return;
+      }
+      // Tap: double-tap toggles 100% (images); a lone single tap
+      // toggles the chrome after the double-tap window passes.
+      if (!g.moved && Date.now() - g.startAt < 350) {
+        const last = lastTapRef.current;
+        if (
+          last &&
+          Date.now() - last.at < 320 &&
+          Math.hypot(e.clientX - last.x, e.clientY - last.y) < 44
+        ) {
+          lastTapRef.current = null;
+          window.clearTimeout(tapTimerRef.current);
+          if (live.current.kind === "image") {
+            if (live.zoom.s > 1.05) {
+              setZoomAnim(true);
+              setZoom(VIEWER_ZOOM_IDENTITY);
+              live.zoom = VIEWER_ZOOM_IDENTITY;
+            } else {
+              const ns = naturalScale();
+              zoomAt(
+                e.clientX,
+                e.clientY,
+                // 100% natural pixels; when fit is already ~100%
+                // (small image), zoom 2.5x so the toggle shows.
+                ns > 1.05 ? ns : 2.5,
+                true,
+              );
+            }
+          }
+        } else {
+          lastTapRef.current = { at: Date.now(), x: e.clientX, y: e.clientY };
+          window.clearTimeout(tapTimerRef.current);
+          tapTimerRef.current = window.setTimeout(() => {
+            lastTapRef.current = null;
+            setChromeVisible((v) => !v);
+          }, 330);
+        }
+      }
+    };
+    const onCancel = (e: PointerEvent) => {
+      const g = gestureRef.current;
+      if (!g) return;
+      g.pointers.delete(e.pointerId);
+      if (g.pointers.size === 0) {
+        gestureRef.current = null;
+        setTrackAnim(true);
+        setDrag({ x: 0, y: 0 });
+        if (liveRef.current.zoom.s < 1.02) {
+          setZoomAnim(true);
+          setZoom(VIEWER_ZOOM_IDENTITY);
+          liveRef.current.zoom = VIEWER_ZOOM_IDENTITY;
+        }
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+    };
+  }, [clampPan, currentEl, goTo, items.length, maxScale, naturalScale, zoomAt]);
+
+  /* ------------------------- expand / close ------------------------- */
   const expandable =
     expandOrigin != null &&
-    !!media.url &&
-    (media.kind === "image" || media.kind === "video");
-  const rootRef = useRef<HTMLDivElement>(null);
-  const mediaElRef = useRef<HTMLElement | null>(null);
+    !!current.url &&
+    (current.kind === "image" || current.kind === "video" || current.kind === "audio");
   const expandAnimations = useRef<Animation[]>([]);
-  // When the chat thumbnail already measured the natural size, pin
-  // the preview's box to that aspect up front: the expand's target
-  // rect is then final on the first frame, instead of depending on
-  // the image/video bytes arriving mid-animation and shifting it.
-  const natural =
-    (media.blobKey ? naturalSizeCache.get(media.blobKey) : null) ??
-    (media.url ? (naturalSizeCache.get(media.url) ?? null) : null);
-  const mediaBoxStyle: React.CSSProperties | undefined = natural
-    ? {
-        // Images never upscale past their natural width (as before);
-        // video filled the panel width (as before). Both stay inside
-        // the panel and under 86dvh tall, on any viewport.
-        width: `min(${media.kind === "image" ? natural.w : 768}px, 100%, calc(86dvh * ${natural.w / natural.h}))`,
-        aspectRatio: `${natural.w} / ${natural.h}`,
-      }
-    : undefined;
-  // Hide the chat thumbnail while the preview is open (placeholder
-  // keeps its box, no collapse): the same image must not show twice.
-  // Restored on unmount — the close shrink has landed exactly on it
-  // by then, so the hand-off is invisible.
+  const hiddenThumbRef = useRef<{ el: HTMLElement; prev: string } | null>(null);
+  const hideThumb = (el: HTMLElement | null) => {
+    if (hiddenThumbRef.current?.el === el) return;
+    if (hiddenThumbRef.current) {
+      hiddenThumbRef.current.el.style.visibility = hiddenThumbRef.current.prev;
+      hiddenThumbRef.current = null;
+    }
+    if (el) {
+      hiddenThumbRef.current = { el, prev: el.style.visibility };
+      el.style.visibility = "hidden";
+    }
+  };
+  // Hide the opening thumbnail while the preview is open so one
+  // image never shows twice; restored on unmount / re-targeted on
+  // close to the current item's thumbnail.
   useLayoutEffect(() => {
-    const src = expandable ? expandOrigin?.el : null;
-    if (!src) return;
-    const prev = src.style.visibility;
-    src.style.visibility = "hidden";
-    return () => {
-      src.style.visibility = prev;
-    };
+    if (expandable && expandOrigin?.el) hideThumb(expandOrigin.el);
+    return () => hideThumb(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useLayoutEffect(() => {
     if (!expandable || !expandOrigin) return;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const el = mediaElRef.current;
+    const el = slideEls.current.get(currentKey);
     if (!el) return;
     const frames = mediaExpandFrames(el, expandOrigin);
     if (!frames) return;
@@ -4567,67 +5465,176 @@ function MediaViewer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useLayoutEffect(() => {
-    if (!closing || !expandable || !expandOrigin) return;
+    if (!closing) return;
+    window.clearTimeout(tapTimerRef.current);
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const el = mediaElRef.current;
+    const el = slideEls.current.get(currentKey);
     if (!el) return;
-    // Re-measure the thumbnail NOW: chat may have scrolled or
-    // shifted (new messages, typing) while the preview was open;
-    // the stale open-time rect lands beside the thumbnail (jump).
-    const liveOrigin =
-      (expandOrigin.el && captureExpandOrigin(expandOrigin.el)) || expandOrigin;
-    const frames = mediaExpandFrames(el, liveOrigin);
-    if (!frames) return;
-    // Closing mid-open continues from the live transform/radius,
-    // not from the resting frame (same rule as the sheets).
-    const current = getComputedStyle(el);
-    const reverseFrames = [...frames].reverse();
-    reverseFrames[0] = {
-      transform: current.transform,
-      clipPath: current.clipPath,
-      borderRadius: current.borderRadius,
-      opacity: current.opacity,
-    };
+    // Task 189: shrink into the CURRENT item's thumbnail. Find it
+    // in the chat, scroll the strip / chat so it is visible first
+    // (it may sit outside the strip's visible range after paging
+    // through the carousel), then measure it live.
+    const thumbCandidates = Array.from(
+      document.querySelectorAll<HTMLElement>("[data-media-thumb]"),
+    ).filter((n) => n.dataset.mediaThumb === currentKey);
+    const thumb =
+      thumbCandidates.find((n) =>
+        (n.getAttribute("aria-label") ?? "").includes(current.name),
+      ) ?? thumbCandidates[0];
+    let origin: ExpandOrigin | null = null;
+    if (thumb) {
+      const strip = thumb.closest<HTMLElement>(".image-strip");
+      if (strip) {
+        const er = thumb.getBoundingClientRect();
+        const sr = strip.getBoundingClientRect();
+        if (er.left < sr.left || er.right > sr.right) {
+          strip.scrollLeft +=
+            er.left + er.width / 2 - (sr.left + sr.width / 2);
+        }
+      }
+      const scroller = thumb.closest<HTMLElement>(".chat-scrollbar");
+      if (scroller) {
+        const er = thumb.getBoundingClientRect();
+        const sr = scroller.getBoundingClientRect();
+        if (er.top < sr.top + 8 || er.bottom > sr.bottom - 8) {
+          scroller.scrollTop +=
+            er.top + er.height / 2 - (sr.top + sr.height / 2);
+        }
+      }
+      origin = captureExpandOrigin(thumb);
+      hideThumb(thumb);
+    } else if (expandOrigin?.el) {
+      origin = captureExpandOrigin(expandOrigin.el) || expandOrigin;
+    }
     expandAnimations.current.forEach((a) => a.cancel());
+    const chromeAnims = Array.from(
+      rootRef.current?.querySelectorAll<HTMLElement>("[data-viewer-chrome]") ??
+        [],
+    ).map((chrome) =>
+      chrome.animate(
+        [{ opacity: getComputedStyle(chrome).opacity }, { opacity: 0 }],
+        { duration: Math.round(120 / 1.5), fill: "forwards" as FillMode },
+      ),
+    );
+    if (!origin || !expandable) {
+      expandAnimations.current = [
+        el.animate(
+          [
+            { opacity: 1, transform: getComputedStyle(el).transform },
+            { opacity: 0, transform: "scale(0.94)" },
+          ],
+          { duration: EXPAND_CLOSE_MS, easing: EXPAND_EASING, fill: "forwards" },
+        ),
+        ...chromeAnims,
+      ];
+      return;
+    }
+    // Untransformed layout rect of the (possibly zoomed/panned)
+    // slide element, so the shrink lands exactly on the thumbnail.
+    const rect = el.getBoundingClientRect();
+    const z = liveRef.current.zoom;
+    const layoutRect = {
+      left: rect.left + rect.width / 2 - z.tx - el.offsetWidth / 2,
+      top: rect.top + rect.height / 2 - z.ty - el.offsetHeight / 2,
+      width: el.offsetWidth,
+      height: el.offsetHeight,
+    };
+    const frames = mediaExpandFrames(el, origin, layoutRect);
+    if (!frames) return;
+    const reverseFrames = [...frames].reverse();
+    const cs = getComputedStyle(el);
+    reverseFrames[0] = {
+      transform: cs.transform,
+      clipPath: cs.clipPath,
+      borderRadius: cs.borderRadius,
+      opacity: cs.opacity,
+    };
     expandAnimations.current = [
       el.animate(reverseFrames, {
         duration: EXPAND_CLOSE_MS,
         easing: EXPAND_EASING,
         fill: "forwards",
       }),
-      ...Array.from(
-        rootRef.current?.querySelectorAll<HTMLElement>("[data-viewer-chrome]") ??
-          [],
-      ).map((chrome) =>
-        chrome.animate(
-          [{ opacity: getComputedStyle(chrome).opacity }, { opacity: 0 }],
-          { duration: Math.round(120 / 1.5), fill: "forwards" as FillMode },
-        ),
-      ),
+      ...chromeAnims,
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [closing]);
 
+  const chromeStyle: React.CSSProperties = {
+    opacity: chromeVisible ? 1 : 0,
+    pointerEvents: chromeVisible ? "auto" : "none",
+    transition: "opacity 220ms ease",
+  };
+  const dismissFade = Math.min(0.65, Math.abs(drag.y) / 420);
+
   return (
-    <div
-      ref={rootRef}
-      className="fixed inset-0 z-[80] flex items-center justify-center p-4"
-    >
+    <div ref={rootRef} className="fixed inset-0 z-[80] overflow-hidden">
       <button
         type="button"
         aria-label="关闭预览"
         className={`overlay-backdrop absolute inset-0 ${closing ? "backdrop-out" : "fade-in"}`}
-        style={{ background: "rgba(0,0,0,0.82)", backgroundImage: "none" }}
+        style={{
+          background: "rgba(0,0,0,0.92)",
+          backgroundImage: "none",
+          opacity: 1 - dismissFade,
+        }}
         onClick={onClose}
       />
-      {/* Task 163 (CEO 2026-12-13): no download button in the
-          viewer, and the close icon sits at the top-right corner
-          of the preview interface itself (absolute in the outer
-          full-screen container, safe-area aware) — never overlaid
-          on the image. It lives outside the panel so the panel's
-          expand/viewer-in transform can never re-anchor it; the
-          chrome fade animations query [data-viewer-chrome] from
-          the root container, so it still fades with the rest. */}
+      <div
+        className={`absolute inset-0 select-none overflow-hidden ${expandable ? "" : closing ? "viewer-out" : "viewer-in"}`}
+        style={{ touchAction: "none" }}
+        onPointerDown={onPointerDown}
+      >
+        <div
+          data-viewer-track=""
+          className="flex h-full"
+          style={{
+            transform: `translate3d(calc(${-index * 100}% + ${drag.x}px), ${drag.y}px, 0)`,
+            transition: trackAnim
+              ? "transform 420ms cubic-bezier(0.32, 0.72, 0, 1)"
+              : "none",
+            willChange: "transform",
+          }}
+          onTransitionEnd={(e) => { if (e.target === e.currentTarget) setTrackAnim(false); }}
+        >
+          {items.map((m, i) => (
+            <ViewerSlide
+              key={`${viewerMediaKey(m)}-${i}`}
+              media={m}
+              active={i === index}
+              near={Math.abs(i - index) <= 1}
+              zoom={i === index && m.kind === "image" ? zoom : null}
+              zoomAnim={zoomAnim}
+              registerEl={registerEl}
+              onOriginalState={onOriginalState}
+            />
+          ))}
+        </div>
+      </div>
+      {showOriginalLoading && (
+        <div
+          data-viewer-chrome=""
+          role="status"
+          aria-live="polite"
+          className="fade-in pointer-events-none absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full px-3.5 py-2 text-xs font-medium text-white"
+          style={{
+            bottom: "calc(env(safe-area-inset-bottom, 0px) + 86px)",
+            ...VIEWER_GLASS,
+          }}
+        >
+          <span className="whitespace-nowrap">原图加载中…</span>
+          <span
+            aria-hidden="true"
+            className="block h-1 w-24 overflow-hidden rounded-full"
+            style={{ background: "rgba(255,255,255,0.28)" }}
+          >
+            <span
+              className="viewer-original-progress-bar block h-full rounded-full"
+              style={{ width: "40%", background: "#fff" }}
+            />
+          </span>
+        </div>
+      )}
       <button
         type="button"
         aria-label="关闭"
@@ -4639,128 +5646,77 @@ function MediaViewer({
           right: "calc(env(safe-area-inset-right, 0px) + 16px)",
           width: 36,
           height: 36,
-          background: "rgba(255,255,255,0.18)",
+          ...VIEWER_GLASS,
+          ...chromeStyle,
         }}
       >
         <X size={18} />
       </button>
+      {carousel && (
+        <>
+          <button
+            type="button"
+            aria-label="上一张"
+            data-viewer-chrome=""
+            disabled={index === 0}
+            onClick={() => navigate(-1)}
+            className="absolute z-10 flex items-center justify-center rounded-full text-white disabled:opacity-30"
+            style={{
+              top: "50%",
+              transform: "translateY(-50%)",
+              left: "calc(env(safe-area-inset-left, 0px) + 12px)",
+              width: 40,
+              height: 40,
+              ...VIEWER_GLASS,
+              ...chromeStyle,
+            }}
+          >
+            <ChevronLeft size={20} />
+          </button>
+          <button
+            type="button"
+            aria-label="下一张"
+            data-viewer-chrome=""
+            disabled={index === items.length - 1}
+            onClick={() => navigate(1)}
+            className="absolute z-10 flex items-center justify-center rounded-full text-white disabled:opacity-30"
+            style={{
+              top: "50%",
+              transform: "translateY(-50%)",
+              right: "calc(env(safe-area-inset-right, 0px) + 12px)",
+              width: 40,
+              height: 40,
+              ...VIEWER_GLASS,
+              ...chromeStyle,
+            }}
+          >
+            <ChevronRight size={20} />
+          </button>
+        </>
+      )}
       <div
-        className={`${expandable ? "" : closing ? "viewer-out" : "viewer-in"} relative flex max-h-[92dvh] w-full max-w-3xl flex-col items-center`}
+        data-viewer-chrome=""
+        className="pointer-events-none absolute left-1/2 z-10 flex -translate-x-1/2 flex-col items-center gap-1.5"
+        style={{
+          bottom: "calc(env(safe-area-inset-bottom, 0px) + 16px)",
+          maxWidth: "calc(100vw - 32px)",
+          ...chromeStyle,
+          pointerEvents: "none",
+        }}
       >
-        {media.kind === "image" && media.url && (
-          <img
-            ref={(el) => {
-              mediaElRef.current = el;
-            }}
-            src={viewerImageSrc ?? undefined}
-            alt={media.name}
-            draggable={false}
-            // Task 160续2: browser-default context menu / long-press
-            // callout on this image, every device (see above).
-            data-native-context-menu=""
-            className="viewer-native-image max-h-[86dvh] w-auto max-w-full rounded-xl object-contain"
-            style={mediaBoxStyle}
-            onLoad={(e) => {
-              // Only the original's own size is recorded (not the
-              // thumbnail placeholder's), keyed by the stable blob
-              // key so the next open pins the box up front.
-              if (viewerImageSrc === media.url) {
-                setOriginalLoaded(true);
-                if (media.blobKey) {
-                  rememberNaturalSize(media.blobKey, {
-                    w: e.currentTarget.naturalWidth,
-                    h: e.currentTarget.naturalHeight,
-                  });
-                }
-              }
-            }}
-            onError={() => {
-              if (thumbImageSrc && viewerImageSrc !== thumbImageSrc) {
-                setViewerImageSrc(thumbImageSrc);
-                setOriginalFailed(true);
-              } else if (!thumbImageSrc && viewerImageSrc === media.url) {
-                setOriginalFailed(true);
-              }
-            }}
-          />
-        )}
-        {showOriginalLoading && (
+        {carousel && (
           <div
-            data-viewer-chrome=""
-            role="status"
-            aria-live="polite"
-            className="fade-in pointer-events-none absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full px-3.5 py-2 text-xs font-medium text-white shadow-lg"
-            style={{ bottom: 42, background: "rgba(0,0,0,0.58)" }}
+            data-viewer-position=""
+            aria-label={`第 ${index + 1} 张，共 ${items.length} 张`}
+            className="rounded-full px-3 py-1 text-xs font-medium text-white"
+            style={VIEWER_GLASS}
           >
-            <span className="whitespace-nowrap">原图加载中…</span>
-            <span
-              aria-hidden="true"
-              className="block h-1 w-24 overflow-hidden rounded-full"
-              style={{ background: "rgba(255,255,255,0.28)" }}
-            >
-              <span
-                className="viewer-original-progress-bar block h-full rounded-full"
-                style={{ width: "40%", background: "#fff" }}
-              />
-            </span>
+            {index + 1} / {items.length}
           </div>
         )}
-        {media.kind === "video" && media.url && (
-          <video
-            ref={(el) => {
-              mediaElRef.current = el;
-            }}
-            src={media.url}
-            controls
-            autoPlay
-            playsInline
-            className={`max-h-[86dvh] rounded-xl ${natural ? "" : "w-full"}`}
-            style={{ background: "#000", ...mediaBoxStyle }}
-            onLoadedMetadata={(e) => {
-              if (media.url) {
-                rememberNaturalSize(media.url, {
-                  w: e.currentTarget.videoWidth,
-                  h: e.currentTarget.videoHeight,
-                });
-              }
-            }}
-          />
-        )}
-        {media.kind === "audio" && media.url && (
-          <div className="w-full max-w-md rounded-2xl p-5" style={{ background: "var(--surface)" }}>
-            <p className="mb-3 flex items-center gap-2 text-sm font-medium">
-              <FileText size={16} /> {media.name}
-            </p>
-            <audio src={media.url} controls autoPlay className="w-full" />
-          </div>
-        )}
-        {(media.kind === "file" || !media.url) && (
-          <div className="w-full max-w-md rounded-2xl p-5 text-center" style={{ background: "var(--surface)" }}>
-            <FileText size={36} className="mx-auto" style={{ color: "var(--accent)" }} />
-            <p className="mt-2 break-all text-sm font-medium">{media.name}</p>
-            {media.url ? (
-              <a
-                href={absoluteOriginalUrl(media.url)}
-                target="_blank"
-                rel="noreferrer"
-                className="mt-4 inline-block rounded-full px-5 py-2 text-sm font-semibold text-white"
-                style={{ background: "var(--accent)", minHeight: 38 }}
-              >
-                打开文件
-              </a>
-            ) : (
-              <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
-                附件暂不可用
-              </p>
-            )}
-          </div>
-        )}
-        {media.kind !== "file" && media.url && (
-          <p
-            data-viewer-chrome=""
-            className="mt-3 max-w-full truncate text-xs text-white/70"
-          >
-            {media.name}
+        {current.kind !== "file" && current.url && (
+          <p className="max-w-full truncate text-xs text-white/70">
+            {current.name}
             {originalFailed ? "（原图加载失败，当前显示小图）" : ""}
           </p>
         )}
@@ -4768,6 +5724,7 @@ function MediaViewer({
     </div>
   );
 }
+
 
 /* --------------------------------- sidebar -------------------------------- */
 // Sidebar rows are uniform: avatar, name + department/title, and current
@@ -8331,7 +9288,7 @@ function SettingsSheet({
           />
         </label>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-          不建议打开。开后你发一句无指向的话，全体成员会一轮接一轮续聊（@谁只续谁），持续耗额度、刷屏。成员回【不回复】、你发新消息、或你关掉开关才停；开关保存后群里会提示「无限续聊已开启」或「无限续聊已关闭」；关掉时已生成的回复照常上屏。任务消息不续聊。
+          不建议保持开启。开启后你发非任务类消息，相关成员会一轮接一轮续聊，持续耗额度、刷屏。只有当成员选择不回复、你发新消息引导大家停止对话、或你关掉开关才停，关掉时已生成的回复照常上屏。任务消息不会续聊。
         </p>
         <div
           className="mt-3 pt-3"
@@ -8545,22 +9502,78 @@ function SettingsSheet({
 
 /* ---------------------------------- app ----------------------------------- */
 
-type PendingFile = { file: File; previewUrl: string; kind: Media["kind"] };
+type PendingFile = {
+  // The bytes that will actually be sent: for images this is the
+  // PREPARED file (prepareImageForSend — re-encoded at pick time:
+  // short side capped at 2048px, WebP quality 0.80, HDR gain map
+  // dropped; PNG/GIF keep their original bytes), not the phone's
+  // raw original.
+  file: File;
+  previewUrl: string;
+  kind: Media["kind"];
+  // Bubble thumbnail generated at pick time for images (rides along
+  // in the same request). null = none worth storing (tiny original /
+  // encode failure); undefined = not an image.
+  thumb?: File | null;
+  // The prepared file's bytes PLUS its thumbnail's — exactly what
+  // travels on the wire (the server counts both base64 payloads).
+  // Charging the raw original instead is what refused ordinary
+  // iPhone photos whose originals (full resolution + embedded HDR
+  // gain map) are ~4–5MB apiece.
+  wireBytes: number;
+};
 
-// Host hard limit (2026-12-11): one action request body is capped at
-// 12 MiB by the space runtime; attachments travel base64-in-JSON
-// (+33%), so a send's attachments must total at most 8 MiB binary.
-// The old 30MB/file client cap let a 24.7MB zip through to a generic
-// English host error ("The app could not confirm the result...").
-// Note that error means "outcome unknown", not "too big": it also
-// fires when the host stops confirming a slow action whose rows
-// already landed (sendMessage awaits the assistant spawn) — the
-// send mutation's onError reconciles that case against the server
-// snapshot instead of reporting an attachment problem.
-const MAX_ATTACH_TOTAL_BYTES = 8 * 1024 * 1024;
+// Attachment limits (2026-12-14 rework). The ONLY hard ceiling is
+// the host's: one action request body is capped at 12 MiB by the
+// space runtime, and attachments travel base64-in-JSON (+33%). The
+// old app-level rule — a send's attachments totalling at most
+// 8 MiB — was the app's own caution, not a platform limit, and it
+// refused ordinary batches of phone photos. Now a send's TOTAL is
+// effectively unbounded: the composer splits the batch into
+// sequential sendMessage requests, each under
+// REQUEST_ATTACH_B64_BUDGET base64 chars (≈10.5M chars ≈ 10.5MB of
+// JSON, safely inside the 12 MiB request body), all sharing one
+// batch key so the stream renders them as the single multi-image
+// batch the CEO picked — order preserved, text/quote/@ sent once
+// with the final request, dispatch fired once. What remains capped:
+// a SINGLE file must fit inside one request (it cannot be split),
+// and the batch count/total guards below only stop absurd staging.
+// Note the host's "could not confirm" error means "outcome
+// unknown", not "too big": it also fires when the host stops
+// confirming a slow action whose rows already landed (sendMessage
+// awaits the assistant spawn) — the send mutation's onError
+// reconciles that case against the server snapshot instead of
+// reporting an attachment problem. Sizes are charged on WIRE bytes
+// (PendingFile.wireBytes): images are compressed at pick time (see
+// sendImage.ts) and charged at their prepared size plus their
+// thumbnail, so the totals shown to the CEO are the real sent
+// sizes — never the raw phone originals.
+const MAX_ATTACH_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_ATTACH_TOTAL_BYTES = 96 * 1024 * 1024;
+const MAX_ATTACH_COUNT = 30;
+const REQUEST_ATTACH_B64_BUDGET = 10_500_000;
 const fmtMB = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)}MB`;
-const attachTooBigMsg = (name: string, size: number) =>
-  `「${name}」${fmtMB(size)}，超过附件上限 8MB（单次发送所有附件合计），暂时无法发送。请压缩或拆分到 8MB 以内再发；文字可以先单独发送。`;
+// The single-file cap is charged on the PREPARED bytes — pick-time
+// compression has already run by the time this hint can fire (see
+// sendImage.ts) — so the hint reports the post-compression size,
+// never a raw original's. Three honest shapes (CEO, 2026-12-14: a
+// "9.0MB, compress it yourself" hint on an already-compressed
+// panorama read as if compression had never happened): a compressed
+// image that is STILL over the cap says exactly that (no extra
+// downscale / quality pass is attempted — the CEO declined one), a
+// PNG states it is sent uncompressed by rule, and anything else
+// (video / file / an image the encoder could not shrink) just
+// states its size.
+const attachTooBigMsg = (
+  name: string,
+  size: number,
+  form: "compressed" | "png" | "plain",
+) =>
+  form === "compressed"
+    ? `「${name}」已自动压缩，压缩后 ${fmtMB(size)}，仍超过单个附件上限 8MB，暂时无法发送。文字可以先单独发送。`
+    : form === "png"
+      ? `「${name}」${fmtMB(size)}，超过单个附件上限 8MB。PNG 按规则不压缩、原图发送，请换一张更小的图；文字可以先单独发送。`
+      : `「${name}」${fmtMB(size)}，超过单个附件上限 8MB，暂时无法发送。文字可以先单独发送。`;
 
 type SendVars = {
   body: string;
@@ -8571,6 +9584,13 @@ type SendVars = {
   replyToTaskId?: number;
   reworkTask?: Task | null;
   files?: PendingFile[];
+  // Batched send (2026-12-14): set by submit for EVERY multi-file
+  // send — every chunk call shares this key (a one-request send
+  // passes it as an immediately-final batch) and the optimistic
+  // rows carry it, so the whole batch renders as one multi-image
+  // strip and reconciles atomically. Null/absent = a text-only or
+  // single-file send.
+  batchKey?: string | null;
   quoteSnapshot?: Message | null;
   // Composer staging cleared optimistically at submit (task 162);
   // carried here so a failed send can restore it exactly.
@@ -9010,6 +10030,11 @@ const TimelineRows = memo(function TimelineRows({
     // instead of a stack of large image cards. A divider, a different
     // sender/assistant, a task-bound media row, or a >10s gap breaks
     // the run; a lone image stays a single row with the large card.
+    // Batched sends (2026-12-14): rows sharing a batchKey are one
+    // batch by definition — a dozen full-size photos upload in
+    // several sequential requests and can land more than 10s apart,
+    // so the gap rule is waived inside a batch; the strip still
+    // breaks on a divider or a different sender/assistant.
     type GroupedRow = (typeof grouped)[number];
     const isGridImage = (m: Message) =>
       m.media?.kind === "image" && !m.body && m.taskId == null;
@@ -9022,12 +10047,15 @@ const TimelineRows = memo(function TimelineRows({
         while (j < grouped.length) {
           const n = grouped[j]!;
           const prevInRun = run[run.length - 1]!;
+          const sameBatch =
+            g.msg.batchKey != null && n.msg.batchKey === g.msg.batchKey;
           if (
             !isGridImage(n.msg) ||
             n.showDivider ||
             n.msg.senderId !== g.msg.senderId ||
             n.msg.assistantNo !== g.msg.assistantNo ||
-            new Date(n.msg.createdAt).getTime() - new Date(prevInRun.msg.createdAt).getTime() > 10_000
+            (!sameBatch &&
+              new Date(n.msg.createdAt).getTime() - new Date(prevInRun.msg.createdAt).getTime() > 10_000)
           ) {
             break;
           }
@@ -9349,10 +10377,16 @@ export function App() {
   // replyToTaskId, which sendMessage resolves to the card message.
   const [quoteTask, setQuoteTask] = useState<Task | null>(null);
   const [pendings, setPendings] = useState<PendingFile[]>([]);
-  const [sendError, setSendError] = useState("");
   const [menu, setMenu] = useState<MenuState>(null);
   const [detailTaskId, setDetailTaskId] = useState<number | null>(null);
   const [viewer, setViewer] = useState<Media | null>(null);
+  // The batch a gallery preview was opened from (multi-image strip):
+  // the viewer switches inside it. Null = single-media preview.
+  const [viewerGallery, setViewerGallery] = useState<Media[] | null>(null);
+  // Task 189: showViewer (defined above visibleMessages) reads the
+  // current stream through this ref to derive a mixed-attachment
+  // carousel from the clicked item's batch / run.
+  const visibleMessagesRef = useRef<Message[]>([]);
   // 「查看输入提示词」 (task 98): the message whose archived prompt
   // packages the prompt sheet is showing, by message id.
   const [promptMessageId, setPromptMessageId] = useState<number | null>(null);
@@ -9370,11 +10404,23 @@ export function App() {
   // Brief confirmation pill for clipboard results （已复制 / 复制失败）.
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const showToast = useCallback((text: string) => {
+  const showToast = useCallback((text: string, ms = 1800) => {
     setToast(text);
     if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 1800);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), ms);
   }, []);
+  // Upload / send hints (CEO, 2026-12-14 rework): the composer's old
+  // red banner line under the attachment tray is gone — every pick
+  // and send hint rides this same bottom toast pill, stays readable
+  // for a few seconds (longer text stays proportionally longer),
+  // then dismisses itself. Nothing about an upload result occupies
+  // layout space any more.
+  const showSendHint = useCallback(
+    (text: string) => {
+      showToast(text, Math.min(6000, Math.max(3200, text.length * 90)));
+    },
+    [showToast],
+  );
   // 无限续聊 (task 183) needs nothing at startup: the switch is an
   // archived setting whose saved value simply rides every getState
   // snapshot — no reset request at mount (-40: raced the first
@@ -9560,7 +10606,14 @@ export function App() {
     restoreActiveMenuBubble();
     beginClose("menu", () => setMenu(null));
   }, [beginClose]);
-  const closeViewer = useCallback(() => beginClose("viewer", () => setViewer(null)), [beginClose]);
+  const closeViewer = useCallback(
+    () =>
+      beginClose("viewer", () => {
+        setViewer(null);
+        setViewerGallery(null);
+      }),
+    [beginClose],
+  );
   // Task 140: on mobile the profile card slides back down over
   // SHEET_SLIDE_CLOSE_MS like settings, so keep it mounted until it
   // lands; desktop's shrink-back fits the usual CLOSE_FADE_MS.
@@ -9633,11 +10686,65 @@ export function App() {
     [],
   );
   const showViewer = useCallback(
-    (media: Media, origin?: ExpandOrigin | null) => {
+    (media: Media, origin?: ExpandOrigin | null, gallery?: Media[]) => {
       bumpOverlay("viewer");
       // Task 137: the tapped chat image/video's rect, so the
       // preview grows out of it (null = no thumbnail, plain entrance).
       rememberExpandOrigin("viewer", origin);
+      // Gallery (2026-12-14): a multi-image strip passes its whole
+      // batch so the viewer can switch inside it.
+      // Task 189 (mixed attachments): with no explicit gallery,
+      // derive one from the stream — the clicked item's batch
+      // (same batchKey), or a consecutive same-sender run of
+      // carousel-eligible media (image/video/audio) within 10s
+      // steps, mirroring the image-strip grouping. Documents and
+      // other files never join the carousel: they open their own
+      // independent preview, and are skipped inside a batch.
+      let derived: Media[] | null = null;
+      if ((!gallery || gallery.length < 2) && media.kind !== "file") {
+        const rows = visibleMessagesRef.current;
+        const at = rows.findIndex(
+          (m) =>
+            m.media != null &&
+            ((media.blobKey != null && m.media.blobKey === media.blobKey) ||
+              (m.media.url === media.url && m.media.name === media.name)),
+        );
+        if (at >= 0) {
+          const eligible = (m: Message) =>
+            m.media != null &&
+            m.media.kind !== "file" &&
+            !!m.media.url &&
+            !m.body &&
+            m.taskId == null;
+          const clicked = rows[at]!;
+          let run: Message[];
+          if (clicked.batchKey != null) {
+            run = rows.filter(
+              (m) => m.batchKey === clicked.batchKey && eligible(m),
+            );
+          } else {
+            let lo = at;
+            let hi = at;
+            const joins = (a: Message, b: Message) =>
+              eligible(b) &&
+              b.senderId === clicked.senderId &&
+              b.assistantNo === clicked.assistantNo &&
+              Math.abs(
+                new Date(b.createdAt).getTime() -
+                  new Date(a.createdAt).getTime(),
+              ) <= 10_000;
+            while (lo > 0 && joins(rows[lo]!, rows[lo - 1]!)) lo--;
+            while (hi < rows.length - 1 && joins(rows[hi]!, rows[hi + 1]!)) hi++;
+            run = rows.slice(lo, hi + 1).filter(eligible);
+          }
+          if (run.length > 1) {
+            derived = run.map((m) => m.media!);
+          }
+        }
+      }
+      setViewerGallery(
+        gallery && gallery.length > 1 ? gallery : derived,
+      );
       setViewer(media);
     },
     [bumpOverlay, rememberExpandOrigin],
@@ -9899,6 +11006,7 @@ export function App() {
           : message,
       );
   }, [allMessages, deletedMessageIds]);
+  visibleMessagesRef.current = visibleMessages;
   useLayoutEffect(() => {
     let oldest = Infinity;
     for (const message of allMessages) if (message.id > 0) oldest = Math.min(oldest, message.id);
@@ -10088,10 +11196,20 @@ export function App() {
     requestAnimationFrame(() => autosizeComposer());
     if (tempIds.length) {
       const ids = new Map(tempIds.map((tempId, i) => [tempId, messageIds[i]]));
-      setLocal((rows) => rows.map((entry) => {
-        const confirmedId = ids.get(entry.row.id);
-        return confirmedId == null ? entry : { ...entry, confirmedId };
-      }));
+      const tempSet = new Set(tempIds);
+      setLocal((rows) =>
+        rows.flatMap((entry) => {
+          if (!tempSet.has(entry.row.id)) return [entry];
+          const confirmedId = ids.get(entry.row.id);
+          // A temp row the confirmed ids do not cover is dropped,
+          // never left local: an unconfirmed batch row would hold
+          // its batch's server rows out of the stream forever (the
+          // mergeMessages batch hold), wedging the strip on its
+          // local previews. Both callers only settle sends whose
+          // rows are all accounted for, so this is a safety net.
+          return confirmedId == null ? [] : [{ ...entry, confirmedId }];
+        }),
+      );
     }
   };
 
@@ -10104,18 +11222,24 @@ export function App() {
         thumbnail?: { dataBase64: string; mimeType: string; filename: string };
       };
       // Task 162: each image attachment also carries its compressed
-      // WebP bubble thumbnail (640px longest side, high compression),
-      // generated here from the picked file; the original bytes go
-      // untouched and load only in the preview. Generation failure
-      // or an already-tiny image simply sends no thumbnail — its
-      // bubble renders the (already small) original. No backfill
-      // ever runs on open (CEO 2026-12-13, performance).
+      // WebP bubble thumbnail (640px longest side, high compression);
+      // the original is untouched and loads only in the preview.
+      // Generation failure or an already-tiny image simply sends no
+      // thumbnail — its bubble renders the (already small) original.
+      // No backfill ever runs on open (CEO 2026-12-13, performance).
+      // Since 2026-12-14 the thumbnail is made at PICK time (pickFiles)
+      // so its bytes are part of the charged wire total; the send-time
+      // generation below remains only as the fallback for a pending
+      // that somehow carries none.
+      const pendings = vars.files ?? [];
       const attachments: AttachmentArg[] = await Promise.all(
-        (vars.files ?? []).map(async (p): Promise<AttachmentArg> => {
+        pendings.map(async (p): Promise<AttachmentArg> => {
           const [encoded, thumb] = await Promise.all([
             fileToBase64(p.file),
             p.kind === "image"
-              ? makeChatThumbnail(p.file, p.file.name).catch(() => null)
+              ? p.thumb !== undefined
+                ? Promise.resolve(p.thumb)
+                : makeChatThumbnail(p.file, p.file.name).catch(() => null)
               : Promise.resolve(null),
           ]);
           const attachment: AttachmentArg = {
@@ -10134,16 +11258,93 @@ export function App() {
           return attachment;
         }),
       );
-      return await api.sendMessage({
-        body: vars.body,
-        ...(vars.replyToId ? { replyToId: vars.replyToId } : {}),
-        ...(vars.replyToTaskId ? { replyToTaskId: vars.replyToTaskId } : {}),
-        ...(attachments.length > 0 ? { attachments } : {}),
-        ...(vars.mentions ? { mentions: vars.mentions } : {}),
-      });
+      // Batched send (2026-12-14): when the encoded attachments
+      // exceed one request's budget, split them IN ORDER into
+      // chunks under the budget and send them as sequential
+      // sendMessage calls sharing one batch key. Non-final chunks
+      // carry attachments only (the server stores them without
+      // dispatching); the final chunk carries the remaining
+      // attachments plus the body / quote / mentions, and its
+      // response covers the whole batch. A failure mid-batch is
+      // rethrown with `partial` attached — the files already stored
+      // and how many leading files they cover — so onError restores
+      // only what never landed and a retry never duplicates the
+      // part already in the group.
+      const chargeOf = (a: AttachmentArg) =>
+        a.dataBase64.length + (a.thumbnail?.dataBase64.length ?? 0);
+      const chunks: AttachmentArg[][] = [];
+      {
+        let current: AttachmentArg[] = [];
+        let charge = 0;
+        for (const a of attachments) {
+          const c = chargeOf(a);
+          if (current.length > 0 && charge + c > REQUEST_ATTACH_B64_BUDGET) {
+            chunks.push(current);
+            current = [];
+            charge = 0;
+          }
+          current.push(a);
+          charge += c;
+        }
+        if (current.length > 0 || chunks.length === 0) chunks.push(current);
+      }
+      if (chunks.length <= 1) {
+        return await api.sendMessage({
+          body: vars.body,
+          ...(vars.replyToId ? { replyToId: vars.replyToId } : {}),
+          ...(vars.replyToTaskId ? { replyToTaskId: vars.replyToTaskId } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(vars.mentions ? { mentions: vars.mentions } : {}),
+          // A multi-file send that fits in ONE request still
+          // travels under its batch key (final immediately): the
+          // rows group by key in the stream and the in-flight batch
+          // hold reconciles them exactly like a split batch.
+          ...(vars.batchKey ? { batch: { key: vars.batchKey, final: true } } : {}),
+        });
+      }
+      const batchKey =
+        vars.batchKey ??
+        `b-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      const sentIds: number[] = [];
+      let sentFiles = 0;
+      try {
+        for (let i = 0; i < chunks.length; i++) {
+          const chunk = chunks[i]!;
+          const isFirst = i === 0;
+          const isLast = i === chunks.length - 1;
+          // The quote rides the batch's FIRST row (first chunk);
+          // the final chunk repeats the quote ids only so the
+          // server can resolve the rework flip / context from them —
+          // it stores no second quote (batch rows already exist, so
+          // its rowReplyToId is null server-side).
+          const result = await api.sendMessage({
+            body: isLast ? vars.body : "",
+            ...((isFirst || isLast) && vars.replyToId
+              ? { replyToId: vars.replyToId }
+              : {}),
+            ...((isFirst || isLast) && vars.replyToTaskId
+              ? { replyToTaskId: vars.replyToTaskId }
+              : {}),
+            ...(chunk.length > 0 ? { attachments: chunk } : {}),
+            ...(isLast && vars.mentions ? { mentions: vars.mentions } : {}),
+            batch: { key: batchKey, final: isLast },
+          });
+          if (isLast) return result;
+          sentIds.push(...result.messageIds);
+          sentFiles += chunk.length;
+        }
+        // Unreachable (the loop returns on the last chunk); kept so
+        // the function has a total return path.
+        return { ok: true as const, messageIds: sentIds };
+      } catch (e) {
+        (e as { partial?: { sentIds: number[]; sentFiles: number } }).partial = {
+          sentIds,
+          sentFiles,
+        };
+        throw e;
+      }
     },
     onMutate: (vars) => {
-      setSendError("");
       const prev = queryClient.getQueryData<State>(["state"]);
       if (prev && ceo) {
         const files = vars.files ?? [];
@@ -10204,6 +11405,7 @@ export function App() {
             body: "",
             mentions: { all: false, ids: [] },
             taskId: null,
+            batchKey: vars.batchKey ?? null,
             media: { kind: p.kind, name: p.file.name, mime: p.file.type, url: URL.createObjectURL(p.file) },
             replyTo: i === 0 ? replyTo : null,
           });
@@ -10216,6 +11418,7 @@ export function App() {
             body: vars.body,
             mentions: vars.mentions ?? { all: false, ids: [] },
             taskId: null,
+            batchKey: vars.batchKey ?? null,
             media: null,
             replyTo: files.length === 0 ? replyTo : null,
           });
@@ -10244,15 +11447,28 @@ export function App() {
         /could not confirm|response validation failed/i.test(
           `${raw} ${typeof errInfo?.detail === "string" ? errInfo.detail : ""}`,
         );
+      // Batched send (2026-12-14): a mid-batch failure carries how
+      // many leading files already landed (mutationFn's `partial`).
+      // Those are never restored — a retry must not duplicate them —
+      // only the unsent tail goes back to the composer, together
+      // with the body (it rides the final chunk, so it was not sent
+      // either when a chunk failed).
+      const partial = (
+        e as { partial?: { sentIds: number[]; sentFiles: number } } | null
+      )?.partial;
+      const restoreVars: SendVars =
+        partial && partial.sentFiles > 0
+          ? { ...vars, files: (vars.files ?? []).slice(partial.sentFiles) }
+          : vars;
       // Restore the optimistically cleared composer for retry: draft,
       // staged attachments (preview URLs were never revoked), quote
       // and @ picks — unless the CEO already staged something new
       // while the send was in flight, which is never overwritten.
-      const restoreForRetry = (message: string) => {
-        setDraft((d) => (d.trim() ? d : vars.body));
-        if (vars.files?.length) {
-          const restored = vars.files;
-          setPendings((prev) => [...restored, ...prev].slice(0, 9));
+      const restoreForRetry = (message: string, source: SendVars = restoreVars) => {
+        setDraft((d) => (d.trim() ? d : source.body));
+        if (source.files?.length) {
+          const restored = source.files;
+          setPendings((prev) => [...restored, ...prev].slice(0, MAX_ATTACH_COUNT));
         }
         if (vars.quoteSnapshot) {
           setQuote((q) => q ?? vars.quoteSnapshot ?? null);
@@ -10267,7 +11483,7 @@ export function App() {
         setLocal((rows) => rows.filter(({ row }) => !context?.tempIds.includes(row.id)));
         // The restored draft gets its multi-line height back.
         requestAnimationFrame(() => autosizeComposer());
-        setSendError(message);
+        showSendHint(message);
       };
       // "Could not confirm the result" (the host's outcome-unknown)
       // is NOT an attachment-size failure: sendMessage stores its
@@ -10291,6 +11507,17 @@ export function App() {
         const findDeliveredIds = (): number[] | null => {
           const snapshot = queryClient.getQueryData<State>(["state"]);
           if (!snapshot) return null;
+          // Batched sends reconcile by batch key, not by name: the
+          // batch's stored rows in creation order ARE the optimistic
+          // order (attachments in send order, text last), so a full
+          // set in the snapshot settles the whole send at once.
+          if (vars.batchKey) {
+            const rows = snapshot.messages
+              .filter((m) => m.batchKey === vars.batchKey)
+              .sort((a, b) => a.id - b.id);
+            const expectedCount = (vars.files?.length ?? 0) + (vars.body ? 1 : 0);
+            if (rows.length === expectedCount) return rows.map((m) => m.id);
+          }
           const candidates = snapshot.messages
             .filter((m) => m.senderId === ceoId && m.id > floor)
             .sort((a, b) => a.id - b.id);
@@ -10318,8 +11545,28 @@ export function App() {
             }
             const ids = findDeliveredIds();
             if (ids) {
-              setSendError("");
               settleConfirmedSend(ids, vars, context.tempIds);
+              return;
+            }
+          }
+          // A mid-batch chunk whose confirmation was lost: the
+          // chunks before it DID land — their rows carry the batch
+          // key in the snapshot. Settle like a partial batch failure:
+          // the landed prefix stays in the stream (its temp rows
+          // leave with the rest and the server rows take their place
+          // under the same batch key), and only the unsent tail goes
+          // back to the composer, so a retry never duplicates it.
+          if (vars.batchKey && (vars.files?.length ?? 0) > 0) {
+            const snapshot = queryClient.getQueryData<State>(["state"]);
+            const landedMedia = (snapshot?.messages ?? []).filter(
+              (m) => m.batchKey === vars.batchKey && m.media,
+            ).length;
+            const sentFiles = Math.min(landedMedia, vars.files?.length ?? 0);
+            if (sentFiles > 0) {
+              restoreForRetry(
+                `发送结果未能确认：其中 ${sentFiles} 个附件已经发出去了，不用重发；未发出的已放回输入框，确认后可重试。`,
+                { ...vars, files: (vars.files ?? []).slice(sentFiles) },
+              );
               return;
             }
           }
@@ -10333,14 +11580,22 @@ export function App() {
       // actual attachment rejection — the server's own size error,
       // or the host's request-size error on a send that carried
       // files. A text-only send never reports an attachment problem.
+      // A partially landed batch says so plainly: the part already
+      // in the group is named, and only the unsent tail was restored
+      // to the composer (restoreVars above), so a retry sends just
+      // the remainder.
+      const partialNote =
+        partial && partial.sentFiles > 0
+          ? `（其中 ${partial.sentFiles} 个附件已发送成功，不用重发；未发出的已放回输入框。）`
+          : "";
       restoreForRetry(
-        raw.includes("附件太大了")
+        (raw.includes("附件太大了")
           ? raw
           : /exceeds 12 MiB/i.test(raw) && vars.files?.length
-            ? "附件太大了：单次发送所有附件合计不能超过 8MB。请压缩或拆分后再发；输入框里的文字还在，可以先单独发送。"
+            ? "附件太大了：单个附件超过了单次上传上限。请压缩后再发；输入框里的文字还在，可以先单独发送。"
             : outcomeUnknown
               ? "发送结果未能确认：这条消息可能已经发出去了。先看一眼上面有没有这条，有就不用重发；没有再重试。输入框里的内容已保留。"
-              : raw || "发送失败，请重试（文字和附件都还在输入框里）",
+              : raw || "发送失败，请重试（文字和附件都还在输入框里）") + partialNote,
       );
     },
     onSettled: () => {
@@ -10352,13 +11607,25 @@ export function App() {
     e?.preventDefault();
     const body = draftStore.get().trim();
     if ((!body && pendings.length === 0) || send.isPending) return;
-    const attachTotal = pendings.reduce((n, p) => n + p.file.size, 0);
+    const attachTotal = pendings.reduce((n, p) => n + p.wireBytes, 0);
+    const biggest = [...pendings].sort((a, b) => b.wireBytes - a.wireBytes)[0];
+    if (biggest && biggest.wireBytes > MAX_ATTACH_FILE_BYTES) {
+      showSendHint(
+        attachTooBigMsg(
+          biggest.file.name,
+          biggest.wireBytes,
+          biggest.file.type === "image/png"
+            ? "png"
+            : biggest.file.type === "image/webp"
+              ? "compressed"
+              : "plain",
+        ),
+      );
+      return;
+    }
     if (attachTotal > MAX_ATTACH_TOTAL_BYTES) {
-      const biggest = [...pendings].sort((a, b) => b.file.size - a.file.size)[0];
-      setSendError(
-        biggest && biggest.file.size > MAX_ATTACH_TOTAL_BYTES
-          ? attachTooBigMsg(biggest.file.name, biggest.file.size)
-          : `附件合计 ${fmtMB(attachTotal)}，超过上限 8MB（单次发送所有附件合计）。请删减、压缩或分几次发送；文字可以先单独发送。`,
+      showSendHint(
+        `附件合计 ${fmtMB(attachTotal)}，超过上限 ${fmtMB(MAX_ATTACH_TOTAL_BYTES)}。请删减后再发；文字可以先单独发送。`,
       );
       return;
     }
@@ -10382,11 +11649,25 @@ export function App() {
       }
     }
     const mentions = { all: mentionAll, ids: [...mentionIds] };
+    // Batched send (2026-12-14, reworked the same day): EVERY
+    // multi-file send pre-mints its batch key here, so the
+    // optimistic rows carry it from the first paint. mutationFn
+    // plans the request chunks from the encoded payloads — one
+    // request when everything fits (the key still rides along,
+    // final at once), several when it does not — and reuses this
+    // key for every chunk call; the mergeMessages batch hold keys
+    // off it to keep the local previews up, whole and in order,
+    // until the batch settles.
+    const batchKey =
+      pendings.length >= 2
+        ? `b-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+        : null;
     const vars: SendVars = {
       body,
       ...(quote ? { replyToId: quote.id, quoteSnapshot: quote } : {}),
       ...(quoteTask ? { replyToTaskId: quoteTask.id, reworkTask: quoteTask } : {}),
       ...(pendings.length > 0 ? { files: pendings } : {}),
+      ...(batchKey ? { batchKey } : {}),
       ...(atPicks.length > 0 ? { atPicks } : {}),
       ...(mentions.all || mentions.ids.length > 0 ? { mentions } : {}),
     };
@@ -10410,28 +11691,82 @@ export function App() {
     send.mutate(vars);
   };
 
+  // Picking is async since 2026-12-14: images are prepared first
+  // (short side capped at 2048px, WebP q0.80 — JPEG q0.80 at the
+  // same dimensions where WebP cannot encode, e.g. iOS Safari —
+  // HDR gain map dropped; PNG/GIF untouched — see sendImage.ts)
+  // and their bubble
+  // thumbnail is generated in the same pass, so the size charged
+  // below is the real wire size
+  // of what will be sent. The old synchronous check charged raw
+  // original bytes and refused a second ordinary iPhone photo whose
+  // original alone was ~4–5MB.
   const pickFiles = (files: File[]) => {
-    const accepted: PendingFile[] = [];
-    let total = pendings.reduce((n, p) => n + p.file.size, 0);
-    for (const file of files) {
-      if (file.size > MAX_ATTACH_TOTAL_BYTES) {
-        setSendError(attachTooBigMsg(file.name, file.size));
-        continue;
+    void (async () => {
+      const accepted: PendingFile[] = [];
+      let total = pendings.reduce((n, p) => n + p.wireBytes, 0);
+      let rejection = "";
+      for (const raw of files) {
+        const kind = mediaKindOf(raw);
+        let file = raw;
+        let thumb: File | null = null;
+        if (kind === "image") {
+          file = await prepareImageForSend(raw);
+          thumb = await makeChatThumbnail(file, file.name).catch(() => null);
+        }
+        const wireBytes = file.size + (thumb?.size ?? 0);
+        // Per-FILE cap only (2026-12-14): a single file must fit
+        // inside one upload request, so it alone is capped. The
+        // batch TOTAL no longer refuses ordinary picks — sending
+        // splits into sequential requests automatically — the
+        // generous total/count guards below only stop absurd
+        // staging (dozens of files / ~100MB).
+        if (wireBytes > MAX_ATTACH_FILE_BYTES) {
+          // Charged on the prepared bytes and reported as such:
+          // the name shown is the file the CEO picked, the size is
+          // its post-compression wire size whenever preparation
+          // re-encoded it; the original's own size appears only
+          // when preparation returned it untouched (PNG rule, GIF,
+          // or an encode that could not shrink it).
+          rejection = attachTooBigMsg(
+            raw.name,
+            wireBytes,
+            raw.type === "image/png"
+              ? "png"
+              : file !== raw
+                ? "compressed"
+                : "plain",
+          );
+          continue;
+        }
+        if (total + wireBytes > MAX_ATTACH_TOTAL_BYTES) {
+          rejection =
+            `附件合计将超过上限 ${fmtMB(MAX_ATTACH_TOTAL_BYTES)}：已选 ${fmtMB(total)}，这张 ${fmtMB(wireBytes)}，合计 ${fmtMB(total + wireBytes)}。「${file.name}」未添加。请删减后再发。`;
+          continue;
+        }
+        total += wireBytes;
+        accepted.push({
+          file,
+          thumb,
+          wireBytes,
+          previewUrl: URL.createObjectURL(file),
+          kind,
+        });
       }
-      if (total + file.size > MAX_ATTACH_TOTAL_BYTES) {
-        setSendError(
-          `附件合计将超过上限 8MB（单次发送所有附件合计），「${file.name}」未添加。请删减、压缩或分几次发送。`,
-        );
-        continue;
+      if (accepted.length > 0) {
+        setPendings((prev) => {
+          const next = [...prev, ...accepted].slice(0, MAX_ATTACH_COUNT);
+          // Files cut by the count cap lose their preview URLs.
+          const kept = new Set(next);
+          for (const p of accepted) {
+            if (!kept.has(p)) URL.revokeObjectURL(p.previewUrl);
+          }
+          return next;
+        });
       }
-      total += file.size;
-      accepted.push({ file, previewUrl: URL.createObjectURL(file), kind: mediaKindOf(file) });
-    }
-    if (accepted.length > 0) {
-      if (accepted.length === files.length) setSendError("");
-      setPendings((prev) => [...prev, ...accepted].slice(0, 9));
-    }
-    textareaRef.current?.focus({ preventScroll: true });
+      if (rejection) showSendHint(rejection);
+      textareaRef.current?.focus({ preventScroll: true });
+    })();
   };
 
   const removePending = (index: number) => {
@@ -11215,7 +12550,7 @@ export function App() {
               >
                 {(quote || quoteTask) && (
                   <div
-                    className="fade-in mx-3 mt-2 flex items-center gap-2 rounded-xl px-3 py-2 text-sm"
+                    className="fade-in mx-3 mt-2 flex items-center gap-2 rounded-xl px-3 py-2 text-[13px]"
                     style={{ background: "var(--surface-2)", color: "var(--dim-2)" }}
                   >
                     {quoteTask ? (
@@ -11226,30 +12561,37 @@ export function App() {
                     <p className="min-w-0 flex-1 truncate">
                       {quoteTask ? (
                         <>
-                          返工任务{" "}
-                          <span className="font-semibold">
-                            #{quoteTask.id} {quoteTask.title}
-                          </span>
+                          返工任务 #{quoteTask.id} {quoteTask.title}
                         </>
                       ) : quotedTask ? (
                         <>
-                          引用 任务{" "}
-                          <span className="font-semibold">
-                            #{quotedTask.id} {quotedTask.title}
-                          </span>
+                          引用 任务 #{quotedTask.id} {quotedTask.title}
                         </>
                       ) : (
                         <>
-                          引用 <span className="font-semibold">{quoteSender?.name ?? "成员"}</span>：
+                          引用 {quoteSender?.name ?? "成员"}：
                           {quote?.body || quote?.media?.name || ""}
                         </>
                       )}
                     </p>
+                    {/* minHeight/minWidth are load-bearing: the base
+                        layer gives every <button> min-height: 2rem,
+                        which stretched this 24px disc to 24×32 — a
+                        vertical capsule instead of a circle. Pinning
+                        both minima keeps it a true 24px circle. */}
                     <button
                       type="button"
                       aria-label={quoteTask ? "取消返工" : "取消引用"}
                       className="pressable flex shrink-0 items-center justify-center rounded-full"
-                      style={{ width: 24, height: 24, background: "var(--surface)", color: "var(--dim)" }}
+                      style={{
+                        width: 24,
+                        height: 24,
+                        minWidth: 24,
+                        minHeight: 24,
+                        padding: 0,
+                        background: "var(--surface)",
+                        color: "var(--dim)",
+                      }}
                       onClick={() => {
                         setQuote(null);
                         setQuoteTask(null);
@@ -11260,7 +12602,15 @@ export function App() {
                   </div>
                 )}
                 {pendings.length > 0 && (
-                  <div className="fade-in mx-3 mt-2 flex flex-wrap gap-2.5 pt-1.5">
+                  <div className="fade-in mx-3 mt-2 pt-1.5">
+                    {/* Staged attachments (2026-12-14 rework): one
+                        horizontal strip above the input — every
+                        picked file is there at once, and when the
+                        row overflows it scrolls sideways (touch /
+                        wheel / drag, no visible scrollbar, the same
+                        HStrip as the chat multi-image row) instead
+                        of wrapping into a growing stack. */}
+                    <HStrip className="flex gap-2.5">
                     {pendings.map((p, i) => (
                       <div key={p.previewUrl} className="relative shrink-0">
                         {p.kind === "image" ? (
@@ -11269,6 +12619,7 @@ export function App() {
                           <button
                             type="button"
                             aria-label={`查看大图 ${p.file.name}`}
+                            data-media-thumb={p.previewUrl}
                             className="pressable block rounded-xl"
                             onClick={(e) =>
                               showViewer(
@@ -11284,9 +12635,9 @@ export function App() {
                           >
                             <img
                               src={p.previewUrl}
-                              alt={p.file.name}
+                              alt=""
                               className="h-14 w-14 rounded-xl object-cover"
-                              style={{ border: "1px solid var(--border)" }}
+                              style={{ border: "1px solid var(--border)", background: "#d3d3d8" }}
                             />
                           </button>
                         ) : p.kind === "video" ? (
@@ -11317,12 +12668,11 @@ export function App() {
                         </button>
                       </div>
                     ))}
+                    </HStrip>
+                    {/* No count/total summary line under the tray
+                        (CEO, 2026-12-14): the thumbnails alone
+                        stage the batch; the text line is gone. */}
                   </div>
-                )}
-                {sendError && (
-                  <p className="px-4 pt-2 text-xs" style={{ color: "var(--red)" }}>
-                    {sendError}
-                  </p>
                 )}
                 <DraftFields store={draftStore}>{(draft) => (
                 <form onSubmit={submit} className="flex items-end gap-2 px-3 pb-2 pt-2">
@@ -11561,6 +12911,7 @@ export function App() {
       {viewer && (
         <MediaViewer
           media={viewer}
+          galleryItems={viewerGallery}
           onClose={closeViewer}
           closing={closingOverlays.has("viewer")}
           expandOrigin={expandOrigins.viewer ?? null}
@@ -11629,9 +12980,32 @@ export function App() {
           className="fade-in pointer-events-none fixed inset-x-0 bottom-24 z-[90] flex justify-center"
           role="status"
         >
+          {/* Frosted glass (CEO, 2026-12-14): a translucent
+              surface-tinted pill over a strong backdrop blur, so
+              the pill reads clearly over chat content in BOTH
+              colour schemes — light scheme gets a milky white
+              glass with dark text, dark scheme a dark glass with
+              light text, via the theme tokens. Corner radius is
+              FIXED at 18px — exactly half the single-line height
+              (7px padding + 20px line + 7px padding + 2px border
+              = 36px) — so a one-line toast renders as a capsule
+              while a multi-line one grows into a rounded
+              rectangle with the same corners (CEO, 2026-12-14);
+              never rounded-full, which would stretch the radius
+              with the height. */}
           <span
-            className="rounded-full px-4 py-1.5 text-sm font-medium text-white shadow-lg"
-            style={{ background: "rgba(28,28,30,0.88)" }}
+            className="max-w-[92vw] text-center text-sm font-medium"
+            style={{
+              background: "color-mix(in srgb, var(--surface) 62%, transparent)",
+              color: "var(--text)",
+              border: "1px solid var(--border)",
+              borderRadius: 18,
+              padding: "7px 16px",
+              lineHeight: "20px",
+              backdropFilter: "blur(18px) saturate(1.6)",
+              WebkitBackdropFilter: "blur(18px) saturate(1.6)",
+              boxShadow: "0 8px 28px rgba(0, 0, 0, 0.22)",
+            }}
           >
             {toast}
           </span>

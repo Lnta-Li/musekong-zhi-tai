@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>sendImage fallback test</title>
+<script>
+  window.__module = { exports: {} };
+</script>
+<script src="/sendImage.js"></script>
+<script>
+  const { prepareImageForSend } = window.__module.exports;
+
+  // A noisy photo-like JPEG: 3200x2400 (short side 2400 > 2048),
+  // high quality so the original is several MB.
+  async function makePhoto() {
+    const c = document.createElement("canvas");
+    c.width = 3200; c.height = 2400;
+    const x = c.getContext("2d");
+    const img = x.createImageData(c.width, c.height);
+    for (let i = 0; i < img.data.length; i += 4) {
+      const v = Math.random() * 255;
+      img.data[i] = v; img.data[i + 1] = Math.random() * 255;
+      img.data[i + 2] = Math.random() * 255; img.data[i + 3] = 255;
+    }
+    x.putImageData(img, 0, 0);
+    const blob = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.95));
+    return new File([blob], "IMG_9999.jpeg", { type: "image/jpeg" });
+  }
+
+  async function dims(file) {
+    const bmp = await createImageBitmap(file);
+    const d = { width: bmp.width, height: bmp.height };
+    bmp.close();
+    return d;
+  }
+
+  window.__run = async (safariSim) => {
+    if (safariSim) {
+      // Simulate iOS Safari: a WebP encode request comes back as
+      // PNG (the HTML spec fallback for an unsupported type).
+      const orig = HTMLCanvasElement.prototype.toBlob;
+      HTMLCanvasElement.prototype.toBlob = function (cb, type, q) {
+        if (type === "image/webp") return orig.call(this, cb, "image/png");
+        return orig.call(this, cb, type, q);
+      };
+    }
+    const photo = await makePhoto();
+    const out = await prepareImageForSend(photo);
+    const d = await dims(out);
+    return {
+      safariSim,
+      inBytes: photo.size,
+      outName: out.name,
+      outType: out.type,
+      outBytes: out.size,
+      sameObject: out === photo,
+      width: d.width,
+      height: d.height,
+    };
+  };
+</script>

@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const zlib = require('node:zlib');
 const { once } = require('node:events');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const fixture = 'http://muse.test';
@@ -13,7 +14,7 @@ const message = (id, heavy = 0) => ({
   id, senderId: 2, assistantNo: null, kind: 'chat', createdAt: date(id), taskId: null,
   body: heavy ? ('### Synthetic **message ' + id + '**\n\n- First\n- Second\n\n').repeat(heavy)
     : 'Synthetic message ' + id + ' '.repeat(10) + '测量内容'.repeat(15),
-  replyTo: null, media: null, mentions: { all: false, ids: [] },
+  replyTo: null, media: null, batchKey: null, mentions: { all: false, ids: [] },
 });
 const member = (id, name, role) => ({
   id, name, role, department: '', title: '', capabilities: '', initials: name,
@@ -54,6 +55,7 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
     let stamp = 1;
     const calls = {};
     const settingsArgs = [];
+    const sendArgs = [];
     let stateBytes = 0;
     const requestTimes = [];
     page.on('pageerror', error => { errors.push(error.message); console.error(error.message); });
@@ -184,19 +186,72 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
           data = { enabled: args.enabled, sessionId: state.infiniteChatSessionId || 0, delaySecs: state.infiniteChatDelaySecs ?? 30 };
         }
         if (action === 'sendMessage') {
+          // Scenario hooks (2026-12-14 rework): refuse one batch
+          // chunk call outright (partial-failure retry), or hold
+          // later chunk calls before they mutate state so a test
+          // can inspect — or reload — the page mid-batch.
+          if (args.batch && (options.failBatchCall != null || options.batchDelayMs)) {
+            options.__batchCalls = (options.__batchCalls || 0) + 1;
+            if (options.failBatchCall != null && options.__batchCalls === options.failBatchCall) {
+              return route.fulfill({
+                status: 500, contentType: 'application/json',
+                body: JSON.stringify({ code: 'simulated_failure', error: 'simulated chunk failure' }),
+              });
+            }
+            if (options.batchDelayMs && options.__batchCalls > 1) await wait(options.batchDelayMs);
+          }
+          sendArgs.push(args);
           await wait(200);
-          const row = { ...message(101), senderId: 1, body: args.body };
-          state = { ...state, messages: [...state.messages.slice(1), row] };
-          stamp++;
-          if (options.sendGate) await options.sendGate;
-          else await wait(200);
-          // Outcome-unknown simulation: the row above HAS landed
-          // (state carries it, the stamp moved), but the response is
-          // the host's action_outcome_unknown error — what a phone
-          // sees when sendMessage's slow assistant spawn outlasts
-          // the host's confirmation window.
-          if (options.sendOutcomeUnknown) outcomeUnknown = true;
-          else data = { messageIds: [101] };
+          if (!args.attachments?.length && !args.batch) {
+            const row = { ...message(101), senderId: 1, body: args.body };
+            state = { ...state, messages: [...state.messages.slice(1), row] };
+            stamp++;
+            if (options.sendGate) await options.sendGate;
+            else await wait(200);
+            // Outcome-unknown simulation: the row above HAS landed
+            // (state carries it, the stamp moved), but the response is
+            // the host's action_outcome_unknown error — what a phone
+            // sees when sendMessage's slow assistant spawn outlasts
+            // the host's confirmation window.
+            if (options.sendOutcomeUnknown) outcomeUnknown = true;
+            else data = { messageIds: [101] };
+          } else {
+            // Attachment send (2026-12-14 batching): mirror the
+            // server — one media row per attachment in order, the
+            // batch key on every row, the text row last; a non-final
+            // batch call returns only its own rows' ids, the final
+            // call returns the whole batch's ids.
+            let nextId = Math.max(...state.messages.map(row => row.id)) + 1;
+            const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X8z8AAAAASUVORK5CYII=';
+            const ownIds = [];
+            const rows = [];
+            for (const att of args.attachments ?? []) {
+              const id = nextId++;
+              ownIds.push(id);
+              rows.push({
+                ...message(id), senderId: 1, body: '',
+                batchKey: args.batch?.key ?? null,
+                media: { kind: 'image', name: att.filename, mime: att.mimeType, url: tinyPng + '#' + id },
+              });
+            }
+            let textId = null;
+            if (args.body) {
+              textId = nextId++;
+              rows.push({ ...message(textId), senderId: 1, body: args.body, batchKey: args.batch?.key ?? null });
+            }
+            state = { ...state, messages: [...state.messages, ...rows] };
+            stamp++;
+            if (args.batch && !args.batch.final) {
+              data = { messageIds: ownIds };
+            } else if (args.batch) {
+              const mediaIds = state.messages
+                .filter(row => row.batchKey === args.batch.key && row.media)
+                .map(row => row.id);
+              data = { messageIds: textId != null ? [...mediaIds, textId] : mediaIds };
+            } else {
+              data = { messageIds: textId != null ? [...ownIds, textId] : ownIds };
+            }
+          }
         }
         if (outcomeUnknown) {
           return route.fulfill({
@@ -227,7 +282,7 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
     assert.ok(appFrame, 'console frame mounted');
     await appFrame.waitForFunction(() => window.initial.length === 8);
     return {
-      page: appFrame, hostPage: page, calls, requestTimes, settingsArgs, get stateBytes() { return stateBytes; },
+      page: appFrame, hostPage: page, calls, requestTimes, settingsArgs, sendArgs, get stateBytes() { return stateBytes; },
       async push(patch) {
         state = { ...state, ...patch };
         stamp++;
@@ -854,8 +909,8 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
       'no switch-related request at startup or on opening settings');
     check(app.requestTimes[0]?.action === 'getState',
       'the first startup request is getState');
-    check(await app.page.getByText(/不建议打开/).count() >= 1,
-      '无限续聊说明写明不建议打开及原因');
+    check(await app.page.getByText(/不建议保持开启/).count() >= 1,
+      '无限续聊说明写明不建议保持开启及原因');
     const delayWheel = app.page.getByRole('listbox', { name: '续聊延迟' });
     await delayWheel.waitFor();
     check(await delayWheel.getByRole('option', { name: '5 秒', exact: true }).count() === 1,
@@ -1003,8 +1058,80 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
       await app.page.getByLabel('选择要发送的文件').setInputFiles({
         name: 'oversized.txt', mimeType: 'text/plain', buffer: Buffer.alloc(8 * 1024 * 1024 + 1),
       });
-      await app.page.getByText(/超过附件上限 8MB/).first().waitFor();
+      await app.page.getByText(/超过单个附件上限 8MB/).first().waitFor();
       check(!app.calls.sendMessage, 'an attachment larger than 8 MB is rejected before sending');
+      // 2026-12-14 rework: upload hints are bottom toasts that
+      // dismiss themselves — never a red banner occupying the
+      // composer.
+      check((await app.page.locator('[role="status"]').filter({ hasText: /超过单个附件上限/ }).count()) === 1,
+        'the oversized hint rides the bottom toast pill, not a red composer banner');
+      // 2026-12-14 regression: two phone-photo stand-ins whose RAW
+      // bytes total ~8.8MB (each ~4.4MB, under the cap alone) must
+      // BOTH stage — pick-time image preparation re-encodes them
+      // (the HDR-original case: IMG_2068.jpeg refused as the second
+      // photo although each original was "under 8MB"). The old
+      // raw-byte accounting rejected the second one as 未添加.
+      const crc32 = (buf) => {
+        if (!crc32.table) {
+          crc32.table = [];
+          for (let n = 0; n < 256; n++) {
+            let c = n;
+            for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+            crc32.table[n] = c >>> 0;
+          }
+        }
+        let c = 0xffffffff;
+        for (const b of buf) c = crc32.table[(c ^ b) & 0xff] ^ (c >>> 8);
+        return (c ^ 0xffffffff) >>> 0;
+      };
+      const pngChunk = (type, data) => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length);
+        const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(crc32(body));
+        return Buffer.concat([len, body, crc]);
+      };
+      const noisePng = (w, h) => {
+        const ihdr = Buffer.alloc(13);
+        ihdr.writeUInt32BE(w, 0);
+        ihdr.writeUInt32BE(h, 4);
+        ihdr[8] = 8;
+        ihdr[9] = 2; // 8-bit RGB
+        const stride = w * 3 + 1;
+        // True random pixels: deflate cannot shrink them, like a
+        // real photo's entropy. (An LCG pattern compressed too well
+        // and the stand-in came out under the size floor.)
+        const raw = require('node:crypto').randomBytes(stride * h);
+        for (let y = 0; y < h; y++) raw[y * stride] = 0; // filter byte
+        return Buffer.concat([
+          Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+          pngChunk('IHDR', ihdr),
+          pngChunk('IDAT', zlib.deflateSync(raw, { level: 6 })),
+          pngChunk('IEND', Buffer.alloc(0)),
+        ]);
+      };
+      const bigPhoto = noisePng(1400, 1050);
+      check(bigPhoto.length > 4 * 1024 * 1024 && bigPhoto.length < 8 * 1024 * 1024,
+        'the photo stand-in is a multi-MB original under the single-file cap');
+      await app.page.getByLabel('选择要发送的文件').setInputFiles([
+        { name: 'photo-a.png', mimeType: 'image/png', buffer: bigPhoto },
+        { name: 'photo-b.png', mimeType: 'image/png', buffer: bigPhoto },
+      ]);
+      await app.page.getByRole('button', { name: /移除附件 photo-b/ }).waitFor();
+      check((await app.page.getByRole('button', { name: /移除附件/ }).count()) === 2,
+        'both multi-MB photos stage after pick-time compression');
+      check((await app.page.getByText(/未添加/).count()) === 0,
+        'no photo is refused once images are charged at their prepared size');
+      // CEO 2026-12-14: the staged count/total summary line under
+      // the tray is gone — the thumbnails alone stage the batch.
+      check((await app.page.getByText(/已选 \d+ 个附件，合计/).count()) === 0,
+        'no staged-attachment summary line is rendered under the tray');
+      // Unstage them again so the mention/draft flow below starts clean.
+      await app.page.getByRole('button', { name: /移除附件 photo-a/ }).click();
+      await app.page.getByRole('button', { name: /移除附件 photo-b/ }).click();
+      check((await app.page.getByRole('button', { name: /移除附件/ }).count()) === 0,
+        'staged photos can be removed again');
       await editor.pressSequentially('@成');
       await app.page.getByLabel('选择要提及的成员').waitFor();
       await editor.press('Tab');
@@ -1019,6 +1146,471 @@ const yOf = (page, id) => page.locator(`[data-message-id="${id}"]`)
       await app.page.locator('[data-message-id="101"]').waitFor();
       check(await original.evaluate(el => el.isConnected && el.dataset.messageId === '101'),
         'optimistic and confirmed DOM row have the same identity');
+      // The pick hint has dismissed itself by now (a few seconds).
+      await app.page.locator('[role="status"]').waitFor({ state: 'detached', timeout: 9000 });
+      check((await app.page.locator('[role="status"]').count()) === 0,
+        'the upload toast auto-dismisses after a few seconds');
+      await app.page.close();
+
+      // Regression (2026-12-14): a dozen large photos picked at once
+      // must ALL stage and send — the composer splits the batch into
+      // sequential sendMessage requests under the per-request
+      // ceiling (one shared batch key, order preserved, the text
+      // riding only the final call) and the stream renders the batch
+      // as ONE multi-image strip.
+      app = await open(snapshot());
+      const batchEditor = app.page.locator('#composer');
+      const batchPhotos = Array.from({ length: 12 }, (_, i) => ({
+        name: `batch-${String(i + 1).padStart(2, '0')}.png`, mimeType: 'image/png', buffer: noisePng(1200, 900),
+      }));
+      await app.page.getByLabel('选择要发送的文件').setInputFiles(batchPhotos);
+      await app.page.getByRole('button', { name: /移除附件 batch-12/ }).waitFor();
+      check((await app.page.getByRole('button', { name: /移除附件/ }).count()) === 12,
+        'all 12 large photos stage at once');
+      check((await app.page.getByText(/未添加/).count()) === 0,
+        'no photo of the dozen is refused');
+      await batchEditor.fill('十二张分批发送');
+      // 2026-12-14 rework: sample the chat strip for the whole
+      // send. At every instant it must read as ONE strip of all 12
+      // images — the local previews hold it whole while the chunks
+      // land in the background, and the confirmed rows swap in
+      // atomically at settle. (The old progressive match showed 2,
+      // then 4, …, swapping and re-sorting cells per chunk.)
+      const stripSamples = [];
+      const sampling = (async () => {
+        const stopAt = Date.now() + 7000;
+        while (Date.now() < stopAt) {
+          const sample = await app.page.evaluate(() =>
+            [...document.querySelectorAll('.chat-scrollbar .image-strip')]
+              .map(s => s.querySelectorAll('button').length),
+          ).catch(() => null);
+          if (sample) stripSamples.push(sample);
+          await wait(200);
+        }
+      })();
+      await batchEditor.press('Control+Enter');
+      await app.page.waitForFunction(() => {
+        const strip = document.querySelector('.chat-scrollbar .image-strip');
+        return strip && strip.querySelectorAll('button').length === 12;
+      });
+      await sampling;
+      // The sampling window is fixed; on a slow sandbox the last
+      // chunk may still be in flight when it ends. Wait for the
+      // send to actually finish before asserting on its calls
+      // (the mid-send strip samples above are already recorded).
+      for (let waited = 0; waited < 60_000; waited += 250) {
+        const last = app.sendArgs.filter(a => a.batch).at(-1);
+        if (last?.batch.final) break;
+        await wait(250);
+      }
+      check(stripSamples.length >= 5,
+        'sampled the strip through the send, got ' + stripSamples.length + ' samples');
+      check(stripSamples.every(s => s.length === 0 || (s.length === 1 && s[0] === 12)),
+        'the strip never showed a partial or duplicated batch mid-send: ' + JSON.stringify(stripSamples));
+      check(app.calls.sendMessage >= 2,
+        'the 12-photo batch travelled in multiple requests, got ' + app.calls.sendMessage);
+      const batchCalls = app.sendArgs.filter(a => a.batch);
+      check(batchCalls.length === app.calls.sendMessage, 'every chunk call carries the batch arg');
+      check(batchCalls.slice(0, -1).every(a => a.batch.final === false && a.body === ''),
+        'non-final chunks carry attachments only, no text');
+      const finalCall = batchCalls.at(-1);
+      check(finalCall.batch.final === true && finalCall.body === '十二张分批发送',
+        'the final chunk carries the text exactly once: ' + JSON.stringify(batchCalls.map(a => ({ final: a.batch.final, body: a.body, n: (a.attachments ?? []).length }))));
+      check(new Set(batchCalls.map(a => a.batch.key)).size === 1, 'all chunks share one batch key');
+      const sentNames = batchCalls.flatMap(a => (a.attachments ?? []).map(f => f.filename));
+      check(JSON.stringify(sentNames.map(n => n.replace(/\.jpg$/, '.png'))) === JSON.stringify(batchPhotos.map(p => p.name)),
+        'attachment order is preserved across chunks: ' + sentNames.join(','));
+      check((await app.page.locator('.image-strip').count()) === 1,
+        'the batch renders as a single multi-image strip');
+      check((await app.page.locator('.image-strip').getByRole('button', { name: /查看图片/ }).count()) === 12,
+        'the strip holds all 12 images');
+      // Cells are 120px squares (0.8× the earlier 150px); the
+      // stream stayed pinned through the atomic swap; the strip
+      // scrolls by mouse wheel and by drag, with no visible
+      // scrollbar.
+      const stripEl = app.page.locator('.chat-scrollbar .image-strip').first();
+      const cellWidth = await stripEl.evaluate(el =>
+        Math.round(el.querySelector('button').getBoundingClientRect().width));
+      check(cellWidth === 120, 'multi-image cells are 120px (0.8x of 150), got ' + cellWidth);
+      check((await metrics(app.page)).gap <= 2,
+        'stream stays pinned to the bottom after the batch swap, gap=' + (await metrics(app.page)).gap);
+      const stripBox = await stripEl.boundingBox();
+      await app.page.mouse.move(stripBox.x + stripBox.width / 2, stripBox.y + stripBox.height / 2);
+      await app.page.mouse.wheel(0, 400);
+      await app.page.waitForTimeout(150);
+      const afterWheel = await stripEl.evaluate(el => el.scrollLeft);
+      check(afterWheel > 0, 'mouse wheel scrolls the strip horizontally, scrollLeft=' + afterWheel);
+      await app.page.mouse.down();
+      await app.page.mouse.move(stripBox.x + stripBox.width / 2 + 180, stripBox.y + stripBox.height / 2, { steps: 8 });
+      await app.page.mouse.up();
+      await app.page.waitForTimeout(100);
+      const afterDrag = await stripEl.evaluate(el => el.scrollLeft);
+      check(afterDrag < afterWheel, 'dragging the strip scrolls it back, scrollLeft=' + afterDrag);
+      check(await stripEl.evaluate(el => el.scrollWidth > el.clientWidth && el.clientHeight >= el.offsetHeight - 1),
+        'the strip overflows with no visible scrollbar');
+      // Touch panning + edge fades (2026-12-14 fix): strip cells
+      // compute touch-action pan-x pan-y (the app-wide
+      // .long-press-target pan-y rule used to hand horizontal
+      // swipes starting on an image to JS as pointer events, so
+      // only swipes starting in the gaps scrolled), a real touch
+      // swipe starting ON a cell scrolls the strip, and the edge
+      // mask fades only the side(s) still hiding content.
+      const cellTouchAction = await stripEl.evaluate(el =>
+        getComputedStyle(el.querySelector('.long-press-target')).touchAction);
+      check(cellTouchAction.includes('pan-x') && cellTouchAction.includes('pan-y'),
+        'strip cells allow both pan directions, got ' + cellTouchAction);
+      await stripEl.evaluate(el => { el.scrollLeft = 0; });
+      await app.page.waitForTimeout(80);
+      const maskAtStart = await stripEl.evaluate(el => getComputedStyle(el).maskImage);
+      check(maskAtStart.includes('linear-gradient') &&
+        (maskAtStart.match(/rgba\(0, 0, 0, 0\)/g) ?? []).length === 1,
+        'at the left edge only the right fade shows: ' + maskAtStart);
+      const cellBox = await stripEl.evaluate(el => {
+        const r = el.querySelector('button').getBoundingClientRect();
+        return { x: r.x, y: r.y, width: r.width, height: r.height };
+      });
+      const cdp = await app.page.context().newCDPSession(app.page);
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+      const touchY = cellBox.y + cellBox.height / 2;
+      const touchStartX = cellBox.x + cellBox.width - 8;
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [{ x: touchStartX, y: touchY, id: 1 }],
+      });
+      for (let i = 1; i <= 6; i++) {
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchMove',
+          touchPoints: [{ x: touchStartX - i * 22, y: touchY, id: 1 }],
+        });
+        await wait(30);
+      }
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await app.page.waitForTimeout(250);
+      const afterTouch = await stripEl.evaluate(el => el.scrollLeft);
+      check(afterTouch > 40,
+        'a touch swipe starting on an image cell scrolls the strip, scrollLeft=' + afterTouch);
+      const maskMid = await stripEl.evaluate(el => getComputedStyle(el).maskImage);
+      check((maskMid.match(/rgba\(0, 0, 0, 0\)/g) ?? []).length === 2,
+        'mid-strip both edge fades show: ' + maskMid);
+      await stripEl.evaluate(el => { el.scrollLeft = el.scrollWidth; });
+      await app.page.waitForTimeout(80);
+      const maskAtEnd = await stripEl.evaluate(el => getComputedStyle(el).maskImage);
+      check(maskAtEnd.includes('linear-gradient') &&
+        (maskAtEnd.match(/rgba\(0, 0, 0, 0\)/g) ?? []).length === 1,
+        'at the right edge only the left fade shows: ' + maskAtEnd);
+      await stripEl.evaluate(el => { el.scrollLeft = 0; });
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      // Gallery preview (task 189, iOS Photos behaviour): carousel
+      // track with continuous drag, wheel/pinch zoom, double-click
+      // 100%, frosted-glass chrome, clamped ends, and closing
+      // scrolls the strip so the current thumbnail is the landing.
+      const greyCell = app.page.locator('.chat-scrollbar .image-strip')
+        .getByRole('button', { name: '查看图片 batch-01.png' });
+      check((await greyCell.locator('img').getAttribute('alt')) === '',
+        'grid images carry no filename alt (grey placeholder, no broken icon)');
+      check((await greyCell.evaluate(el => getComputedStyle(el).backgroundColor)) === 'rgb(211, 211, 216)',
+        'grid cell placeholder background is plain grey');
+      await greyCell.click();
+      await app.page.getByRole('button', { name: '关闭预览' }).waitFor();
+      const pill = app.page.locator('[data-viewer-position]');
+      await pill.waitFor();
+      await app.page.waitForTimeout(900);
+      check((await pill.textContent())?.includes('1 / 12'),
+        'the viewer opens on the first image with its position, got ' + (await pill.textContent()));
+      check(await app.page.getByRole('button', { name: '上一张' }).isDisabled(),
+        'previous is clamped at the first image');
+      const glass = await app.page.getByRole('button', { name: '关闭', exact: true })
+        .evaluate(el => getComputedStyle(el).backdropFilter);
+      check(glass.includes('blur'), 'close button is frosted glass: ' + glass);
+      const currentSlide = app.page.locator('[data-viewer-current]');
+      const viewerBox = await currentSlide.boundingBox();
+      const viewerCx = viewerBox.x + viewerBox.width / 2;
+      const viewerCy = viewerBox.y + viewerBox.height / 2;
+      // Carousel drag: mid-drag the next image is already sliding
+      // in beside the current one (continuous, not a flash swap).
+      await app.page.mouse.move(viewerCx, viewerCy);
+      await app.page.mouse.down();
+      await app.page.mouse.move(viewerCx - 300, viewerCy, { steps: 10 });
+      const nextBox = await app.page.locator('[data-viewer-track] > div').nth(1).boundingBox();
+      check(nextBox && nextBox.x < 1150 && nextBox.x + nextBox.width > 0,
+        'mid-drag the next image is partially on screen, x=' + (nextBox && nextBox.x));
+      await app.page.mouse.up();
+      await app.page.waitForFunction(() =>
+        document.querySelector('[data-viewer-position]')?.textContent.includes('2 / 12'));
+      check((await app.page.getByText('batch-02.png', { exact: true }).count()) >= 1,
+        'drag switches the preview to the second image');
+      for (let i = 0; i < 10; i++) await app.page.getByRole('button', { name: '下一张' }).click();
+      await app.page.waitForFunction(() =>
+        document.querySelector('[data-viewer-position]')?.textContent.includes('12 / 12'));
+      check(await app.page.getByRole('button', { name: '下一张' }).isDisabled(),
+        'next is clamped at the last image');
+      await app.page.waitForTimeout(500);
+      await app.page.mouse.move(viewerCx, viewerCy);
+      await app.page.mouse.down();
+      await app.page.mouse.move(viewerCx - 160, viewerCy, { steps: 8 });
+      await app.page.mouse.up();
+      await app.page.waitForTimeout(500);
+      check((await pill.textContent())?.includes('12 / 12'),
+        'dragging past the last image stays at 12 / 12');
+      await app.page.keyboard.press('ArrowLeft');
+      await app.page.waitForFunction(() =>
+        document.querySelector('[data-viewer-position]')?.textContent.includes('11 / 12'));
+      // Closing lands on the CURRENT thumbnail: the strip scrolls
+      // so cell 11 is inside its visible range.
+      await app.page.getByRole('button', { name: '关闭', exact: true }).click();
+      await app.page.getByRole('button', { name: '关闭预览' }).waitFor({ state: 'hidden' });
+      const landing = await app.page.evaluate(() => {
+        const strip = document.querySelector('.chat-scrollbar .image-strip');
+        const cell = [...strip.querySelectorAll('button')]
+          .find(b => b.getAttribute('aria-label') === '查看图片 batch-11.png');
+        const sr = strip.getBoundingClientRect();
+        const cr = cell.getBoundingClientRect();
+        return { scrollLeft: strip.scrollLeft, inside: cr.left >= sr.left - 1 && cr.right <= sr.right + 1 };
+      });
+      check(landing.scrollLeft > 0 && landing.inside,
+        'close scrolled the strip to the current thumbnail: ' + JSON.stringify(landing));
+      await app.page.close();
+
+      // 2026-12-14 rework: a multi-image send whose total fits in
+      // ONE request must not split — exactly one sendMessage call,
+      // still carrying the batch key (final at once), one strip.
+      app = await open(snapshot());
+      const tinyPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X8z8AAAAASUVORK5CYII=', 'base64');
+      await app.page.getByLabel('选择要发送的文件').setInputFiles([
+        { name: 'tiny-1.png', mimeType: 'image/png', buffer: tinyPng },
+        { name: 'tiny-2.png', mimeType: 'image/png', buffer: tinyPng },
+        { name: 'tiny-3.png', mimeType: 'image/png', buffer: tinyPng },
+      ]);
+      await app.page.getByRole('button', { name: /移除附件 tiny-3/ }).waitFor();
+      const oneEditor = app.page.locator('#composer');
+      await oneEditor.fill('三张小图');
+      await oneEditor.press('Control+Enter');
+      await app.page.waitForFunction(() =>
+        document.querySelectorAll('.chat-scrollbar .image-strip button').length === 3);
+      await app.page.waitForTimeout(1200);
+      check(app.calls.sendMessage === 1,
+        'a batch that fits in one request is sent in exactly one request, got ' + app.calls.sendMessage);
+      check(app.sendArgs[0]?.batch?.final === true && typeof app.sendArgs[0]?.batch?.key === 'string',
+        'the single request still carries the batch key, final at once');
+      check((await app.page.locator('.chat-scrollbar .image-strip').count()) === 1,
+        'the small batch renders as one strip');
+      await app.page.close();
+
+      // A single image still opens the plain viewer: no position
+      // pill, no prev/next buttons (2026-12-14 gallery rework).
+      app = await open(snapshot());
+      await app.page.getByLabel('选择要发送的文件').setInputFiles([
+        { name: 'solo.png', mimeType: 'image/png', buffer: tinyPng },
+      ]);
+      await app.page.getByRole('button', { name: /移除附件 solo/ }).waitFor();
+      await app.page.locator('#composer').press('Control+Enter');
+      const soloCell = app.page.locator('.chat-scrollbar').getByRole('button', { name: '查看图片 solo.png' });
+      await soloCell.waitFor();
+      await soloCell.click();
+      await app.page.getByRole('button', { name: '关闭预览' }).waitFor();
+      await app.page.waitForTimeout(400);
+      check((await app.page.locator('[data-viewer-position]').count()) === 0,
+        'single-image preview has no position pill');
+      check((await app.page.getByRole('button', { name: '下一张' }).count()) === 0,
+        'single-image preview has no next button');
+      await app.page.keyboard.press('Escape');
+      await app.page.getByRole('button', { name: '关闭预览' }).waitFor({ state: 'hidden' });
+      await app.page.close();
+
+      // Zoom/pan/100% (task 189) on real-sized images: SVG
+      // stand-ins carry a true 1200x900 natural size (the batch
+      // mock above serves 1x1 placeholders).
+      {
+        const svgUrl = color => 'data:image/svg+xml;utf8,' + encodeURIComponent(
+          `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900"><rect width="1200" height="900" fill="${color}"/></svg>`);
+        const zoomSnap = snapshot();
+        const mk = (id, name, color) => ({
+          ...message(id), senderId: 1, body: '', batchKey: 'zoom-1',
+          media: { kind: 'image', name, mime: 'image/svg+xml', url: svgUrl(color), blobKey: 'zoom-' + id },
+        });
+        zoomSnap.messages.push(mk(211, 'zoom-a.svg', '#3366cc'), mk(212, 'zoom-b.svg', '#cc6633'));
+        app = await open(zoomSnap);
+        await app.page.locator('.chat-scrollbar')
+          .getByRole('button', { name: '查看图片 zoom-a.svg' }).click();
+        await app.page.getByRole('button', { name: '关闭预览' }).waitFor();
+        await app.page.waitForTimeout(900);
+        const slide = app.page.locator('[data-viewer-current]');
+        const box = await slide.boundingBox();
+        const cx = box.x + box.width / 2;
+        const cy = box.y + box.height / 2;
+        const scaleOf = () => slide.evaluate(el =>
+          new DOMMatrixReadOnly(getComputedStyle(el).transform).a);
+        // Mid-drag, the next image itself is already sliding in.
+        await app.page.mouse.move(cx, cy);
+        await app.page.mouse.down();
+        await app.page.mouse.move(cx - 300, cy, { steps: 10 });
+        const nextImg = await app.page.locator('[data-viewer-track] .viewer-native-image').nth(1).boundingBox();
+        check(nextImg && nextImg.x < 1150,
+          'mid-drag the next image is partially on screen, x=' + (nextImg && nextImg.x));
+        await app.page.mouse.move(cx, cy, { steps: 6 });
+        await app.page.mouse.up();
+        await app.page.waitForTimeout(550);
+        check((await app.page.locator('[data-viewer-position]').textContent())?.includes('1 / 2'),
+          'dragging back settles on the first image');
+        // Wheel zooms around the cursor; it must not switch.
+        await app.page.mouse.move(cx, cy);
+        await app.page.mouse.wheel(0, -300);
+        await app.page.waitForTimeout(200);
+        check((await scaleOf()) > 1.25, 'wheel-up zooms in, scale=' + (await scaleOf()));
+        check((await app.page.locator('[data-viewer-position]').textContent())?.includes('1 / 2'),
+          'wheel zoom does not switch images');
+        // Zoomed drag pans instead of switching.
+        const tx0 = await slide.evaluate(el =>
+          new DOMMatrixReadOnly(getComputedStyle(el).transform).e);
+        await app.page.mouse.move(cx, cy);
+        await app.page.mouse.down();
+        await app.page.mouse.move(cx - 140, cy, { steps: 8 });
+        await app.page.mouse.up();
+        await app.page.waitForTimeout(650);
+        const tx1 = await slide.evaluate(el =>
+          new DOMMatrixReadOnly(getComputedStyle(el).transform).e);
+        check(Math.abs(tx1 - tx0) > 40, 'zoomed drag pans, tx ' + tx0 + ' -> ' + tx1);
+        check((await app.page.locator('[data-viewer-position]').textContent())?.includes('1 / 2'),
+          'zoomed pan does not switch images');
+        // Double-click: fit -> 100% (1200 natural over ~869 fit
+        // box = ~1.38x) -> fit.
+        await app.page.mouse.dblclick(cx, cy);
+        await app.page.waitForTimeout(600);
+        check(Math.abs((await scaleOf()) - 1) < 0.03,
+          'double-click returns to fit, scale=' + (await scaleOf()));
+        await app.page.mouse.dblclick(cx, cy);
+        await app.page.waitForTimeout(600);
+        const hundred = await scaleOf();
+        const dbg = await slide.evaluate(el => ({
+          offsetWidth: el.offsetWidth,
+          imgNatural: el.querySelector('img')?.naturalWidth,
+          styleWidth: el.style.width,
+          vw: innerWidth, vh: innerHeight,
+        }));
+        check(hundred > 1.25 && hundred < 1.55,
+          'double-click zooms to 100% natural size, scale=' + hundred + ' ' + JSON.stringify(dbg));
+        await app.page.mouse.dblclick(cx, cy);
+        await app.page.waitForTimeout(600);
+        check(Math.abs((await scaleOf()) - 1) < 0.03,
+          'double-click toggles back to fit');
+        await app.page.keyboard.press('Escape');
+        await app.page.getByRole('button', { name: '关闭预览' }).waitFor({ state: 'hidden' });
+        await app.page.close();
+      }
+
+      // Mixed attachments (task 189): image/video/audio ride the
+      // carousel together; the document and the archive in the
+      // same batch stay out — the document previews independently
+      // in a frame, the archive is an icon card with no open link.
+      {
+        const mixed = snapshot();
+        const pngUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X8z8AAAAASUVORK5CYII=';
+        const mk = (id, media) => ({
+          ...message(id), senderId: 1, body: '', batchKey: 'mixed-1', media,
+        });
+        mixed.messages.push(
+          mk(201, { kind: 'image', name: 'mix.png', mime: 'image/png', url: pngUrl, blobKey: 'mix-img' }),
+          mk(202, { kind: 'video', name: 'mix.mp4', mime: 'video/mp4', url: 'data:video/mp4;base64,AAAA', blobKey: 'mix-vid' }),
+          mk(203, { kind: 'audio', name: 'mix.mp3', mime: 'audio/mpeg', url: 'data:audio/mpeg;base64,AAAA', blobKey: 'mix-aud' }),
+          mk(204, { kind: 'file', name: 'mix.pdf', mime: 'application/pdf', url: 'data:application/pdf;base64,JVBERi0=', blobKey: 'mix-pdf' }),
+          mk(205, { kind: 'file', name: 'mix.zip', mime: 'application/zip', url: 'data:application/zip;base64,UEs=', blobKey: 'mix-zip' }),
+        );
+        app = await open(mixed);
+        await app.page.locator('.chat-scrollbar')
+          .getByRole('button', { name: '查看图片 mix.png' }).click();
+        await app.page.getByRole('button', { name: '关闭预览' }).waitFor();
+        await app.page.waitForTimeout(600);
+        check((await app.page.locator('[data-viewer-position]').textContent())?.includes('1 / 3'),
+          'mixed batch carousel holds image+video+audio only');
+        await app.page.getByRole('button', { name: '下一张' }).click();
+        await app.page.waitForTimeout(550);
+        check((await app.page.locator('[data-viewer-current] video').count()) === 1,
+          'carousel second slide is the playable video');
+        await app.page.getByRole('button', { name: '下一张' }).click();
+        await app.page.waitForTimeout(550);
+        check((await app.page.locator('[data-viewer-current] audio').count()) === 1,
+          'carousel third slide is the playable audio');
+        check(await app.page.getByRole('button', { name: '下一张' }).isDisabled(),
+          'document/archive do not extend the carousel');
+        await app.page.keyboard.press('Escape');
+        await app.page.getByRole('button', { name: '关闭预览' }).waitFor({ state: 'hidden' });
+        await app.page.locator('.chat-scrollbar').getByText('mix.pdf').first().click();
+        await app.page.waitForTimeout(500);
+        check((await app.page.locator('iframe[title="mix.pdf"]').count()) === 1,
+          'document opens an independent in-app preview frame');
+        await app.page.keyboard.press('Escape');
+        await app.page.getByRole('button', { name: '关闭预览' }).waitFor({ state: 'hidden' });
+        await app.page.locator('.chat-scrollbar').getByText('mix.zip').first().click();
+        await app.page.waitForTimeout(500);
+        check((await app.page.getByText('此格式不支持预览').count()) >= 1,
+          'archive shows the icon card with no preview');
+        check((await app.page.getByRole('link', { name: '打开文件' }).count()) === 0,
+          'archive offers no open affordance');
+        await app.page.keyboard.press('Escape');
+        await app.page.getByRole('button', { name: '关闭预览' }).waitFor({ state: 'hidden' });
+        await app.page.close();
+      }
+
+      // 2026-12-14 rework: a chunk refused mid-batch keeps the
+      // landed prefix in the stream, returns ONLY the unsent tail
+      // (plus the text) to the composer under a toast, and the
+      // retry completes the batch with no duplicates.
+      const failOpts = { failBatchCall: 2 };
+      app = await open(snapshot(), failOpts);
+      const failEditor = app.page.locator('#composer');
+      const failPhotos = Array.from({ length: 12 }, (_, i) => ({
+        name: `retry-${String(i + 1).padStart(2, '0')}.png`, mimeType: 'image/png', buffer: noisePng(1200, 900),
+      }));
+      await app.page.getByLabel('选择要发送的文件').setInputFiles(failPhotos);
+      await app.page.getByRole('button', { name: /移除附件 retry-12/ }).waitFor();
+      await failEditor.fill('分批失败重试');
+      await failEditor.press('Control+Enter');
+      await app.page.locator('[role="status"]').filter({ hasText: /已发送成功/ }).waitFor();
+      check((await app.page.locator('.chat-scrollbar .image-strip').getByRole('button', { name: /查看图片/ }).count()) === 2,
+        'the landed prefix (first chunk) stays in the stream after a mid-batch failure');
+      check((await app.page.getByRole('button', { name: /移除附件/ }).count()) === 10,
+        'only the unsent tail returns to the composer, got ' +
+          (await app.page.getByRole('button', { name: /移除附件/ }).count()));
+      check((await failEditor.inputValue()) === '分批失败重试',
+        'the text returns to the composer for the retry');
+      failOpts.failBatchCall = null;
+      await failEditor.press('Control+Enter');
+      await app.page.waitForFunction(() =>
+        document.querySelectorAll('.chat-scrollbar .image-strip button').length >= 12);
+      await app.page.waitForTimeout(2500);
+      check((await app.page.locator('.chat-scrollbar .image-strip').getByRole('button', { name: /查看图片/ }).count()) === 12,
+        'after the retry the batch is complete with no duplicates');
+      await app.page.close();
+
+      // 2026-12-14 rework: leaving mid-send (page reload while a
+      // later chunk is still held) — the strip reads as the full
+      // local batch for as long as this page lives, and after the
+      // reload the chunk that DID land shows as one strip, nothing
+      // duplicated, nothing half-shown.
+      const holdOpts = { batchDelayMs: 5000 };
+      app = await open(snapshot(), holdOpts);
+      const holdEditor = app.page.locator('#composer');
+      const holdPhotos = Array.from({ length: 12 }, (_, i) => ({
+        name: `hold-${String(i + 1).padStart(2, '0')}.png`, mimeType: 'image/png', buffer: noisePng(1200, 900),
+      }));
+      await app.page.getByLabel('选择要发送的文件').setInputFiles(holdPhotos);
+      await app.page.getByRole('button', { name: /移除附件 hold-12/ }).waitFor();
+      await holdEditor.fill('发送中重进');
+      const firstChunk = app.page.waitForResponse(value => actionIs('sendMessage')(value.request()));
+      await holdEditor.press('Control+Enter');
+      await firstChunk;
+      // Let at least one poll cycle surface chunk 1 server-side:
+      // the batch hold must keep the strip at all 12 local previews.
+      await app.page.waitForTimeout(2200);
+      check((await app.page.evaluate(() =>
+        document.querySelectorAll('.chat-scrollbar .image-strip button').length)) === 12,
+        'mid-flight, after a poll surfaced chunk 1, the strip still shows all 12 local previews');
+      await app.hostPage.reload();
+      await app.page.waitForFunction(() => window.initial.length === 8);
+      await app.page.waitForFunction(() =>
+        document.querySelectorAll('.chat-scrollbar .image-strip button').length === 2);
+      check((await app.page.locator('.chat-scrollbar .image-strip').count()) === 1,
+        'after reloading mid-send, the landed chunk shows as one strip of 2');
       await app.page.close();
 
       // Regression (CEO 2026-12-13): a plain text send whose host

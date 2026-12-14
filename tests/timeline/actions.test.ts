@@ -4,6 +4,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { drizzle } from "drizzle-orm/bun-sqlite";
+import { eq, inArray } from "drizzle-orm";
 import type { Ctx } from "@hatch/space-sdk";
 import { Actions } from "../../server/src/actions";
 import * as schema from "../../server/src/schema";
@@ -806,6 +807,188 @@ test("Bilibili quiet rule: stored discipline, employee card, prompt gates and ty
     expect(now.typingSignals.some((s) => s.memberId === 3)).toBe(true);
     expect(prompts.at(-1)).toContain("Bilibili 托管成员不参加续聊循环");
     expect(prompts.at(-1)).toContain("后续续轮一律不再派发、不再点亮 typing");
+  } finally {
+    memory.close();
+  }
+});
+
+test("batched send: chunks store silently, the final call dispatches once for the whole batch (2026-12-14)", async () => {
+  const memory = new Database(":memory:");
+  try {
+    const migrations = new URL("../../drizzle/", import.meta.url);
+    for (const name of readdirSync(migrations).filter((file) => file.endsWith(".sql")).sort()) {
+      memory.exec(await Bun.file(new URL(name, migrations)).text());
+    }
+    const db = drizzle(memory, { schema });
+    await db.insert(schema.members).values([
+      { id: 1, role: "ceo", name: "用户" },
+      { id: 2, role: "gm", name: "总经理" },
+      { id: 3, role: "tool", name: "成员" },
+    ]);
+    const blobs = new Map<string, unknown>();
+    const spawns: string[] = [];
+    const ctx = {
+      db: () => db,
+      blobs: {
+        put: async (key: string, bytes: unknown) => { blobs.set(key, bytes); },
+        getUrl: async (key: string) => `http://muse.test/${key}`,
+      },
+      agent: {
+        spawnTask: async (_prompt: string, options: { dedupeKey: string }) => {
+          spawns.push(options.dedupeKey);
+          return { ok: true };
+        },
+      },
+    } as unknown as Ctx;
+    const photo = (name: string) => ({
+      dataBase64: Buffer.from(`fake-jpeg-bytes-${name}`).toString("base64"),
+      mimeType: "image/jpeg",
+      filename: name,
+    });
+    const key = "b-test-batch-1";
+    // Chunk 1 (non-final): stores its two rows and NOTHING else —
+    // no spawn, no typing.
+    const chunk1 = await Actions.sendMessage.handler(ctx, {
+      body: "",
+      attachments: [photo("p1.jpg"), photo("p2.jpg")],
+      batch: { key, final: false },
+    });
+    expect(chunk1.messageIds).toHaveLength(2);
+    expect(spawns).toEqual([]);
+    let state = await Actions.getState.handler(ctx, { compact: true });
+    expect(state.typingSignals).toHaveLength(0);
+    expect(state.messages.filter((m) => m.batchKey === key)).toHaveLength(2);
+    // Chunk 2 (non-final): same silence.
+    const chunk2 = await Actions.sendMessage.handler(ctx, {
+      body: "",
+      attachments: [photo("p3.jpg")],
+      batch: { key, final: false },
+    });
+    expect(spawns).toEqual([]);
+    // Final chunk: one more photo plus the text. The response covers
+    // the WHOLE batch in order (attachments in send order, text
+    // last), and dispatch fires exactly once, anchored on the text.
+    const fin = await Actions.sendMessage.handler(ctx, {
+      body: "这一批照片",
+      attachments: [photo("p4.jpg")],
+      batch: { key, final: true },
+    });
+    expect(fin.messageIds).toHaveLength(5);
+    expect(fin.messageIds.slice(0, 3)).toEqual([...chunk1.messageIds, ...chunk2.messageIds]);
+    expect(fin.messageIds[3]).toBeGreaterThan(chunk2.messageIds[0]!);
+    expect(fin.messageIds[4]).toBeGreaterThan(fin.messageIds[3]!);
+    expect(spawns).toEqual([`msg-${fin.messageIds.at(-1)}`]);
+    state = await Actions.getState.handler(ctx, { compact: true });
+    const batchRows = state.messages.filter((m) => m.batchKey === key);
+    expect(batchRows.map((m) => m.id)).toEqual(fin.messageIds);
+    expect(batchRows.map((m) => m.media?.name ?? m.body)).toEqual([
+      "p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg", "这一批照片",
+    ]);
+    expect(state.typingSignals.length).toBeGreaterThan(0);
+    // A quote passed on the FIRST chunk rides the batch's first row
+    // only; the final chunk repeating the quote id stores no second
+    // quote.
+    const quoted = await Actions.sendMessage.handler(ctx, { body: "被引用的话" });
+    const key2 = "b-test-batch-2";
+    const q1 = await Actions.sendMessage.handler(ctx, {
+      body: "",
+      attachments: [photo("q1.jpg")],
+      replyToId: quoted.messageIds[0],
+      batch: { key: key2, final: false },
+    });
+    const q2 = await Actions.sendMessage.handler(ctx, {
+      body: "带引用的批次",
+      attachments: [photo("q2.jpg")],
+      replyToId: quoted.messageIds[0],
+      batch: { key: key2, final: true },
+    });
+    state = await Actions.getState.handler(ctx, { compact: true });
+    const quoteRows = state.messages.filter((m) => m.batchKey === key2);
+    expect(quoteRows.map((m) => m.id)).toEqual([...q1.messageIds, ...q2.messageIds.slice(1)]);
+    expect(quoteRows[0]!.replyTo?.id).toBe(quoted.messageIds[0]);
+    expect(quoteRows.slice(1).every((m) => m.replyTo == null)).toBe(true);
+    // Per-REQUEST cap still enforced: one call whose base64 total
+    // exceeds the request ceiling is refused (the batch total across
+    // calls is what became unbounded, not a single request).
+    const huge = {
+      dataBase64: Buffer.alloc(8_500_000, 7).toString("base64"),
+      mimeType: "image/jpeg",
+      filename: "huge.jpg",
+    };
+    await expect(
+      Actions.sendMessage.handler(ctx, { body: "", attachments: [huge] }),
+    ).rejects.toThrow("附件太大了");
+  } finally {
+    memory.close();
+  }
+});
+
+test("unresponsive guard: batched sends are judged by their batch anchor only (2026-12-14)", async () => {
+  const memory = new Database(":memory:");
+  try {
+    const migrations = new URL("../../drizzle/", import.meta.url);
+    for (const name of readdirSync(migrations).filter((file) => file.endsWith(".sql")).sort()) {
+      memory.exec(await Bun.file(new URL(name, migrations)).text());
+    }
+    const db = drizzle(memory, { schema });
+    await db.insert(schema.members).values([
+      { id: 1, role: "ceo", name: "用户" },
+      { id: 2, role: "gm", name: "总经理" },
+    ]);
+    const ctx = {
+      db: () => db,
+      blobs: { getUrl: async () => "http://muse.test/asset" },
+    } as unknown as Ctx;
+    const now = Date.now();
+    const at = (msAgo: number) => new Date(now - msAgo);
+    const MIN = 60_000;
+    // The 2026-12-14 05:08 incident shape: five images + text in ONE
+    // batch, chunks 32s apart, the assistant reporting fully against
+    // the TEXT anchor. No row of this batch may be flagged.
+    const handled = await db.insert(schema.messages).values([
+      { senderId: 1, kind: "chat", body: "", mediaKind: "image", mediaName: "a.jpg", batchKey: "b-handled", createdAt: at(10 * MIN) },
+      { senderId: 1, kind: "chat", body: "", mediaKind: "image", mediaName: "b.jpg", batchKey: "b-handled", createdAt: at(10 * MIN) },
+      { senderId: 1, kind: "chat", body: "", mediaKind: "image", mediaName: "c.jpg", batchKey: "b-handled", createdAt: at(10 * MIN - 32_000) },
+      { senderId: 1, kind: "chat", body: "这些图是哪里", batchKey: "b-handled", createdAt: at(10 * MIN - 32_000) },
+    ]).returning({ id: schema.messages.id });
+    await db.insert(schema.stageEvents).values([
+      { messageId: handled[3]!.id, stage: "triaged", createdAt: at(9 * MIN) },
+      { messageId: handled[3]!.id, stage: "done", createdAt: at(8 * MIN) },
+    ]);
+    // A genuinely dead PURE-IMAGE batch: no stage events anywhere.
+    // Exactly one verdict, on the batch's first row (its anchor) —
+    // never on the later chunk rows.
+    const dead = await db.insert(schema.messages).values([
+      { senderId: 1, kind: "chat", body: "", mediaKind: "image", mediaName: "x.jpg", batchKey: "b-dead", createdAt: at(10 * MIN) },
+      { senderId: 1, kind: "chat", body: "", mediaKind: "image", mediaName: "y.jpg", batchKey: "b-dead", createdAt: at(10 * MIN - 40_000) },
+      { senderId: 1, kind: "chat", body: "", mediaKind: "image", mediaName: "z.jpg", batchKey: "b-dead", createdAt: at(10 * MIN - 40_000) },
+    ]).returning({ id: schema.messages.id });
+    // A batch still arriving: first row old enough to judge, but
+    // the newest row landed seconds ago — its dispatch has not
+    // happened yet, so nothing in it may be flagged this sweep.
+    const arriving = await db.insert(schema.messages).values([
+      { senderId: 1, kind: "chat", body: "", mediaKind: "image", mediaName: "p.jpg", batchKey: "b-arriving", createdAt: at(10 * MIN) },
+      { senderId: 1, kind: "chat", body: "", mediaKind: "image", mediaName: "q.jpg", batchKey: "b-arriving", createdAt: at(20_000) },
+    ]).returning({ id: schema.messages.id });
+
+    // runSweeps coalesces module-wide: a sweep that finished <1s
+    // ago (an earlier test's getState) is not repeated, so wait out
+    // the window before triggering this test's sweep.
+    await new Promise((r) => setTimeout(r, 1100));
+    await Actions.getState.handler(ctx, {});
+    const verdicts = await db.select().from(schema.stageEvents)
+      .where(eq(schema.stageEvents.stage, "no_response"));
+    const verdictIds = verdicts.map((v) => v.messageId).sort((a, b) => a - b);
+    expect(verdictIds).toEqual([dead[0]!.id]);
+    expect(verdicts[0]!.detail).toContain("未上报任何阶段");
+    // Sanity: the handled batch's anchor kept only its real stages,
+    // and the still-arriving batch collected nothing at all.
+    const handledEvents = await db.select().from(schema.stageEvents)
+      .where(inArray(schema.stageEvents.messageId, handled.map((r) => r.id)));
+    expect(handledEvents.every((e) => e.messageId === handled[3]!.id)).toBe(true);
+    const arrivingEvents = await db.select().from(schema.stageEvents)
+      .where(inArray(schema.stageEvents.messageId, arriving.map((r) => r.id)));
+    expect(arrivingEvents).toHaveLength(0);
   } finally {
     memory.close();
   }

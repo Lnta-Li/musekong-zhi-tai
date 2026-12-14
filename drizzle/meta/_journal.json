@@ -267,6 +267,20 @@
       "when": 1797177727705,
       "tag": "0038_bilibili_discipline_replace_old_roleplay_phrasing",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1797188911985,
+      "tag": "0039_add_message_batch_key",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1797196866178,
+      "tag": "0040_drop_bogus_no_response_events_on_batch_non_anchor_rows",
+      "breakpoints": true
     }
   ]
 }

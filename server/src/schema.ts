@@ -217,6 +217,16 @@ export const messages = sqliteTable("messages", {
   // 引用). No FK annotation: a self-reference here breaks Drizzle's type
   // inference for the table; the link is resolved in loadState.
   replyToId: integer("reply_to_id"),
+  // Send-batch key (2026-12-14): every row created by ONE composer
+  // send shares this key, even when the batch's attachments travelled
+  // in several sequential sendMessage requests (the host caps one
+  // request at ~12 MiB, so a dozen full-size photos cannot ride in a
+  // single call). The client groups image rows by it — a batch is
+  // one multi-image strip however long its uploads took — instead of
+  // relying only on the historical ≤10s-gap heuristic. Null on rows
+  // that were not part of a batched send (all pre-2026-12-14 rows,
+  // single-request sends, member posts).
+  batchKey: text("batch_key"),
   // Who this message @-mentions, as data — not just "@名称" text in the
   // body — so the on-duty agent spawned on send can tell exactly who
   // the CEO mentioned.

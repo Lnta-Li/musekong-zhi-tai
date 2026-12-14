@@ -754,6 +754,34 @@ html[data-muse-pointer="touch"] :is(.muse-app, .task-details-dialog) {
 .bubble-cap {
   max-width: calc((100% - 44px) * 0.95);
 }
+
+/* Multi-image strip (CEO 2026-12-14): the row scrolls horizontally
+   when a batch overflows, but shows no visible scrollbar — the
+   clipped last cell is the scroll affordance, same as native IM
+   clients. Scrolling itself (touch / wheel / drag) is unaffected. */
+.image-strip {
+  scrollbar-width: none;
+}
+.image-strip::-webkit-scrollbar {
+  display: none;
+}
+
+/* Strip cells and touch panning (fix, CEO 2026-12-14): the
+   app-wide .long-press-target rule above pins touch-action: pan-y
+   so vertical stream scrolling cancels the long-press judgement.
+   Inside a horizontal strip that value is the binding constraint —
+   the browser intersects the touched element's touch-action with
+   the scroller's, so a horizontal swipe that STARTED on a cell
+   (the whole image) was handed to JS as pointer events instead of
+   scrolling the strip; only swipes starting in the gaps between
+   cells, which land on the strip container itself (pan-x pan-y),
+   scrolled. Strip cells therefore pan both ways: the browser owns
+   the gesture from the first pixel, and the pointercancel it fires
+   still cancels the pending long press — the cell menu opens only
+   when the finger genuinely stays put, never mid-swipe. */
+.image-strip .long-press-target {
+  touch-action: pan-x pan-y;
+}
 @media (min-width: 1024px) {
   .bubble-cap {
     max-width: min(950px, 65%);

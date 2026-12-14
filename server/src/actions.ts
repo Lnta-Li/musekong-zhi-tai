@@ -254,6 +254,11 @@ body: z.string(),
 mentions: mentionsOut,
 taskId: z.number().nullable(),
 media: mediaOut.nullable(),
+// Send-batch key (2026-12-14): rows of one composer send share it
+// across the sequential requests a large batch travels in; the
+// client groups the batch's image rows by it. Null when the row
+// was not part of a batched send.
+batchKey: z.string().nullable(),
 replyTo: z
 .object({ id: z.number(), senderName: z.string(), snippet: z.string()})
 .nullable(),
@@ -949,10 +954,18 @@ return flipped;
  * stamp and makes open clients refetch. Only messages from the last
  * 2 hours are eligible — the guard exists to catch live drops, not to
  * retro-flag history. Anchor rule mirrors sendMessage: a text row is
- * always its send's anchor; a media row is the anchor only when no
- * CEO text row followed it within seconds (the text anchors instead)
- * and no sibling media row precedes it within seconds (that one is
- * the batch's first row).
+ * always its send's anchor; a batched send's rows (one batch_key)
+ * share ONE anchor — the batch's text row, else its first row — and
+ * non-anchor batch rows are never judged (their stage events live on
+ * the anchor by construction; the pre-2026-12-14 ±5s sibling
+ * heuristic misjudged them whenever a chunk landed >5s from the
+ * anchor and wrote bogus verdicts under image strips — migration
+ * 0040 removes the ones already stored). A batch whose newest row
+ * landed within the last minute is skipped entirely: it may still
+ * be arriving, and its dispatch (which spawns the assistant) only
+ * happens on the final call. Unbatched media rows keep the sibling
+ * heuristic: the anchor only when no CEO text row followed within
+ * seconds and no sibling media row precedes it within seconds.
  */
 async function sweepUnresponsiveAssistants(db: Db): Promise<void> {
 const now = Date.now();
@@ -980,13 +993,49 @@ const staged = await db
 .from(schema.stageEvents)
 .where(inArray(schema.stageEvents.messageId, candidates.map((m) => m.id)));
 const stagedIds = new Set(staged.map((s) => s.messageId));
+const batchAnchorCache = new Map<string, { anchorId: number | null; stillArriving: boolean }>();
 for (const m of candidates) {
 if (stagedIds.has(m.id)) continue;
 let isAnchor = m.body.trim().length > 0;
-if (!isAnchor) {
-// Media row: it anchored its send only when it is the batch's
-// first row and no text row followed (a following text row is
-// the anchor instead).
+if (m.batchKey) {
+// Batched send (2026-12-14): every row sharing the key is ONE
+// send that dispatches exactly once, and the assistant's stage
+// events key off the batch's anchor — its text row when it has
+// one, else its first row (the same anchor sendMessage used).
+// Non-anchor rows never carry stage events, so judging them
+// individually flags sends that were handled perfectly: the old
+// ±5s sibling heuristic below did exactly that whenever a chunk
+// boundary stretched past 5 seconds (2026-12-14 05:08 incident:
+// five images + text in two chunks 32s apart — the assistant
+// reported triaged→done against the text row, yet the batch's
+// first image row still collected a 特助无响应 verdict, which
+// rendered as a bogus stage bar under the image strip).
+let batchInfo = batchAnchorCache.get(m.batchKey);
+if (!batchInfo) {
+const rows = await db
+.select({ id: schema.messages.id, body: schema.messages.body, createdAt: schema.messages.createdAt })
+.from(schema.messages)
+.where(eq(schema.messages.batchKey, m.batchKey))
+.orderBy(asc(schema.messages.id));
+const textRow = rows.find((r) => r.body.trim().length > 0);
+const newest = rows[rows.length - 1];
+batchInfo = {
+anchorId: (textRow ?? rows[0])?.id ?? null,
+// A batch whose newest row landed within the last minute
+// may still be arriving — its final call (the one that
+// spawns the assistant) has not necessarily happened, so
+// no row of it is judged yet; a later sweep re-evaluates
+// once the batch has gone quiet.
+stillArriving: newest != null && newest.createdAt.getTime() > now - 60_000,
+};
+batchAnchorCache.set(m.batchKey, batchInfo);
+}
+if (batchInfo.stillArriving) continue;
+isAnchor = batchInfo.anchorId != null && batchInfo.anchorId === m.id;
+} else if (!isAnchor) {
+// Unbatched media row (pre-batch sends): it anchored its send
+// only when it is the send's first row and no text row followed
+// (a following text row is the anchor instead).
 const t = m.createdAt.getTime();
 const siblings = await db
 .select({ id: schema.messages.id, body: schema.messages.body, mediaKind: schema.messages.mediaKind, createdAt: schema.messages.createdAt })
@@ -1371,6 +1420,7 @@ body: r.body,
 mentions: parseMentions(r.mentions),
 taskId: r.taskId,
 media,
+batchKey: r.batchKey ?? null,
 replyTo,
 createdAt: new Date(displayTimeOf(r)).toISOString(),
 });
@@ -3055,7 +3105,7 @@ return { url: await ctx.blobs.getUrl(row.mediaBlobKey)};
 
 sendMessage: defineAction({
 description:
-"Posts a CEO message to the group chat (image attachments may carry a compressed WebP thumbnail the chat bubbles render instead of the original, task 162; optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message — so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} — the composer's picker selections merged server-side with an '@所有人'/'@名称' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) — the agent it is about to spawn is that number's 总经理特助 — synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @所有人/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action — the message is already stored. The app itself never replies, assigns, or speaks for anyone. Rework (task 100): quoting a task card — replyToTaskId (the card's 返工 button; the server resolves the task's card message as the quote target) or quoting the card message itself via replyToId — marks the send as a rework continuation of that task: the task is flipped back to 进行中 at send time (from 待验收/已完成/已阻塞； countdown cleared, card bumped to the newest stream position), and the context package gains a 返工续办 section carrying the task's full handling record (task detail, dispatch context, linked messages, stage events, prompt-archive excerpts) with instructions to continue under the task's ORIGINAL assistant number and never create a new card. Task 103: when the mentions include the GM member himself (@Muse, @所有人 included), the server ALSO wakes the GM directly, bypassing the assistant for the GM's part — it writes a pending escalations row whose detail carries the message text and states the CEO @'d Muse asking the GM himself to reply/handle it (the external watcher relays pending rows to the GM), lights the GM's OWN typing signal (assistantNo null, inserted before the generic signal so it wins the unique member+trigger slot), and records an escalated stage event so the stage bar honestly shows the GM has been notified. When the GM is the ONLY mentioned member, no on-duty assistant is spawned at all; when other members are mentioned too, the assistant still spawns for their part and its package gains a section saying the GM's part is already handled directly — it must not escalate for the GM, answer for him, or relay to him.",
+"Posts a CEO message to the group chat (image attachments may carry a compressed WebP thumbnail the chat bubbles render instead of the original, task 162; optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message — so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} — the composer's picker selections merged server-side with an '@所有人'/'@名称' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) — the agent it is about to spawn is that number's 总经理特助 — synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @所有人/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action — the message is already stored. The app itself never replies, assigns, or speaks for anyone. Rework (task 100): quoting a task card — replyToTaskId (the card's 返工 button; the server resolves the task's card message as the quote target) or quoting the card message itself via replyToId — marks the send as a rework continuation of that task: the task is flipped back to 进行中 at send time (from 待验收/已完成/已阻塞； countdown cleared, card bumped to the newest stream position), and the context package gains a 返工续办 section carrying the task's full handling record (task detail, dispatch context, linked messages, stage events, prompt-archive excerpts) with instructions to continue under the task's ORIGINAL assistant number and never create a new card. Task 103: when the mentions include the GM member himself (@Muse, @所有人 included), the server ALSO wakes the GM directly, bypassing the assistant for the GM's part — it writes a pending escalations row whose detail carries the message text and states the CEO @'d Muse asking the GM himself to reply/handle it (the external watcher relays pending rows to the GM), lights the GM's OWN typing signal (assistantNo null, inserted before the generic signal so it wins the unique member+trigger slot), and records an escalated stage event so the stage bar honestly shows the GM has been notified. When the GM is the ONLY mentioned member, no on-duty assistant is spawned at all; when other members are mentioned too, the assistant still spawns for their part and its package gains a section saying the GM's part is already handled directly — it must not escalate for the GM, answer for him, or relay to him. Batched sends (2026-12-14): the host caps one action request at ~12 MiB, so a send whose attachments exceed one request travels as several sequential calls sharing batch.key — every row stores it in messages.batch_key. A non-final call (batch.final=false) ONLY stores its attachment rows (no typing, no spawn, no escalation, no rework flip) and returns just those rows' ids; the final call stores its own rows, then dispatches exactly once for the whole batch: its response messageIds covers every batch row in creation order (attachments in send order, the text row last), the dispatch anchor/media note span all batch rows, and the quote — passed on the first call — stays on the batch's first row (a later call's replyToId/replyToTaskId still resolves rework/context but never re-attaches the quote).",
 request: z.object({
 body: z.string().trim().max(2000),
 replyToId: z.number().int().positive().optional(),
@@ -3063,21 +3113,58 @@ replyToId: z.number().int().positive().optional(),
 // quoting via the card's 返工 button. The server resolves the
 // task's card message and uses it as the quote target.
 replyToTaskId: z.number().int().positive().optional(),
-attachments: z.array(fileArg).max(9).optional(),
+attachments: z.array(fileArg).max(30).optional(),
 mentions: mentionsArg.optional(),
+// Batched send (2026-12-14): see the description. The composer
+// splits an oversized send into sequential calls under the host's
+// per-request ceiling; all calls share `key`, only the last one
+// passes final=true and carries the body/mentions.
+batch: z
+.object({
+key: z.string().trim().min(1).max(64),
+final: z.boolean(),
+})
+.optional(),
 }),
 response: sendMessageResponse,
 handler: async (ctx, args): Promise<z.infer<typeof sendMessageResponse>> => {
 const db = ctx.db<typeof schema>();
 const files = args.attachments?? [];
-if (!args.body && files.length === 0) throw new Error("消息内容不能为空");
-// Host hard limit: one action request body ≤12 MiB, attachments are
-// base64-in-JSON (+33%), so a send's attachments total ≤8 MiB binary
-// (≈11.2M base64 chars). Enforced here too so no caller can撞 the
-// generic English host error; the client checks before sending.
+const batchKey = args.batch?.key ?? null;
+// Rows an earlier call of this same batched send already stored
+// (2026-12-14): they decide whether the quote still needs to ride
+// this call's first row (it must not — it already rides the batch's
+// first row) and whether a body-less, file-less final call is a
+// legitimate batch tail rather than an empty message.
+const batchRowsBefore = batchKey
+? await db
+.select({ id: schema.messages.id })
+.from(schema.messages)
+.where(eq(schema.messages.batchKey, batchKey))
+.orderBy(asc(schema.messages.id))
+: [];
+if (!args.body && files.length === 0 && batchRowsBefore.length === 0)
+throw new Error("消息内容不能为空");
+if (args.batch && !args.batch.final && files.length === 0)
+throw new Error("分批发送的中间批必须带附件");
+// Host hard limit: one action request body ≤12 MiB (the space
+// runtime's per-request ceiling — the host's own "exceeds 12 MiB"
+// error is what the old client copy mapped from). Attachments are
+// base64-in-JSON (+33%), so ONE REQUEST's attachments total
+// ≤11.2M base64 chars (≈8.4 MiB binary), leaving room for the JSON
+// envelope. This is a per-REQUEST cap only: since 2026-12-14 a
+// send's TOTAL is unbounded across requests — the composer splits
+// an oversized batch into sequential calls under this ceiling
+// (batch arg), so this check fires only for a caller that ignored
+// the split. The sum counts each attachment's thumbnail payload
+// too — the same wire accounting the client charges
+// (PendingFile.wireBytes). Images reach here re-encoded by the
+// client at their original dimensions, quality 0.92, HDR gain map
+// dropped (sendImage.ts), so an iPhone original's ~4.1 MiB arrives
+// at ≈3.7 MiB.
 const attachBase64Total = files.reduce((n, f) => n + f.dataBase64.length + (f.thumbnail?.dataBase64.length ?? 0), 0);
 if (attachBase64Total > 11_200_000) {
-throw new Error("附件太大了：单次发送所有附件合计不能超过 8MB，请压缩或拆分后再发；文字可以先单独发送。");
+throw new Error("附件太大了：单次上传的所有附件合计超过上限，请减少单批附件后重试；文字可以先单独发送。");
 }
 const ceo = (
 await db.select().from(schema.members).where(eq(schema.members.role, "ceo")).limit(1)
@@ -3120,6 +3207,12 @@ if (quoted?.taskId != null) reworkTaskId = quoted.taskId;
 // its confirmed row and keep the row's stable identity across the
 // swap — no remount, no replayed entrance. The quote link rides the
 // batch's first row, whichever kind it is.
+// Batched sends (2026-12-14): every row stores the batch key. The
+// quote rides only the BATCH's first row — when an earlier call of
+// this batch already stored rows, this call's rows take no quote
+// (rowReplyToId), although replyToId/replyToTaskId still resolve
+// the rework flip and the context package below.
+const rowReplyToId = batchRowsBefore.length > 0 ? null : replyToId;
 const messageIds: number[] = [];
 let firstRow = true;
 let firstMentions: z.infer<typeof mentionsOut> = { all: false, ids: [] };
@@ -3135,7 +3228,8 @@ const inserted = await db
 senderId: ceo.id,
 kind: "chat",
 body: "",
-replyToId: firstRow ? replyToId : null,
+replyToId: firstRow ? rowReplyToId : null,
+batchKey,
 mediaKind: media.kind,
 mediaBlobKey: media.blobKey,
 mediaThumbBlobKey: media.thumbBlobKey,
@@ -3157,7 +3251,8 @@ senderId: ceo.id,
 kind: "chat",
 body: args.body,
 mentions: JSON.stringify(mentions),
-replyToId: firstRow ? replyToId : null,
+replyToId: firstRow ? rowReplyToId : null,
+batchKey,
 })
 .returning({ id: schema.messages.id });
 const rowId = inserted[0]?.id;
@@ -3166,6 +3261,33 @@ messageIds.push(rowId);
 anchorId = rowId;
 }
 firstRow = false;
+}
+// Non-final batch call: storage is the whole job. No typing, no
+// assistant spawn, no GM wake, no rework flip — the final call
+// dispatches once for the entire batch.
+if (args.batch && !args.batch.final) {
+return { ok: true as const, messageIds };
+}
+if (batchKey) {
+// Final batch call: widen messageIds to the WHOLE batch in
+// creation order — earlier chunks' attachment ids first (they are
+// already ascending), then this call's attachment ids, with the
+// text row (when this call carried the body) moved to the end, so
+// the response matches the composer's optimistic order exactly
+// (attachments in send order, text last). The dispatch below then
+// anchors and notes media across all batch rows unchanged: its
+// firstId lookup reads messageIds[0] (the batch's first row) and
+// its media note gathers every row in the list.
+const ownTextId = args.body ? (messageIds[messageIds.length - 1] ?? null) : null;
+const ownMediaIds = args.body ? messageIds.slice(0, -1) : messageIds;
+const widened = [
+...batchRowsBefore.map((r) => r.id),
+...ownMediaIds,
+...(ownTextId != null ? [ownTextId] : []),
+];
+messageIds.length = 0;
+messageIds.push(...widened);
+if (anchorId == null) anchorId = messageIds[0] ?? null;
 }
 if (anchorId == null) anchorId = messageIds[0] ?? null;
 // No invalidation anywhere (0.2.1213-19): no action in this module
