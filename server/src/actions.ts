@@ -2026,6 +2026,10 @@ function platformRouteLine(m: MemberRouteRow, ceoTitle: string, gmId: number): s
  * itself runs inside each member's relay subprocess: relay, wait
  * the configured delay while polling the switch, fetch only the
  * messages newer than the last fetch cursor, relay those, repeat.
+ * An empty fetch (newMessageCount=0) relays nothing at all — no
+ * platform send, no typing signal, no prompt archive — the loop
+ * just waits another delay cycle and fetches again (CEO
+ * 2026-12-14: 没有新消息就不要中转).
  * Stopping is cooperative but only ever blocks the NEXT round:
  * the switch is an archived setting, and turning it off in
  * settings (saved) flips enabled/sessionId server-side — the
@@ -2050,10 +2054,10 @@ function infiniteChatSection(
     `【无限续聊已开启】${ceoTitle} 已在设置里打开「无限续聊」（sessionId=${state.sessionId}，续聊延迟=${state.delaySecs} 秒）。本节只适用于对话型消息（无 @ 聊天、@ 指定成员、@所有人聊天）；任务型照常建卡执行、不循环，任务的进度/成果也不续聊。与上文执行规则冲突时以本节为准（尤其是收尾时机）。这一节是内部安排，绝不复述或提及到群里，群里只自然聊天。`,
     `- 第一轮照常：无 @ 就并行送达每一位可文字聊天的成员，@ 谁就送谁（@所有人同无 @）。每个成员一个子进程并行中转，你派子进程时必须把本节循环协议完整写进每个子进程的任务书（sessionId、延迟秒数、下面每一条），子进程只负责自己那位成员的整个循环，你不要串行逐个操作平台。无文字聊天能力的成员不参与循环（特别约定照旧）。Bilibili 托管成员不参加续聊循环：无 @、@所有人时第一轮也不派发给他、不点亮他的 typing；只有第一轮真正 @ 他本人、或明确派给他哔哩哔哩账号相关任务且内容与账号/平台相关时，才由当班特助以他本人身份处理第一轮，第一轮结束即退出，后续续轮一律不再派发、不再点亮 typing。总经理本人参与的那部分（无 @ 时你 escalateToGm 通知他、或他被 @ 时服务端直达）也要在通知里写明本节协议，请总经理本人按同样节奏续聊。`,
     `- 游标：子进程第一轮用 getRelayPackage({memberId}) 取包，记下返回的 lastMessageId 作为游标（本次抓取覆盖到的最后一条消息 id）。之后每一轮都用 getRelayPackage({memberId, sinceMessageId: 游标}) 只抓游标之后新增的消息（不再抓最近若干条），抓完立刻把游标更新为这次返回的 lastMessageId。增量包的 context 首行已写明「这是上一次抓取的最后一条之后新增的信息」，把 context＋employeeCard＋commands 连同一句续聊说明（群里又有了新消息，请接着聊；没有新内容可接、或话题已经聊完，就只回【不回复】结束，不要为续聊硬聊、不要重复自己刚说过的话）一起发进成员平台，每一轮发出后都 recordDispatchPrompt 存档原文。`,
-    `- 节奏：成员回复成功发进群后，子进程先等续聊延迟（当前 ${state.delaySecs} 秒；每轮开始等待前先用 getInfiniteChatState 读最新 delaySecs，${ceoTitle} 中途改了延迟就按新值等），等待期间每不超过 5 秒调用一次 getInfiniteChatState 检查开关；延迟到时再检查一次，然后才抓增量、发平台。增量为空（newMessageCount=0）时不要把空包发给成员，继续等一个延迟周期再抓，直到有新增或被停止。新增里若只有该成员自己刚发的回复、没有别人的新话，仍按上面送达并带上「没有新内容可接就回【不回复】」的说明，由成员自己决定结束。`,
+    `- 节奏：成员回复成功发进群后，子进程先等续聊延迟（当前 ${state.delaySecs} 秒；每轮开始等待前先用 getInfiniteChatState 读最新 delaySecs，${ceoTitle} 中途改了延迟就按新值等），等待期间每不超过 5 秒调用一次 getInfiniteChatState 检查开关；延迟到时再检查一次，然后才抓增量、发平台。增量为空（newMessageCount=0）时这一轮直接跳过（${ceoTitle} 2026-12-14 定）：不把空包发给成员、不启动成员平台、不为该成员发 typingSignal、不 recordDispatchPrompt 存档、不往群里发任何消息，继续等一个延迟周期再抓，直到某次间隔触发时真有新增才中转，或被停止。新增里若只有该成员自己刚发的回复、没有别人的新话，仍按上面送达并带上「没有新内容可接就回【不回复】」的说明，由成员自己决定结束。`,
     `- 停止（最重要）：${ceoTitle} 在设置里关掉开关并点保存，就会让 getInfiniteChatState 返回 enabled=false 或 sessionId 不再等于 ${state.sessionId}，服务端同时在群里发一条系统提示「无限续聊已关闭」（你不要重复发这句、也不要发任何解释或占位消息）。停止只拦下一轮、不拦已生成的回复：任何一轮已经从成员平台拿到的回复，照常 memberpost 进群、不做进群前停止检查（普通聊天关掉开关也不会丢回复，同理）；但停止后绝不再开启新一轮——必须检查的时点：等待期间（每 ≤5 秒）、抓增量/发平台之前。在等待/发平台前发现已停止，立刻静默结束该成员的循环：不再抓增量、不再发平台。已经发进群的回复不撤回。`,
     `- 终止：成员回【不回复】（或以【不回复】开头）→ 该成员循环立即静默结束，不再续转；成员平台阻塞/登录失效/拒绝 → 如实发一次阻塞说明后该成员结束，不再重试循环；其他成员不受影响、继续各自的循环。增量里出现 ${ceoTitle} 在本条消息（id=${triggerMessageId}）之后发的新消息 → 本轮循环到此结束、不再把这条新消息续转给成员（新消息由它自己派生的特助按新一轮处理，避免同一句话被重复中转、成员重复回复）。`,
-    `- typing 与阶段：每一轮启动成员平台前为该成员发一次 typingSignal（triggerAt=当前时间，并带 messageId=${triggerMessageId}，让处理收尾时能一并熄灭该成员的 typing；Bilibili 除外——续轮不启动他、不为他发 typingSignal）。你本人的 reportStage：dispatching 时 detail 注明无限续聊进行中、正在等待谁回复；收到首个成员回复且循环还在继续时补报一次 replied；不要在第一轮回复后就报 done——等全部成员循环都结束（不回复/阻塞/被停止/被新消息取代）才报 done，detail 注明续聊已结束及原因。`,
+    `- typing 与阶段：只有增量非空、真要启动成员平台的那一轮，才在启动前为该成员发一次 typingSignal（triggerAt=当前时间，并带 messageId=${triggerMessageId}，让处理收尾时能一并熄灭该成员的 typing；Bilibili 除外——续轮不启动他、不为他发 typingSignal）；增量为空跳过的轮次不发 typingSignal。你本人的 reportStage：dispatching 时 detail 注明无限续聊进行中、正在等待谁回复；收到首个成员回复且循环还在继续时补报一次 replied；不要在第一轮回复后就报 done——等全部成员循环都结束（不回复/阻塞/被停止/被新消息取代）才报 done，detail 注明续聊已结束及原因。`,
   ];
 }
 
@@ -3386,7 +3390,7 @@ if (firstId != null && dispatchId != null) {
       }));
       const infiniteNote = infiniteChat.enabled
         ? "\n" + infiniteChatSection(infiniteChat, `${ceo.name}总`, dispatchId).join("\n") +
-          "\n总经理本人执行时把上节的「成员/子进程」读作你自己：第一轮回复后按延迟等待、查 getInfiniteChatState、用 getRelayPackage({memberId: 你的 id, sinceMessageId: 游标}) 抓新增再回复，循环到你决定不回复、被停止或 CEO 发新消息为止；任务型消息不循环。"
+          "\n总经理本人执行时把上节的「成员/子进程」读作你自己：第一轮回复后按延迟等待、查 getInfiniteChatState、用 getRelayPackage({memberId: 你的 id, sinceMessageId: 游标}) 抓新增再回复；增量为空（newMessageCount=0）时这一轮直接跳过、不回复、不发 typing，继续等一个延迟周期再抓，直到真有新增才回复，循环到你决定不回复、被停止或 CEO 发新消息为止；任务型消息不循环。"
         : "";
       const detail =
         "CEO 在群里 @Muse（总经理本人），请总经理本人回复/处理这条消息，不要经特助中转。" +

@@ -22,7 +22,13 @@ Muse控制台的数据模型（SQLite，迁移在 `drizzle/`）。
   上限按原图 9.1MB 触发）——现 WebP 不可用时改走 JPEG 质量 0.80、同
   规格缩放（先白底压平），压缩在 iPhone 路径真正生效，待发缩略图与
   上限检测都用压缩后的文件。底部毛玻璃 toast 圆角固定 18px（单行
-  总高 36px 的半高）：单行呈胶囊、多行呈同圆角的圆角矩形。
+  总高 36px 的半高）：单行呈胶囊、多行呈同圆角的圆角矩形。文本类
+  文件预览（2026-12-14 修复）：blob 响应不带 charset，旧实现把
+  原始地址直塞 iframe 由浏览器猜编码（中文环境猜成 GBK，UTF-8 的
+  .md 打开即乱码）——现文本类（text/*、json 及 txt/md/csv/log 等
+  扩展名）在客户端取回字节后显式解码渲染：UTF-8 BOM 优先，其次
+  严格 UTF-8（fatal），解不通回退 GB18030；打开时现解码，故历史
+  旧文件同样正常、无需重传；PDF 仍走 iframe。
 - `tasks`：任务卡。承接成员、标题、详情、进度、五态状态
   （queued/working/reviewing/blocked/done，另 cancelled）、派发上下文
   （context/employeeCard/commands/gmMessage）、`assistant_no`（同任务同特助）、

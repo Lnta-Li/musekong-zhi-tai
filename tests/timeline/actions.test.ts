@@ -592,6 +592,11 @@ test("infinite chat archived switch, incremental relay fetch and delay setting (
     expect(prompts.at(-1)).toContain("sessionId=1");
     expect(prompts.at(-1)).toContain("续聊延迟=45 秒");
     expect(prompts.at(-1)).toContain("sinceMessageId");
+    // Empty round (CEO 2026-12-14): no new messages → relay
+    // nothing, no typing, wait another cycle.
+    expect(prompts.at(-1)).toContain("增量为空（newMessageCount=0）时这一轮直接跳过");
+    expect(prompts.at(-1)).toContain("不为该成员发 typingSignal");
+    expect(prompts.at(-1)).toContain("增量为空跳过的轮次不发 typingSignal");
 
     // Stop: session bumps so loops from session 1 see the change,
     // the 「无限续聊已关闭」 system notice lands in the group, and

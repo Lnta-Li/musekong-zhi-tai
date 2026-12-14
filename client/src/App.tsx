@@ -79,7 +79,7 @@ import { createDraft, DraftFields } from "./timeline/draft";
 import { TimelineViewport, snapTimelineToBottom, trackTimelineHeight } from "./timeline/viewport";
 import { clipboardFiles } from "./clipboardFiles";
 import { prepareMemberImage } from "./memberImage";
-import { resolveCachedImage, useCachedImageSrc } from "./imageCache";
+import { useCachedImageSrc } from "./imageCache";
 import { makeChatThumbnail } from "./chatThumbnail";
 import { prepareImageForSend } from "./sendImage";
 import { APP_VERSION } from "../../server/src/version";
@@ -1982,48 +1982,14 @@ function captureAddMemberExpandOrigin(
   return captureExpandOrigin(disc);
 }
 
-// Task 174 (CEO, 2026-12-13): task-card and member-profile popups
-// used to open first and load after — the task detail/dispatch text
-// is fetched on demand (compact state omits it) and the profile's
-// cover/avatar bytes resolve through the image cache, so the panel
-// animated in at one size and then grew when the missing content
-// landed. Clicking now loads everything the popup will show BEFORE
-// it opens, so the entrance animation already runs at the final
-// size. The wait is capped: a hung fetch must not swallow the
-// click — past the cap the popup opens anyway and shows its usual
-// loading/error state, exactly as before.
-const POPUP_PRELOAD_TIMEOUT_MS = 5_000;
-
-function settleWithin(promise: Promise<unknown>): Promise<void> {
-  return Promise.race([
-    promise.then(
-      () => undefined,
-      () => undefined,
-    ),
-    new Promise<void>((resolve) =>
-      window.setTimeout(resolve, POPUP_PRELOAD_TIMEOUT_MS),
-    ),
-  ]);
-}
-
-// Resolve (memory -> Cache Storage -> network) AND decode one popup
-// image, so its first painted frame is the finished picture rather
-// than a placeholder that swaps in mid-animation.
-async function preloadPopupImage(
-  key: string | null | undefined,
-  url: string | null | undefined,
-): Promise<void> {
-  const src = await resolveCachedImage(key, url);
-  if (!src) return;
-  const img = new Image();
-  img.src = src;
-  try {
-    await img.decode();
-  } catch {
-    // Broken/undecodable image: the popup renders its placeholder,
-    // same as before — never block the open on it.
-  }
-}
+// Task 174 (CEO, 2026-12-13) made task-card and member-profile
+// popups wait for their content (task detail text, cover/avatar
+// imagery, any in-flight state refresh) BEFORE opening, so the
+// entrance animation ran at the final size. Reverted (CEO,
+// 2026-12-14): a click opens the popup immediately again, from the
+// tapped element's position as before, and content that has not
+// loaded yet fills in inside the open popup through the popup's
+// own query / image-cache logic, unchanged.
 
 function expandFrames(
   panel: HTMLElement,
@@ -2351,12 +2317,6 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
   const details = useQuery({
     queryKey: ["taskDetails", task.id, task.updatedAt],
     queryFn: () => api.getTaskDetails({ taskId: task.id }),
-    // Task 174: openTaskDetails prefetches this exact key before the
-    // window mounts; without a stale window the mount would refetch
-    // at once (a second identical request per open). Live updates
-    // still land through useRefreshOnChangeStamp's invalidation
-    // below, which refetches regardless of staleness.
-    staleTime: 60_000,
   });
   // Linked messages / stage events can land while this window is
   // open without moving task.updatedAt (the key above) — ride the
@@ -4716,6 +4676,102 @@ function isPreviewableDoc(m: Media): boolean {
   return /\.(pdf|txt|md|markdown|csv|json|log)$/i.test(m.name);
 }
 
+// Text-family documents (everything previewable except PDF). These
+// never go into the iframe: blob responses carry no charset, so a
+// browser left to open the raw URL guesses the encoding from the
+// viewer's locale — on a Chinese-locale browser it guesses GBK and
+// a UTF-8 .md turns into mojibake (CEO report, 2026-12-14). The
+// preview instead fetches the bytes and decodes them explicitly
+// (TextDocView below): strict UTF-8 first, GB18030 as the fallback
+// for legacy-encoded files. Because decoding happens at open time
+// from the stored bytes, files sent before this fix render
+// correctly too — nothing needs re-uploading.
+function isTextDoc(m: Media): boolean {
+  if (!isPreviewableDoc(m)) return false;
+  const mime = (m.mime || "").toLowerCase();
+  if (mime === "application/pdf" || /\.pdf$/i.test(m.name)) return false;
+  return true;
+}
+
+// In-app text document body: fetch the blob bytes, decode, render
+// as plain text (the same raw view the iframe gave, minus the
+// encoding guess). Decode order: a UTF-8 BOM wins outright; then
+// strict UTF-8 (fatal — any invalid sequence throws); then GB18030
+// for files genuinely written in a legacy Chinese encoding.
+function TextDocView({ url, name }: { url: string; name: string }) {
+  const [state, setState] = useState<
+    | { phase: "loading" }
+    | { phase: "ready"; text: string }
+    | { phase: "error" }
+  >({ phase: "loading" });
+  useEffect(() => {
+    let cancelled = false;
+    setState({ phase: "loading" });
+    (async () => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const buf = await res.arrayBuffer();
+        if (cancelled) return;
+        const bytes = new Uint8Array(buf);
+        let text: string;
+        if (
+          bytes.length >= 3 &&
+          bytes[0] === 0xef &&
+          bytes[1] === 0xbb &&
+          bytes[2] === 0xbf
+        ) {
+          text = new TextDecoder("utf-8").decode(bytes.subarray(3));
+        } else {
+          try {
+            text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          } catch {
+            text = new TextDecoder("gb18030").decode(bytes);
+          }
+        }
+        if (!cancelled) setState({ phase: "ready", text });
+      } catch {
+        if (!cancelled) setState({ phase: "error" });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [url]);
+  if (state.phase === "loading") {
+    return (
+      <div
+        className="flex min-h-0 w-full flex-1 items-center justify-center text-sm"
+        style={{ color: "var(--dim)" }}
+        aria-busy="true"
+      >
+        正在加载…
+      </div>
+    );
+  }
+  if (state.phase === "error") {
+    return (
+      <div className="flex min-h-0 w-full flex-1 items-center justify-center px-6 text-center text-sm" style={{ color: "var(--dim)" }}>
+        文档加载失败，可点上方「打开文件」查看{name ? `「${name}」` : ""}。
+      </div>
+    );
+  }
+  return (
+    <pre
+      className="min-h-0 w-full flex-1 overflow-auto whitespace-pre-wrap break-words px-4 py-3"
+      style={{
+        fontFamily:
+          "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+        fontSize: 13,
+        lineHeight: 1.65,
+        color: "var(--text)",
+      }}
+    >
+      {state.text}
+    </pre>
+  );
+}
+
 const ViewerSlide = memo(function ViewerSlide({
   media,
   active,
@@ -4936,12 +4992,16 @@ const ViewerSlide = memo(function ViewerSlide({
                 打开文件
               </a>
             </p>
-            <iframe
-              title={media.name}
-              src={media.url}
-              className="min-h-0 w-full flex-1"
-              style={{ border: 0, background: "#fff" }}
-            />
+            {isTextDoc(media) ? (
+              <TextDocView url={media.url} name={media.name} />
+            ) : (
+              <iframe
+                title={media.name}
+                src={media.url}
+                className="min-h-0 w-full flex-1"
+                style={{ border: 0, background: "#fff" }}
+              />
+            )}
           </div>
         ) : (
           <div
@@ -9687,20 +9747,23 @@ type SendVars = {
 type AtCandidate = { id: number | null; name: string; member: Member | null };
 
 /**
- * Finds an in-progress @ mention at the cursor: an "@" at the very start
- * of the text or right after whitespace, with no whitespace between it
- * and the cursor. Deleting the "@" (or typing a space) ends the mention,
- * which is what closes the picker — the mature-IM convention.
+ * Finds an in-progress @ mention at the cursor: the nearest "@" behind
+ * the cursor with no whitespace between it and the cursor, at ANY
+ * position in the text (CEO fix, 2026-12-14: the picker used to require
+ * the "@" at the very start of the text or right after whitespace, so
+ * typing "@" mid-sentence — the normal case in Chinese, where no space
+ * precedes it — never opened the picker). Scanning stops at whitespace
+ * or at an earlier "@", so each "@" opens its own token and several
+ * mentions can be typed in one message. Deleting the "@" (or typing a
+ * space) ends the mention, which is what closes the picker — the
+ * mature-IM convention.
  */
 function detectMention(text: string, cursor: number): { start: number; query: string } | null {
   let i = cursor - 1;
   while (i >= 0) {
     const ch = text.charAt(i);
     if (ch === "@") {
-      if (i === 0 || /\s/.test(text.charAt(i - 1))) {
-        return { start: i, query: text.slice(i + 1, cursor) };
-      }
-      return null;
+      return { start: i, query: text.slice(i + 1, cursor) };
     }
     if (/\s/.test(ch)) return null;
     i -= 1;
@@ -10834,110 +10897,30 @@ export function App() {
     },
     [bumpOverlay, rememberExpandOrigin],
   );
-  // Task 174: only the latest click may open its popup — clicking
-  // card A then card B while A is still preloading must not let A
-  // pop up over (or after) B when its load lands.
-  const popupOpenGenRef = useRef(0);
-  // If a state refresh is already in flight, its landing can change
-  // the very text the popup is about to show (profile note, quotas,
-  // task status/meta) and resize the panel mid-entrance — wait for
-  // that one to settle first. Never START a refresh for a click:
-  // the polled snapshot is at most a stamp-interval old, and a full
-  // getState per click would make every popup feel stuck.
-  const awaitInflightState = useCallback(async () => {
-    if (queryClient.getQueryState(["state"])?.fetchStatus !== "fetching") return;
-    // fetchQuery would resolve with the cached snapshot at once
-    // (staleTime Infinity) instead of riding the in-flight fetch,
-    // so watch the cache until that fetch settles.
-    await settleWithin(
-      new Promise<void>((resolve) => {
-        const unsubscribe = queryClient.getQueryCache().subscribe(() => {
-          if (queryClient.getQueryState(["state"])?.fetchStatus !== "fetching") {
-            unsubscribe();
-            resolve();
-          }
-        });
-        if (queryClient.getQueryState(["state"])?.fetchStatus !== "fetching") {
-          unsubscribe();
-          resolve();
-        }
-      }),
-    );
-  }, [queryClient]);
-  // Re-measure the tapped element at open time: the preload wait may
-  // have let the chat scroll or new rows shift the card/avatar, and
-  // growing out of where it sat at click time would start the
-  // animation from empty space. Off-screen/unmounted origins keep
-  // the captured rect (expandFrames then fades in place).
-  const freshOrigin = useCallback(
-    (origin?: ExpandOrigin | null): ExpandOrigin | null => {
-      if (origin?.el?.isConnected) {
-        return captureExpandOrigin(origin.el) ?? origin;
-      }
-      return origin ?? null;
-    },
-    [],
-  );
+  // Card clicks open their popup synchronously (the task-174
+  // preload wait was reverted, CEO 2026-12-14): the panel grows out
+  // of the tapped element's captured position at once, and any
+  // content still loading fills in inside the open popup through
+  // its own query / image-cache logic, as before task 174.
   const showMemberSheet = useCallback(
     (m: Member, origin?: ExpandOrigin | null) => {
-      const gen = ++popupOpenGenRef.current;
-      void (async () => {
-        // Task 174: the profile text already rides the state
-        // snapshot; what used to land after the entrance was the
-        // cover/avatar imagery (and any in-flight state refresh
-        // rewriting the text). Load both first, then open at the
-        // final size with the finished pictures.
-        await settleWithin(
-          Promise.all([
-            awaitInflightState(),
-            preloadPopupImage(m.avatarBlobKey, m.avatarUrl),
-            preloadPopupImage(m.coverBlobKey, m.coverUrl),
-          ]),
-        );
-        if (popupOpenGenRef.current !== gen) return;
-        bumpOverlay("member");
-        rememberExpandOrigin("member", freshOrigin(origin));
-        // Open on the freshest copy of the member (the refresh we
-        // just waited for may have replaced it).
-        const fresh =
-          queryClient
-            .getQueryData<State>(["state"])
-            ?.members.find((member) => member.id === m.id) ?? m;
-        setMemberSheet(fresh);
-      })();
+      bumpOverlay("member");
+      rememberExpandOrigin("member", origin ?? null);
+      setMemberSheet(m);
     },
-    [awaitInflightState, bumpOverlay, freshOrigin, queryClient, rememberExpandOrigin],
+    [bumpOverlay, rememberExpandOrigin],
   );
   // Task 129: opening task details records where the tapped card sat
   // (sidebar recent-task cards pass their rect; chat/board cards pass
   // none and keep their existing paths — clearing any stale origin).
-  // Task 174: the detail + dispatch text is fetched BEFORE the
-  // window opens (same query key TaskDetails reads, so it mounts
-  // with the full text already in hand) — the panel used to grow
-  // in showing 「正在加载…」 and then jump to its real height when
-  // the text arrived. A failed/timed-out preload still opens, with
-  // the window's usual loading/error line.
+  // The detail + dispatch text loads inside the open window through
+  // TaskDetails' own query (「正在加载…」 until it lands).
   const openTaskDetails = useCallback(
     (taskId: number, origin?: ExpandOrigin | null) => {
-      const gen = ++popupOpenGenRef.current;
-      void (async () => {
-        await awaitInflightState();
-        const task = queryClient
-          .getQueryData<State>(["state"])
-          ?.tasks.find((row) => row.id === taskId);
-        await settleWithin(
-          queryClient.prefetchQuery({
-            queryKey: ["taskDetails", taskId, task?.updatedAt],
-            queryFn: () => api.getTaskDetails({ taskId }),
-            staleTime: 60_000,
-          }),
-        );
-        if (popupOpenGenRef.current !== gen) return;
-        rememberExpandOrigin("task", freshOrigin(origin));
-        setDetailTaskId(taskId);
-      })();
+      rememberExpandOrigin("task", origin ?? null);
+      setDetailTaskId(taskId);
     },
-    [awaitInflightState, freshOrigin, queryClient, rememberExpandOrigin],
+    [rememberExpandOrigin],
   );
   const showGmNotice = useCallback(
     (text: string) => {
