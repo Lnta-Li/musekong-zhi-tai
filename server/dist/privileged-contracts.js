@@ -5465,11 +5465,24 @@ var savedProductsAction = savedProductsActionFor();
 
 // server/.generated/privileged.contract.ts
 var privileged = definePrivilegedContracts({
-  readDeliverableFile: {
-    request: object({ path: string2().min(1).max(500) }),
-    response: object({ dataBase64: string2(), sizeBytes: number2() }),
-    capabilities: ["fs.read"],
-    timeoutMs: 60000
+  makeImageThumbnail: {
+    request: object({
+      dataBase64: string2().min(1).max(50000000)
+    }),
+    response: object({
+      thumbnailBase64: string2().nullable()
+    }),
+    timeoutMs: 30000
+  },
+  makeStoredImageThumbnail: {
+    request: object({
+      spaceDir: string2().min(1).max(500),
+      blobKey: string2().min(1).max(500)
+    }),
+    response: object({
+      thumbnailBase64: string2().nullable()
+    }),
+    timeoutMs: 30000
   }
 });
 export {

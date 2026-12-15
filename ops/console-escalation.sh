@@ -55,4 +55,4 @@ if [[ "${HATCH_HOOK_DRY_RUN:-0}" == "1" ]]; then
   silent "dry run: would wake for escalations" "$PAYLOAD"
 fi
 echo "$MAX_ID" > "$WM_FILE"
-wake "Muse控制台助理升级：需要总经理本人处理" "$PAYLOAD"
+wake "Muse控制台子进程升级：需要应用外 Muse 本人处理" "$PAYLOAD"

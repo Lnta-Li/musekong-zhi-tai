@@ -15,14 +15,14 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import { X } from "lucide-react";
 import {
-  clearDiagEvents,
-  getDiagPanelPos,
-  getDiagSnapshot,
-  setDiagEnabled,
-  setDiagPanelPos,
-  diagLongTaskSupported,
-  type DiagPanelPos,
-  type DiagSnapshot,
+clearDiagEvents,
+getDiagPanelPos,
+getDiagSnapshot,
+setDiagEnabled,
+setDiagPanelPos,
+diagLongTaskSupported,
+type DiagPanelPos,
+type DiagSnapshot,
 } from "./diagnostics";
 
 function fmtTime(at: number | null): string {

@@ -18,6 +18,13 @@
 // every open is a performance cost the design must not pay). An
 // image stored without a thumbnail (already-tiny original, encode
 // failure) simply renders its original in the bubble.
+//
+// Server-side guarantee (2026-12-15): the carried-only design had a
+// hole — memberPostMedia deliveries in practice carried NO
+// thumbnail, so large member-delivered images were stored without
+// one permanently. storeFile now generates one host-side whenever
+// an image lands without a usable carried thumbnail, so "stored
+// without" is back to meaning only the tiny/failed cases above.
 
 export const CHAT_THUMB_MAX_SIDE = 640;
 export const CHAT_THUMB_QUALITY = 0.52;

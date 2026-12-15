@@ -237,6 +237,49 @@ body {
   animation: fade-in 0.2s ease-out;
 }
 
+/* Composer file-drop overlay (CEO, 2026-12-15): the veil fades in
+   fast, the dashed frame settles from a whisper of scale, and the
+   upload medallion breathes on a slow ring pulse — enough motion to
+   read as "alive, drop here", never more. */
+@keyframes drop-overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.composer-drop-overlay {
+  animation: drop-overlay-in 0.16s ease-out;
+}
+@keyframes drop-frame-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+.composer-drop-frame {
+  animation: drop-frame-in 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes drop-icon-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 38%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 12px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+.composer-drop-icon {
+  animation: drop-icon-pulse 1.6s ease-out infinite;
+}
+
 /* Overlay exits: backdrops and panels fade out over ~200ms when their
    open state turns off (the App keeps them mounted for the duration via
    its closing set), so every close path — backdrop click, item select,
@@ -667,6 +710,9 @@ body {
   .bubble-in,
   .sheet-up,
   .fade-in,
+  .composer-drop-overlay,
+  .composer-drop-frame,
+  .composer-drop-icon,
   .backdrop-out,
   .sheet-out,
   .menu-out,

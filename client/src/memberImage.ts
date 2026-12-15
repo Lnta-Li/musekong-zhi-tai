@@ -11,8 +11,8 @@
 // convenience, not a trust boundary.
 
 import {
-  MEMBER_IMAGE_SPECS,
-  type MemberImageKind,
+MEMBER_IMAGE_SPECS,
+type MemberImageKind,
 } from "../../server/src/memberImages";
 
 export type { MemberImageKind };

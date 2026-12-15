@@ -1,4 +1,4 @@
-// Default shared avatar for the GM assistants (Muse总经理助理<号>): a
+// Default shared avatar image (legacy seed): a
 // plush creature with a headset holding a clipboard, generated for
 // this console (CEO, 2026-12-10). The bytes are embedded so the
 // seedAssistantAvatar action can store them as an owned blob on

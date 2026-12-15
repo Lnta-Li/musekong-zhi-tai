@@ -106,7 +106,14 @@ def check_and_light(con, watermark):
     import json
 
     for msg_id, created_at, mentions_raw in rows:
-        member_id = 2
+        # Muse typing gate (CEO, 2026-12-15), mirroring sendMessage:
+        # the fallback lights ONLY a single explicit mention (that
+        # member is about to reply). No mention / @所有人 / multiple
+        # mentions light NOTHING here — dispatch handling is a hidden
+        # background service and must never surface as Muse typing;
+        # Muse's typing is lit only when he is about to post his own
+        # reply, which the server-side gate enforces.
+        member_id = None
         try:
             mentions = json.loads(mentions_raw or "{}")
             ids = mentions.get("ids") or []
@@ -114,6 +121,8 @@ def check_and_light(con, watermark):
                 member_id = int(ids[0])
         except Exception:
             pass
+        if member_id is None:
+            continue
         # Atomic check-and-insert: no signal near this message may exist
         # at insert time, so a concurrent action-side insert cannot
         # produce a duplicate either.

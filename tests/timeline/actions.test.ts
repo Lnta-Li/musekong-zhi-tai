@@ -201,7 +201,7 @@ test("context assembly and verbatim prompt archives stay usable with a heavy tem
     const lastTask = taskRows.at(-1)!.id;
     await db.insert(schema.messages).values({ senderId: 3, taskId: lastTask, body: "", kind: "chat" });
     expect(await build()).toContain(
-      `id=${lastTask} 标题=Synthetic task 49 承接人=未指派 状态=进行中(working) 特助内部编号=无 最近进度摘要=detail`,
+      `id=${lastTask} 标题=Synthetic task 49 承接人=未指派 状态=进行中(working) 内部编号=无 最近进度摘要=detail`,
     );
   } finally {
     sqlite.close();
@@ -817,6 +817,42 @@ test("Bilibili quiet rule: stored discipline, employee card, prompt gates and ty
   }
 });
 
+test("relay fidelity rule: migration 0045 appends 中转如实传递 to stored discipline exactly once (2026-12-15)", async () => {
+  const memory = new Database(":memory:");
+  try {
+    const migrations = new URL("../../drizzle/", import.meta.url);
+    for (const name of readdirSync(migrations).filter((file) => file.endsWith(".sql")).sort()) {
+      memory.exec(await Bun.file(new URL(name, migrations)).text());
+    }
+    const db = drizzle(memory, { schema });
+    await db.insert(schema.members).values([
+      { id: 1, role: "ceo", name: "用户" },
+      { id: 2, role: "gm", name: "Muse" },
+    ]);
+    await db.insert(schema.settings).values({ key: "discipline", value: "旧纪律。" });
+    const ctx = {
+      db: () => db,
+      blobs: { getUrl: async () => "http://muse.test/asset" },
+      agent: { spawnTask: async () => ({ ok: true }) },
+    } as unknown as Ctx;
+    // The loop above ran 0045 against an install whose discipline row
+    // did not exist yet; re-apply it now that a stored discipline
+    // exists, exactly what an upgrade of the CEO's live database does.
+    const sql45 = await Bun.file(new URL("../../drizzle/0045_append_relay_verbatim_no_judgment_rule_to_discipline.sql", import.meta.url)).text();
+    memory.exec(sql45);
+    let settings = await Actions.getConsoleSettings.handler(ctx, {});
+    expect(settings.discipline).toContain("中转如实传递（{CEO} 2026-12-15 定）");
+    expect(settings.discipline).toContain("绝不自行主张让成员重新修改、重做或返工");
+    expect(settings.discipline).toContain("无遗漏、无错误、无虚假");
+    // Guarded append: a second application changes nothing.
+    memory.exec(sql45);
+    settings = await Actions.getConsoleSettings.handler(ctx, {});
+    expect(settings.discipline.split("中转如实传递").length - 1).toBe(1);
+  } finally {
+    memory.close();
+  }
+});
+
 test("batched send: chunks store silently, the final call dispatches once for the whole batch (2026-12-14)", async () => {
   const memory = new Database(":memory:");
   try {
@@ -889,7 +925,11 @@ test("batched send: chunks store silently, the final call dispatches once for th
     expect(batchRows.map((m) => m.media?.name ?? m.body)).toEqual([
       "p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg", "这一批照片",
     ]);
-    expect(state.typingSignals.length).toBeGreaterThan(0);
+    // Muse typing gate (CEO, 2026-12-15): the batch text mentions
+    // nobody, so the final dispatch lights NO typing signal at all —
+    // background handling shows only on the stage bar, never as
+    // Muse typing. (Pre-gate this asserted the old GM fallback.)
+    expect(state.typingSignals).toHaveLength(0);
     // A quote passed on the FIRST chunk rides the batch's first row
     // only; the final chunk repeating the quote id stores no second
     // quote.

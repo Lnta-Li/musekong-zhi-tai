@@ -1,6 +1,5 @@
 // Actions for the Muse 控制台 — a turn-based, DingTalk/Feishu-style group
-// chat where the CEO (the user) directs Muse (总经理/GM) and pulled-in AI
-// tools.
+// chat where the CEO (the user) directs Muse and pulled-in AI tools.
 //
 // Honesty contract (CEO's relay discipline): this app NEVER generates
 // speech on anyone's behalf. `sendMessage` only stores the CEO's own
@@ -12,31 +11,33 @@
 // `createTask` / `memberPost` / `updateTaskProgress`.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, count, desc, eq, getTableColumns, gt, inArray, isNotNull, lt, lte, max, ne, or, sql } from "drizzle-orm";
+import { privileged } from "@space/privileged";
+import { and, asc, count, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lt, lte, max, ne, or, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { ASSISTANT_AVATAR_BASE64, ASSISTANT_AVATAR_MIME } from "./assistantAvatar";
 import {
-  imageDimensions,
-  memberImageBlobKey,
-  validateMemberImage,
-  type MemberImageKind,
+imageDimensions,
+memberImageBlobKey,
+validateMemberImage,
+type MemberImageKind,
 } from "./memberImages";
 import {
-  APP_REPO,
-  APP_VERSION,
-  APP_VERSION_FILE,
-  compareAppVersions,
-  extractAppVersion,
-  parseAppVersion,
+APP_REPO,
+APP_VERSION,
+APP_VERSION_FILE,
+compareAppVersions,
+extractAppVersion,
+parseAppVersion,
 } from "./version";
 
-// Optional assistant number accepted by every posting action: the
-// on-duty assistant spawned from a CEO message passes its own number
-// so its posts render under the assistant identity (a 总经理特助 with
-// an English name — see assistantNameOf below) instead of the GM's.
-// memberId still names the member who took the work — assistants pass
-// the GM's id (2) for work they run themselves. Omitting it = the GM
-// himself / a real member.
+// Optional internal handler number accepted by every posting action:
+// the Muse subprocess spawned from a CEO message passes its own
+// number so its posts, stage events, and prompt archives stay linked
+// to one handling. The number is purely internal bookkeeping —
+// everything a subprocess posts renders as Muse himself, since the
+// subprocesses are Muse's own分身. memberId still names the member who took the
+// work — subprocesses pass Muse's member id for work they run as
+// Muse. Omitting it = Muse himself / a real member.
 const assistantNoArg = z.number().int().positive().max(100_000).optional();
 
 // How a member's platform is reached (members.platform_kind): the tag
@@ -125,40 +126,24 @@ const TASK_STATUS_LABEL: Record<string, string> = {
 // status, and member busyness counts only queued/working.
 const OPEN_TASK_STATUSES = ["queued", "working", "reviewing", "blocked"] as const;
 
-// Assistant display names (2026-12-10): an assistant is no longer
-// shown as 「Muse总经理助理<号>」 but as a 总经理特助 carrying an
-// English name drawn from this pool (periodic-table element names and
-// physics / chemistry / astronomy terms). The mapping is deterministic
-// — the same assistantNo always yields the same name, on the server
-// and in the client (client/src/App.tsx carries an identical copy of
-// this pool and formula; keep the two in sync). A stride of 31 over
-// the 72-word pool (coprime) walks every word before repeating, so
-// neighbouring numbers never share a name and no name repeats within
-// any 72 consecutive numbers. The number itself stays purely internal.
-const ASSISTANT_NAME_POOL = [
-  "Helium", "Photon", "Lithium", "Nebula", "Carbon", "Quasar",
-  "Neon", "Entropy", "Silicon", "Aurora", "Sulfur", "Neutron",
-  "Argon", "Proton", "Titanium", "Electron", "Vanadium", "Pulsar",
-  "Chromium", "Quantum", "Cobalt", "Plasma", "Nickel", "Corona",
-  "Copper", "Eclipse", "Zinc", "Comet", "Krypton", "Meteor",
-  "Zirconium", "Orbit", "Silver", "Zenith", "Indium", "Solstice",
-  "Xenon", "Equinox", "Osmium", "Galaxy", "Iridium", "Cosmos",
-  "Platinum", "Asteroid", "Tungsten", "Supernova", "Radon", "Horizon",
-  "Boron", "Meridian", "Aluminum", "Parallax", "Phosphorus", "Spectrum",
-  "Prism", "Vortex", "Flux", "Quanta", "Isotope", "Catalyst",
-  "Molecule", "Crystal", "Magnet", "Kelvin", "Hertz", "Pascal",
-  "Joule", "Ampere", "Vector", "Ion", "Mercury", "Nova",
-];
-
-function assistantNameOf(no: number): string {
-  const idx = (((no - 1) * 31) % ASSISTANT_NAME_POOL.length + ASSISTANT_NAME_POOL.length) %
-    ASSISTANT_NAME_POOL.length;
-  return ASSISTANT_NAME_POOL[idx] ?? "Helium";
-}
+// Handler numbers (assistantNo): Muse's subprocesses are Muse's
+//分身 and everything they post renders as Muse himself. The number
+// is only an internal linkage key
+// on messages / tasks / typing signals / stage events / prompt
+// archives — it is never displayed anywhere.
 
 type Db = ReturnType<Ctx["db"]>;
 
 const okResponse = z.object({ ok: z.literal(true)});
+
+// backfillMissingThumbnails report (2026-12-15): hoisted + annotated
+// so the literal `ok: true` survives response validation.
+const backfillThumbnailsResponse = z.object({
+ok: z.literal(true),
+processed: z.number(),
+generated: z.number(),
+remaining: z.number(),
+});
 
 const spawnTriageTestResponse = z.object({
 ok: z.boolean(),
@@ -226,11 +211,14 @@ url: z.string(),
 blobKey: z.string().optional(),
 // Compressed WebP thumbnail (task 162): chat bubbles render thumbUrl
 // (cached under thumbBlobKey); url/blobKey remain the ORIGINAL, which
-// only the preview / download / copy paths load. Absent only when
-// the send carried no thumbnail (already-tiny original / encode
-// failure): there is no backfill in the app (CEO 2026-12-13 —
-// history was backfilled once outside the program; opening the
-// chat only reads stored thumbnails, never scans/compresses).
+// only the preview / download / copy paths load. Since 2026-12-15
+// the server guarantees one at store time (a carried thumbnail, or
+// host-side generation when none was carried — member deliveries
+// used to land without one), so absence now means only an
+// already-tiny original or a generation failure. Opening the chat
+// still only reads stored thumbnails, never scans/compresses (CEO
+// 2026-12-13, performance); pre-guarantee rows were repaired once
+// by backfillMissingThumbnails, not by any on-open pass.
 thumbUrl: z.string().optional(),
 thumbBlobKey: z.string().optional(),
 });
@@ -294,7 +282,7 @@ description: "在群里自由发言，内容以本人身份完整呈现",
 token: "\u3010提问\u3011",
 name: "提问",
 kind: "question",
-description: "向 CEO 或总经理提问，等待答复后再继续；可引用具体消息提问",
+description: "向 CEO 或 Muse 提问，等待答复后再继续；可引用具体消息提问",
 },
 {
 token: "\u3010@成员名\u3011",
@@ -318,13 +306,13 @@ description: "交付工作成果：需 {CEO} 验收的交付先转「待验收�
 token: "\u3010阻塞\u3011",
 name: "阻塞说明",
 kind: "blocked",
-description: "说明卡点与所需协助，关联任务随即转「已阻塞」，总经理负责协调处理",
+description: "说明卡点与所需协助，关联任务随即转「已阻塞」",
 },
 {
 token: "【不回复】",
 name: "不回复",
 kind: "noreply",
-description: "不必回复每条消息：决定不回复某条消息时，只回【不回复】即可，不要附带其他内容；中转子进程看到【不回复】（或以【不回复】开头的回复）时，不把任何内容发进群里，静默结束该成员的这次中转",
+description: "不必回复每条消息：决定不回复某条消息时，只回【不回复】即可，不要附带其他内容；中转服务看到【不回复】（或以【不回复】开头的回复）时，不把任何内容发进群里，静默结束该成员的这次中转",
 },
 ];
 
@@ -338,7 +326,7 @@ description: "不必回复每条消息：决定不回复某条消息时，只回
 const COMMAND_GENERAL_RULES = [
 "【口令通用规则】",
 "口令剔除：所有口令在中转进群时一律剔除，只呈现口令后面的正文，口令本身不显示。例如成员输出「【回复】好的」，群里只显示「好的」。【发言】【回复】【提问】【进度】【成果】【阻塞】【@成员名】等口令一律如此；正文中的 @提及保留为提及数据，正文按规则呈现。",
-"不回复：群成员不一定非要回复每条消息；决定不回复某条消息时，只回【不回复】即可。中转子进程看到成员回复为【不回复】（或以【不回复】开头）时，不把任何内容发进群里，静默结束该成员的中转。",
+"不回复：群成员不一定非要回复每条消息；决定不回复某条消息时，只回【不回复】即可。中转服务看到成员回复为【不回复】（或以【不回复】开头）时，不把任何内容发进群里，静默结束该成员的中转。",
 ].join("\n");
 
 function renderCommandsText(
@@ -353,15 +341,20 @@ COMMAND_GENERAL_RULES,
 }
 
 const DEFAULT_DISCIPLINE = [
-"本群是回合制工作群，不是即时聊天：成员的工作与发言以状态更新的形式陆续出现；CEO 与总经理之间可以即时对话。",
-"总经理每次派单，会把群聊上下文、该成员的员工卡与口令集打包，随具体发言一起发往成员所在平台。群里总经理的发言就是发往平台的原文，与平台上的对话内容完全一致，仅隐去上下文、员工卡等系统级提示。",
-"成员用口令回复的内容以成员身份完整呈现，不总结、不摘要、不修饰。成员也可以用口令向 CEO 或总经理提问，或 @ 相关群成员；成员之间可以互相 @、自由对话。",
-"成员确认归属（{CEO} 2026-12-12 定）：建任务卡时的文字说明（announcement）以承接人本人口吻书写、由服务端以承接人身份发出（不带特助编号）；特助绝不以自己身份发任务说明/确认文字。成员后续的进度、成果、阻塞仍由成员本人经平台中转原文呈现。",
-"群内发言不提内部规则（{CEO} 2026-12-13 定）：一切群里可见的文字（聊天、任务确认、进度、成果、阻塞，总经理、特助、成员都一样）只回应事情本身，绝不提内部运行规则与幕后安排——不说中转、派生、同步、轮次、分诊、派发流程、服务端唤醒/直达，也不解释自己为什么这样回复、消息经谁处理。内部通知与提示词里的安排只供执行，绝不复述进群；确认收到就自然说「我在，收到」。唯一例外：{CEO} 明确问的就是内部规则本身时，才就问题本身作答。",
-"引用规则：右键任意一条发言可「引用」该条消息进行回复，引用会带上原消息的发送人与内容摘要，方便对方定位上下文；点击被引用的摘要可跳转回原消息。成员回复具体问题时同样可以引用原消息。引用内容随消息一起进入特助上下文、成员中转包与总经理唤醒记录；带引用的消息以被引内容为首要上下文判断，被引为任务指令/汇报时按任务追问处理，不当普通聊天群发。",
-"成员类型有两种：①AI 工具成员——背后是外部 AI 平台/工具，发言经中转送达平台、真实回复原文呈现；②本人账号平台托管成员（Bilibili）——背后是 {CEO} 自己的哔哩哔哩账号，其思考与发言由 Muse 内置模型实现，发言只代表该托管账号在群里的回应，不代表哔哩哔哩平台。负责的子进程以该成员身份，用云浏览器里已登录的账号操作网页（浏览、查看、管理 {CEO} 发布的内容，网页端能做的账号相关操作都可以执行）。他平时保持安静，只处理哔哩哔哩账号/平台相关内容：只有真正 @ 他本人（点头像选出的 @Bilibili；正文提到「哔哩哔哩」等名称不算 @），或明确派给他哔哩哔哩账号相关任务时，才回复或执行；无 @ 群发、@所有人、无限续聊续轮都不派发给他、不点亮他的 typing，与哔哩哔哩账号/平台无关的话题不参与。符合参与条件时，从 {CEO} 的视角他不需要外部中转，确认、聊天、进度、成果、阻塞等一切群里可见回复都必须由该成员本人发出（其头像与名字），绝不以总经理特助身份代答或发协调帖；typing 只在确定分发给他后显示他自己的头像。发布、删除、修改已发布内容等不可逆操作，先向 {CEO} 确认再动手；登录失效如实说明，不编造账号数据或页面内容。此类成员可用 addmember 创建，platform_kind 选 bilibili-web，platform_url 填平台首页。",
+"本群是回合制工作群，不是即时聊天：成员的工作与发言以状态更新的形式陆续出现；CEO 与 Muse 之间可以即时对话。",
+"每次派单，群内后台服务会把群聊上下文、该成员的员工卡与口令集打包，随具体发言一起发往成员所在平台。群里派发给成员的发言就是发往平台的原文，与平台上的对话内容完全一致，仅隐去上下文、员工卡等系统级提示。派发与中转是群内后台服务，不归任何成员名下。",
+"成员用口令回复的内容以成员身份完整呈现，不总结、不摘要、不修饰。成员也可以用口令向 CEO 或 Muse 提问，或 @ 相关群成员；成员之间可以互相 @、自由对话。",
+"中转如实传递（{CEO} 2026-12-15 定）：负责中转的 Muse 子进程只是传递者，不是审稿人、质检员或第二作者。收到任何成员平台（Gemini、ChatGPT、DeepSeek、豆包、Fal、MiniMax、Codex CLI 等，一律适用）的回复——聊天、提问、进度、成果、阻塞、随附的图片/文件及其说明——一律不做任何评判：不判断回复对不对、好不好、是否符合要求，不以自己的标准验收、筛选或扣留；不润色、不修饰、不增删、不改写、不概括，直接以该成员身份原文如实发进群里，确保无遗漏、无错误、无虚假（唯一的机械处理是按口令规则剔除回复开头的口令本身，正文一字不动）。绝不自行主张让成员重新修改、重做或返工，绝不自行向成员平台追加任何修改要求、追问或新指令；成员的回复是否合格、要不要改、怎么改，只由 {CEO} 在群里判断并下令，子进程只把 {CEO} 明确说出的要求原样转达给成员。反向同样成立：子进程发往成员平台的内容只转达 {CEO} 的原话与已定任务要求，不夹带自己的判断、意见或额外要求。平台确实无法回复（拒绝、登录失效、额度不足等）时如实发阻塞说明——那是事实传递，不是评判。",
+"多图合并发送（{CEO} 2026-12-15 定）：同一位成员同一次交付有多张图片时，必须合并成一次发送，不要一张图一条消息：逐张调用 memberPostMedia 时每张都带同一个 batchKey、都不带 body，全部图片发完后，说明文字只发一条（放在最后一张的 body 里，或随后单独一条 memberPost）。群里会把这批图片渲染成一行可横向滚动的小缩略图、排在说明文字上方，点开可左右切换查看。绝不图片与文字交替发送（一张图配一段话、再一张图再一段话），那会把图片拆散成一条条独立气泡。单张图片照旧一次发完。",
+"成员专属子进程（{CEO} 2026-12-15 定）：一条消息同时 @ 多位成员时，服务端为每一位被 @ 的成员各派生一个独立子进程专属负责——各自上下文独立、回复独立生成，只以自己负责的那一位成员的身份确认、建卡、回复与中转，绝不代任何其他成员发言、接活或点亮 typing。不同成员的确认与回复必须出自不同子进程、各自结合该成员负责的具体内容独立成文，绝不允许同一个子进程套同一套话术替多位成员批量代写（此前单个值班子进程同时替 Muse、Gemini、ChatGPT 三人写确认、话术雷同甚至逐字相同，正是此条要杜绝的）。服务端按子进程编号绑定其负责成员：带编号的发帖、建卡、媒体交付与 typing 指向其他成员时一律拦截拒绝。只 @ 一位成员或无 @ 的消息仍按原有方式处理。",
+"成员确认归属（{CEO} 2026-12-12 定）：建任务卡时的文字说明（announcement）以承接人本人口吻书写、由服务端以承接人身份发出；任务派发与成员中转由群内后台服务完成，不以任何成员身份发任务说明/确认文字。成员后续的进度、成果、阻塞仍由成员本人经平台中转原文呈现。",
+"群内发言不提内部规则（{CEO} 2026-12-13 定）：一切群里可见的文字（聊天、任务确认、进度、成果、阻塞，Muse、成员都一样）只回应事情本身，绝不提内部运行规则与幕后安排——不说中转、派生、同步、轮次、分诊、派发流程、服务端唤醒/直达，也不解释自己为什么这样回复、消息经谁处理。内部通知与提示词里的安排只供执行，绝不复述进群；确认收到就自然说「我在，收到」。唯一例外：{CEO} 明确问的就是内部规则本身时，才就问题本身作答。",
+"引用规则：右键任意一条发言可「引用」该条消息进行回复，引用会带上原消息的发送人与内容摘要，方便对方定位上下文；点击被引用的摘要可跳转回原消息。成员回复具体问题时同样可以引用原消息。引用内容随消息一起进入处理上下文、成员中转包与应用外 Muse 的唤醒记录；带引用的消息以被引内容为首要上下文判断，被引为任务指令/汇报时按任务追问处理，不当普通聊天群发。",
+"成员类型有两种：①AI 工具成员——背后是外部 AI 平台/工具，发言经中转送达平台、真实回复原文呈现；②本人账号平台托管成员（Bilibili）——背后是 {CEO} 自己的哔哩哔哩账号，其思考与发言由 Muse 内置模型实现，发言只代表该托管账号在群里的回应，不代表哔哩哔哩平台。负责的子进程以该成员身份，用云浏览器里已登录的账号操作网页（浏览、查看、管理 {CEO} 发布的内容，网页端能做的账号相关操作都可以执行）。他平时保持安静，只处理哔哩哔哩账号/平台相关内容：只有真正 @ 他本人（点头像选出的 @Bilibili；正文提到「哔哩哔哩」等名称不算 @），或明确派给他哔哩哔哩账号相关任务时，才回复或执行；无 @ 群发、@所有人、无限续聊续轮都不派发给他、不点亮他的 typing，与哔哩哔哩账号/平台无关的话题不参与。符合参与条件时，从 {CEO} 的视角他不需要外部中转，确认、聊天、进度、成果、阻塞等一切群里可见回复都必须由该成员本人发出（其头像与名字），绝不以 Muse 身份代答或发协调帖；typing 只在确定分发给他后显示他自己的头像。发布、删除、修改已发布内容等不可逆操作，先向 {CEO} 确认再动手；登录失效如实说明，不编造账号数据或页面内容。此类成员可用 addmember 创建，platform_kind 选 bilibili-web，platform_url 填平台首页。",
 "浏览器规则：所有成员的平台操作默认使用云浏览器（Muse 自己的浏览器），不用 {CEO} 本地设备上的浏览器；登录态保存在云浏览器里。仅当 {CEO} 明确指定用本地浏览器、或云浏览器确实无法完成（如必须本人设备验证）时才例外，并如实说明。",
-"同步规则（CEO 已确认）：按任务同步。凡动用群成员（工具/平台）的任务，无论 CEO 在 Muse App 还是在本控制台下令，派发、进度、成果都同步记入本群；纯聊天、问答、咨询不进群。在 Muse App 里下令调用成员时，总经理同样携带员工卡＋口令包派发，流程与在群里下令一致。同步由总经理在执行任务的过程中更新，为随任务更新，非实时镜像。任务状态共五种：准备中、进行中、待验收、已阻塞、已完成（另有已取消）。交付完成、等待 {CEO} 验收的任务转「待验收」，{CEO} 确认通过后才转「已完成」；平台拒绝、登录卡住等无法推进的任务转「已阻塞」并如实汇报，不冒充进行中。上报总经理的任务，在总经理发布汇报后由总经理转待验收或已完成。",
+"同步规则（CEO 已确认）：按任务同步。凡动用群成员（工具/平台）的任务，无论 CEO 在 Muse App 还是在本控制台下令，派发、进度、成果都同步记入本群；纯聊天、问答、咨询不进群。在 Muse App 里下令调用成员时，同样按员工卡＋口令包派发，流程与在群里下令一致。同步在执行任务的过程中更新，为随任务更新，非实时镜像。任务状态共五种：准备中、进行中、待验收、已阻塞、已完成（另有已取消）。交付完成、等待 {CEO} 验收的任务转「待验收」，{CEO} 确认通过后才转「已完成」；平台拒绝、登录卡住等无法推进的任务转「已阻塞」并如实汇报，不冒充进行中。上报应用外 Muse 的任务，在其处理并汇报后转待验收或已完成。",
+"Muse（智能协作部 · 全能工程师）：群成员之一，负责编写代码、生成图片与视频、写作分析、检索调研、规划整理等综合执行工作，与其它成员一样接任务、报进度、交成果。发言、正在输入、任务进度与成果汇报都以 Muse 本人身份呈现。任务派发与成员中转是群内后台服务，不归任何成员名下。群内处理不了的权限事项（构建发布、git 提交与推送等），以 Muse 本人身份如实说明已完成的部分、已留言通知应用外 Muse 尽快执行、群内没有此权限，并给出回 Muse App 聊天界面发送请求立即执行的出路；有权限能做的事（包括删除有权限删除的文件）直接做。",
+"@Muse 处理：群里 @Muse 时，当场以 Muse 身份回复处理，上下文包含最近群消息、纪律全文、Muse 员工卡与共享的记忆/项目文件指针。状态条只显示处理进度；只有碰到权限墙时才留言唤醒应用外 Muse。无 @ 但需要 Muse 参与的聊天同理，以 Muse 身份直接参与。",
 "——成员人格——\n每位成员的人格与特别约定记录在其员工卡的「接入／人格备注」中，派发时随员工卡一并打包：成员以自己的个性与真实情感表达回复，分派、协调时可带自然的人类语气；人格不改变诚信纪律——AI 工具成员的实质回复只能来自其平台的真实返回，原文呈现，绝不编造；Bilibili 托管成员按其特别约定由 Muse 内置模型思考与发言，但账号数据与页面事实不得编造。\n——特别约定（按接入方式）——\n· 走网页端的成员：遇到未登录、登录授权过期、需要手机授权验证时，由成员本人如实回复情况，并给出具体的重新登录/授权方法，不得编造。\n· 没有文字聊天能力的成员（如纯语音合成、纯生成类平台）：被 @ 聊天时以其身份回固定口径，说明只能处理本职任务、无法回答问题；其成果正常发回群里，配文只限成果本身，群里以其身份出现的文字只能是其任务成果的说明。\n· 命令行接入的成员：只承接其能力范围内的复杂工作（或 {CEO} 指定的工作），成果以其身份原文单独发回群里。\n· Bilibili 托管成员：思考与发言由 Muse 内置模型实现，不代表哔哩哔哩平台；平时不发言，只在真正 @ 他本人或明确派给他账号相关任务时处理哔哩哔哩账号/平台相关内容，无 @ 群发、@所有人及无限续聊续轮均不参与；账号数据与页面事实不得编造。",
 ].join("\n\n");
 
@@ -515,6 +508,10 @@ syncAppTasks: z.boolean(),
 // under a chat bubble is shown at all. Default on; off hides the bar
 // entirely (stage events are still recorded server-side).
 showStageBar: z.boolean(),
+// 自动折叠长文本 (CEO, 2026-12-15): whether over-long text bubbles
+// collapse to at most 8 lines with an expand affordance that opens
+// the full text in a preview-style popup. Default on.
+collapseLongText: z.boolean(),
 relayContextCount: z.number(),
 // 自动验收时长 in total hours (task 99): how long a 待验收 task may
 // sit before it is auto-accepted; 0 = auto-acceptance off.
@@ -668,6 +665,7 @@ discipline: string;
 enterToSend: boolean;
 syncAppTasks: boolean;
 showStageBar: boolean;
+collapseLongText: boolean;
 relayContextCount: number;
 autoAcceptHours: number;
 staleCheckSecs: number;
@@ -685,6 +683,10 @@ let syncAppTasks = false;
 // wins; only an install that never saved the setting shows the bar,
 // matching the pre-setting behaviour.
 let showStageBar = true;
+// 「自动折叠长文本」defaults to ON (CEO, 2026-12-15): a stored row
+// always wins; only an install that never saved the setting folds
+// long bubbles, matching the behaviour the setting was added for.
+let collapseLongText = true;
 let relayContextCount = DEFAULT_RELAY_CONTEXT_COUNT;
 let autoAcceptHours = DEFAULT_AUTO_ACCEPT_HOURS;
 let staleCheckSecs = DEFAULT_STALE_CHECK_SECS;
@@ -726,6 +728,7 @@ if (parsed.success) staleCheckSecs = parsed.data;
 if (row.key === "enter_to_send") enterToSend = row.value === "true";
 if (row.key === "sync_app_tasks") syncAppTasks = row.value === "true";
 if (row.key === "show_stage_bar") showStageBar = row.value === "true";
+if (row.key === "collapse_long_text") collapseLongText = row.value === "true";
 if (row.key === INFINITE_CHAT_ENABLED_KEY) infiniteChat.enabled = row.value === "true";
 if (row.key === INFINITE_CHAT_SESSION_KEY) {
 const parsed = Number(row.value);
@@ -741,7 +744,7 @@ Math.max(INFINITE_CHAT_DELAY_MIN_SECS, Math.trunc(parsed)),
 }
 }
 }
-return { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey };
+return { commands, discipline, enterToSend, syncAppTasks, showStageBar, collapseLongText, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey };
 }
 
 /** Upserts one settings row by key. */
@@ -793,7 +796,7 @@ return next;
  * when the members table is completely empty — a fresh database that
  * has only ever run the migrations — seed the two placeholder members
  * every console starts with (the CEO 「我」· 董事会 · CEO and Muse ·
- * 总经办 · 总经理 with the bundled official logo), the default
+ * 智能协作部 · 全能工程师 with the bundled official logo), the default
  * settings, and the shared assistant avatar. A database that already
  * has ANY member row is never touched: existing installs keep their
  * roster, settings, and avatar exactly as they are, and the seed can
@@ -824,10 +827,10 @@ sortOrder: 0,
 {
 role: "gm",
 name: "Muse",
-department: "总经办",
-title: "总经理",
+department: "智能协作部",
+title: "全能工程师",
 capabilities:
-"理解 CEO 指令、拆解任务、按成员能力分派、跟进进度、验收成果并向 CEO 汇报；也可直接写作、分析、检索与规划",
+"能力面最广的执行型成员：编写代码、生成图片与视频、写作分析、检索调研、规划整理都能直接上手；也能调度自己的子进程并行处理多线任务，进度与成果都由本人汇报",
 initials: "M",
 color: "#ff6482",
 avatarKey: "logo-muse",
@@ -945,7 +948,7 @@ return flipped;
  * no_action verdict). When a message's dispatch anchor has NO stage
  * event at all 3 minutes after it was sent, the assistant evidently
  * died silently — the program writes one terminal `no_response` stage
- * event itself, so the message's stage bar surfaces 「特助无响应」
+ * event itself, so the message's stage bar surfaces 「无响应」
  * instead of the message vanishing without a trace. The same verdict
  * deletes every typing signal that message derived, so no
  * 「正在输入中」 indicator goes out with the notice. Runs lazily at
@@ -1008,7 +1011,7 @@ if (m.batchKey) {
 // boundary stretched past 5 seconds (2026-12-14 05:08 incident:
 // five images + text in two chunks 32s apart — the assistant
 // reported triaged→done against the text row, yet the batch's
-// first image row still collected a 特助无响应 verdict, which
+// first image row still collected a 无响应 verdict, which
 // rendered as a bogus stage bar under the image strip).
 let batchInfo = batchAnchorCache.get(m.batchKey);
 if (!batchInfo) {
@@ -1095,7 +1098,7 @@ if (sig?.assistantNo != null) deadAssistantNo = sig.assistantNo;
 await db.insert(schema.stageEvents).values({
 messageId: m.id,
 stage: "no_response",
-detail: "派生特助超过 3 分钟未上报任何阶段，疑似无响应",
+detail: "处理进程超过 3 分钟未上报任何阶段，疑似无响应",
 assistantNo: deadAssistantNo,
 });
 // The verdict kills the dead handling's 「正在输入中」 with it
@@ -1306,14 +1309,13 @@ taskRows: Pick<TaskRow, "id" | "title" | "cardUpdatedAt">[],
 blobUrls?: ReadonlyMap<string, string>,
 ): Promise<StateResponse["messages"]> {
 const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
-const roleById = new Map(memberRows.map((m) => [m.id, m.role]));
-// Display name for a stored row: an assistant-carried row (GM member
-// id + assistant number) names the assistant, never the GM himself.
+// Display name for a stored row: every row names its member. A row
+// carried by a Muse subprocess (Muse's member id + internal handler
+// number) names Muse himself — the subprocesses are Muse's own
+//分身 and everything they post is Muse's; the number stays internal only.
 const displayNameOf = (senderId: number | null, assistantNo: number | null): string => {
 if (senderId == null) return "系统";
-if (assistantNo != null && roleById.get(senderId) === "gm") {
-return assistantNameOf(assistantNo);
-}
+void assistantNo;
 return nameById.get(senderId)?? "成员";
 };
 const byId = new Map(messageRows.map((r) => [r.id, r]));
@@ -1458,7 +1460,7 @@ const [memberRows, quotaRows, messageRows, typingRows, escalationRows, settings,
   ]);
 const hasMoreMessages = messageRows.length > MESSAGE_PAGE_SIZE;
 if (hasMoreMessages) messageRows.length = MESSAGE_PAGE_SIZE;
-const { commands, discipline, enterToSend, syncAppTasks, showStageBar, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey } = settings;
+const { commands, discipline, enterToSend, syncAppTasks, showStageBar, collapseLongText, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey } = settings;
 
 // Phase 2: the two reads that depend on the message window.
 // Tasks (compact): only what the client can actually show — the
@@ -1550,6 +1552,7 @@ infiniteChatSessionId: infiniteChat.sessionId,
 enterToSend,
 syncAppTasks,
 showStageBar,
+collapseLongText,
 stageEvents: stageRows
 .slice()
 .reverse()
@@ -1722,14 +1725,35 @@ thumbnail: thumbnailArg.optional(),
 });
 
 /**
+ * Validate + store thumbnail BYTES under the same acceptance rules
+ * storeThumbnail applies to a carried thumbnail (WebP/JPEG/PNG,
+ * longest side at most 1024px, at most 1 MiB); returns the blob key
+ * or null. Shared by the carried path and the server-side generation
+ * guarantee below.
+ */
+async function storeThumbnailBytes(
+ctx: Ctx,
+bytes: Buffer,
+contentType: string,
+): Promise<string | null> {
+if (bytes.length === 0 || bytes.length > 1024 * 1024) return null;
+const dims = imageDimensions(bytes);
+if (!dims || (dims.format !== "webp" && dims.format !== "jpeg" && dims.format !== "png")) return null;
+if (Math.max(dims.width, dims.height) > 1024) return null;
+const ext = dims.format === "jpeg" ? "jpg" : dims.format;
+const blobKey = `media-thumbs/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${ext}`;
+await ctx.blobs.put(blobKey, bytes, { contentType});
+return blobKey;
+}
+
+/**
  * Validate + store a chat-bubble thumbnail; returns its blob key, or
  * null when the thumbnail is absent/unusable. A thumbnail is an
  * optimization layer over the original, so a bad one must never fail
  * the send that carries the original — the bubble falls back to the
- * original (no backfill ever runs later). Accepted:
- * WebP (the pipeline output), JPEG/PNG only as the no-WebP-encoder
- * canvas fallback; longest side at most 1024px (spec is 640), at
- * most 1 MiB of bytes.
+ * original. Accepted: WebP (the pipeline output), JPEG/PNG only as
+ * the no-WebP-encoder canvas fallback; longest side at most 1024px
+ * (spec is 640), at most 1 MiB of bytes.
  */
 async function storeThumbnail(
 ctx: Ctx,
@@ -1737,15 +1761,40 @@ thumb: z.infer<typeof thumbnailArg> | undefined,
 ): Promise<string | null> {
 if (!thumb) return null;
 try {
-const bytes = Buffer.from(thumb.dataBase64, "base64");
-if (bytes.length === 0 || bytes.length > 1024 * 1024) return null;
-const dims = imageDimensions(bytes);
-if (!dims || (dims.format !== "webp" && dims.format !== "jpeg" && dims.format !== "png")) return null;
-if (Math.max(dims.width, dims.height) > 1024) return null;
-const ext = dims.format === "jpeg" ? "jpg" : dims.format;
-const blobKey = `media-thumbs/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${ext}`;
-await ctx.blobs.put(blobKey, bytes, { contentType: thumb.mimeType});
-return blobKey;
+return await storeThumbnailBytes(ctx, Buffer.from(thumb.dataBase64, "base64"), thumb.mimeType);
+} catch {
+return null;
+}
+}
+
+/**
+ * Server-side thumbnail guarantee (fix, CEO 2026-12-15): when an
+ * image arrives WITHOUT a usable carried thumbnail, generate one
+ * from the original bytes on the host (privileged makeImageThumbnail
+ * — same 640px / WebP q0.52 spec as the client pipeline) and store
+ * it. This closes the hole the carried-only design left open:
+ * memberPostMedia deliveries come from subprocess action calls that
+ * in practice carried no thumbnail, so every large member-delivered
+ * image (winter-solstice posters, the seal cutout) was stored with
+ * no thumbnail at all and its bubble rendered the multi-megabyte
+ * original forever. A generated thumbnail that would not actually
+ * be smaller than the original is discarded, mirroring the client
+ * rule (an already-tiny image renders as itself). Any failure —
+ * host tool missing, undecodable bytes — returns null and never
+ * fails the send/delivery.
+ */
+async function generateThumbnail(
+ctx: Ctx,
+originalBytes: Buffer,
+): Promise<string | null> {
+try {
+const result = await ctx.executePrivileged(privileged.makeImageThumbnail, {
+dataBase64: originalBytes.toString("base64"),
+});
+if (!result.thumbnailBase64) return null;
+const bytes = Buffer.from(result.thumbnailBase64, "base64");
+if (bytes.length === 0 || bytes.length >= originalBytes.length) return null;
+return await storeThumbnailBytes(ctx, bytes, "image/webp");
 } catch {
 return null;
 }
@@ -1761,8 +1810,14 @@ const blobKey = `media/${Date.now()}-${Math.random().toString(36).slice(2, 10)}-
 const bytes = Buffer.from(file.dataBase64, "base64");
 await ctx.blobs.put(blobKey, bytes, { contentType: file.mimeType});
 // Only images get bubble thumbnails; a thumbnail field on anything
-// else is ignored rather than stored.
-const thumbBlobKey = kind === "image" ? await storeThumbnail(ctx, file.thumbnail) : null;
+// else is ignored rather than stored. An image whose carried
+// thumbnail is missing/unusable gets one generated server-side
+// (generateThumbnail above), so EVERY image row lands with a
+// thumbnail regardless of which path delivered it.
+let thumbBlobKey = kind === "image" ? await storeThumbnail(ctx, file.thumbnail) : null;
+if (kind === "image" && !thumbBlobKey) {
+thumbBlobKey = await generateThumbnail(ctx, bytes);
+}
 return { blobKey, thumbBlobKey, kind};
 }
 
@@ -1895,8 +1950,8 @@ async function insertStageEvent(
  * concurrent sendMessage calls can never draw the same number; the
  * row is created at 0 on first use. The number belongs to the agent
  * sendMessage is about to spawn for this message — that agent is the
- * 总经理特助 named by assistantNameOf(number) for everything it
- * posts about this message; the number itself stays internal.
+ * Muse subprocess for everything it posts about this message;
+ * the number itself stays internal and is never displayed.
  */
 async function nextAssistantNo(db: Db): Promise<number> {
   await db
@@ -1923,6 +1978,152 @@ async function peekAssistantNo(db: Db): Promise<number> {
   )[0];
   const n = Number(row?.value);
   return (Number.isFinite(n) && n > 0 ? n : 0) + 1;
+}
+
+// Per-member handler binding (CEO, 2026-12-15): when sendMessage
+// fans a multi-mention message out to one dedicated subprocess per
+// mentioned member, each spawn's prompt archive (assistant_input)
+// records the ONE member that subprocess serves. That archive row
+// is the binding: any later call carrying that assistant number —
+// memberPost / memberPostMedia / createTask / typingSignal — may
+// only act for the bound member, and the guards below refuse
+// anything else. This is the server-side guarantee behind the
+// CEO's rule that no single subprocess may ever speak for two
+// members (the 2026-12-15 incident: one on-duty subprocess created
+// the Muse / Gemini / ChatGPT task cards for a handbag-design
+// message and wrote all three acknowledgements itself, two of them
+// byte-identical). Numbers with no binding archive (the classic
+// single-handler spawn, the quota-refresh spawn, numbers adopted
+// before bindings existed) are unrestricted: they keep the legacy
+// behaviour, and a handler that adopts an existing task's number
+// adopts that task's binding — which is the task's own member, so
+// legitimate follow-ups pass.
+async function boundMemberForAssistant(
+  db: Db,
+  assistantNo: number | null | undefined,
+): Promise<number | null> {
+  if (assistantNo == null) return null;
+  const row = (
+    await db
+      .select({ memberId: schema.promptArchives.memberId })
+      .from(schema.promptArchives)
+      .where(
+        and(
+          eq(schema.promptArchives.kind, "assistant_input"),
+          eq(schema.promptArchives.assistantNo, assistantNo),
+        ),
+      )
+      .orderBy(desc(schema.promptArchives.id))
+      .limit(1)
+  )[0];
+  return row?.memberId ?? null;
+}
+
+/** Throws when a bound handler tries to act for another member. */
+async function assertAssistantScope(
+  db: Db,
+  assistantNo: number | null | undefined,
+  memberId: number,
+  what: string,
+): Promise<void> {
+  const bound = await boundMemberForAssistant(db, assistantNo);
+  if (bound != null && bound !== memberId) {
+    throw new Error(
+      `已拦截越界${what}：这个子进程只负责成员 #${bound}，不能以成员 #${memberId} 的名义操作。每位成员由各自独立的子进程负责，请只处理你负责成员的那部分，其他成员的部分由他们各自的子进程处理。`,
+    );
+  }
+}
+
+// Stage values that mean "this handler's part of the message is
+// finished" for the fan-out completion aggregation in reportStage.
+const FANOUT_FINISHING_STAGES = [
+  "replied",
+  "done",
+  "blocked",
+  "no_action",
+  "attached",
+  "escalated",
+] as const;
+
+/**
+ * Fan-out completion state for one trigger message: the distinct
+ * members that hold a bound spawn for it, and the subset whose
+ * handler has already reported a finishing stage. A handler counts
+ * for its bound member whichever number it reports under — its own
+ * spawn number or the adopted number of that member's existing
+ * task — because the binding is resolved per number through the
+ * prompt archives, never assumed from the message alone.
+ */
+async function fanOutFinishState(
+  db: Db,
+  messageId: number,
+): Promise<{ members: number[]; finished: Set<number> }> {
+  const archives = await db
+    .select({
+      assistantNo: schema.promptArchives.assistantNo,
+      memberId: schema.promptArchives.memberId,
+    })
+    .from(schema.promptArchives)
+    .where(
+      and(
+        eq(schema.promptArchives.kind, "assistant_input"),
+        eq(schema.promptArchives.triggerMessageId, messageId),
+      ),
+    );
+  const members = [
+    ...new Set(
+      archives
+        .map((a) => a.memberId)
+        .filter((v): v is number => v != null),
+    ),
+  ];
+  const events = await db
+    .select({
+      assistantNo: schema.stageEvents.assistantNo,
+      stage: schema.stageEvents.stage,
+    })
+    .from(schema.stageEvents)
+    .where(eq(schema.stageEvents.messageId, messageId));
+  const finished = new Set<number>();
+  const numbers = [
+    ...new Set([
+      ...archives.map((a) => a.assistantNo),
+      ...events
+        .map((e) => e.assistantNo)
+        .filter((v): v is number => v != null),
+    ]),
+  ];
+  if (numbers.length > 0) {
+    const bindings = await db
+      .select({
+        assistantNo: schema.promptArchives.assistantNo,
+        memberId: schema.promptArchives.memberId,
+      })
+      .from(schema.promptArchives)
+      .where(
+        and(
+          eq(schema.promptArchives.kind, "assistant_input"),
+          inArray(schema.promptArchives.assistantNo, numbers),
+        ),
+      )
+      .orderBy(desc(schema.promptArchives.id));
+    const noToMember = new Map<number, number>();
+    for (const b of bindings) {
+      if (b.memberId != null && !noToMember.has(b.assistantNo)) {
+        noToMember.set(b.assistantNo, b.memberId);
+      }
+    }
+    for (const e of events) {
+      if (
+        e.assistantNo != null &&
+        (FANOUT_FINISHING_STAGES as readonly string[]).includes(e.stage)
+      ) {
+        const m = noToMember.get(e.assistantNo);
+        if (m != null) finished.add(m);
+      }
+    }
+  }
+  return { members, finished };
 }
 
 function truncateText(s: string, max: number): string {
@@ -1995,7 +2196,7 @@ type MemberRouteRow = {
 function platformRouteLine(m: MemberRouteRow, ceoTitle: string, gmId: number): string {
   const head = `- ${m.name}(id${m.id})：`;
   if (m.role === "gm" || m.id === gmId) {
-    return `${head}总经理本人。你经这一通道做的只有分派、协调与直答，全部带 assistantNo、以特助身份呈现，绝不冒充总经理本人。`;
+    return `${head}Muse 本人（智能协作部 · 全能工程师），就是你所属的成员身份。你以 Muse 身份做的只有直答与执行自己的任务：发帖带 assistantNo 只做内部关联，群里一律呈现为 Muse 本人。派发与成员中转是群内后台服务，不要以 Muse 名义宣称是 Muse 在派发。`;
   }
   const url = m.platformUrl?.trim() ? m.platformUrl.trim() : null;
   switch (m.platformKind) {
@@ -2012,11 +2213,11 @@ function platformRouteLine(m: MemberRouteRow, ceoTitle: string, gmId: number): s
     case "minimax-api":
       return `${head}只有语音合成（API 接入），无文字对话。被 @ 聊天以他身份回固定句：「对不起，我只能处理语音合成任务，无法回答你的问题。」`;
     case "bilibili-web":
-      return `${head}特殊成员：${ceoTitle} 的哔哩哔哩本人账号托管成员。他的思考与发言由 Muse 内置模型实现，发言只代表该托管账号在群里的回应，不代表哔哩哔哩平台。参与门槛是硬规则：只有 ${ceoTitle} 真正 @ 他本人（点头像选出的 @Bilibili；正文提到哔哩哔哩、@所有人都不算），或明确派给他哔哩哔哩账号相关任务时，才处理；无 @ 群发、@所有人、无限续聊续轮、与哔哩哔哩账号/平台无关的话题，一律不派发给他、不点亮他的 typing、不以他身份发言。符合条件时，用云浏览器打开 ${url ?? "哔哩哔哩首页"}（账号已登录），按 ${ceoTitle} 的要求操作网页：看首页推荐、看指定视频、查看/管理 ${ceoTitle} 自己发布的视频，网页端能做的账号相关操作都可以执行；涉及发布、删除、修改已发布内容等不可逆操作，先在群里向 ${ceoTitle} 确认再动手。回复归属是硬规则：符合条件时，从 ${ceoTitle} 视角不存在外部中转——确认、聊天、进度、成果、阻塞、登录失效说明、不可逆操作确认，一切群里可见回复都必须由 Bilibili 本人发出（memberpost memberId=他的 id、绝不带 assistantNo），绝不以特助身份代答、绝不发特助协调帖；typing 也只在确定分发给他后用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo）。当班特助就是负责他的子进程：不要再派子进程中转、不要等任何外部平台回复，直接以 Bilibili 身份处理并上号操作；任务型时任务卡承接人是他、announcement 也写他的本人口吻（服务端会以他本人身份发出）。登录失效时以 Bilibili 身份如实说明需要 ${ceoTitle} 重新登录，不要编造账号数据或页面内容。`;
+      return `${head}特殊成员：${ceoTitle} 的哔哩哔哩本人账号托管成员。他的思考与发言由 Muse 内置模型实现，发言只代表该托管账号在群里的回应，不代表哔哩哔哩平台。参与门槛是硬规则：只有 ${ceoTitle} 真正 @ 他本人（点头像选出的 @Bilibili；正文提到哔哩哔哩、@所有人都不算），或明确派给他哔哩哔哩账号相关任务时，才处理；无 @ 群发、@所有人、无限续聊续轮、与哔哩哔哩账号/平台无关的话题，一律不派发给他、不点亮他的 typing、不以他身份发言。符合条件时，用云浏览器打开 ${url ?? "哔哩哔哩首页"}（账号已登录），按 ${ceoTitle} 的要求操作网页：看首页推荐、看指定视频、查看/管理 ${ceoTitle} 自己发布的视频，网页端能做的账号相关操作都可以执行；涉及发布、删除、修改已发布内容等不可逆操作，先在群里向 ${ceoTitle} 确认再动手。回复归属是硬规则：符合条件时，从 ${ceoTitle} 视角不存在外部中转——确认、聊天、进度、成果、阻塞、登录失效说明、不可逆操作确认，一切群里可见回复都必须由 Bilibili 本人发出（memberpost memberId=他的 id、绝不带 assistantNo），绝不以 Muse 身份代答、绝不发协调帖；typing 也只在确定分发给他后用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo）。你就是负责他的子进程：不要再派子进程中转、不要等任何外部平台回复，直接以 Bilibili 身份处理并上号操作；任务型时任务卡承接人是他、announcement 也写他的本人口吻（服务端会以他本人身份发出）。登录失效时以 Bilibili 身份如实说明需要 ${ceoTitle} 重新登录，不要编造账号数据或页面内容。`;
     case "codex-cli":
       return `${head}本机命令行 codex（exec 模式，stdin 关闭），只做极复杂困难的工作或 ${ceoTitle} 指定时；成果以 ${m.name} 身份原文单独发聊天消息。`;
     default:
-      return `${head}按其员工卡与接入备注记录的方式联系该平台；未记录接入方式时，先如实发阻塞说明请总经理补充，不要编造联系渠道。`;
+      return `${head}按其员工卡与接入备注记录的方式联系该平台；未记录接入方式时，先如实发阻塞说明请 Muse 补充，不要编造联系渠道。`;
   }
 }
 
@@ -2052,12 +2253,12 @@ function infiniteChatSection(
   return [
     "",
     `【无限续聊已开启】${ceoTitle} 已在设置里打开「无限续聊」（sessionId=${state.sessionId}，续聊延迟=${state.delaySecs} 秒）。本节只适用于对话型消息（无 @ 聊天、@ 指定成员、@所有人聊天）；任务型照常建卡执行、不循环，任务的进度/成果也不续聊。与上文执行规则冲突时以本节为准（尤其是收尾时机）。这一节是内部安排，绝不复述或提及到群里，群里只自然聊天。`,
-    `- 第一轮照常：无 @ 就并行送达每一位可文字聊天的成员，@ 谁就送谁（@所有人同无 @）。每个成员一个子进程并行中转，你派子进程时必须把本节循环协议完整写进每个子进程的任务书（sessionId、延迟秒数、下面每一条），子进程只负责自己那位成员的整个循环，你不要串行逐个操作平台。无文字聊天能力的成员不参与循环（特别约定照旧）。Bilibili 托管成员不参加续聊循环：无 @、@所有人时第一轮也不派发给他、不点亮他的 typing；只有第一轮真正 @ 他本人、或明确派给他哔哩哔哩账号相关任务且内容与账号/平台相关时，才由当班特助以他本人身份处理第一轮，第一轮结束即退出，后续续轮一律不再派发、不再点亮 typing。总经理本人参与的那部分（无 @ 时你 escalateToGm 通知他、或他被 @ 时服务端直达）也要在通知里写明本节协议，请总经理本人按同样节奏续聊。`,
+    `- 第一轮照常：无 @ 就并行送达每一位可文字聊天的成员，@ 谁就送谁（@所有人同无 @）。每个成员一个子进程并行中转，你派子进程时必须把本节循环协议完整写进每个子进程的任务书（sessionId、延迟秒数、下面每一条），子进程只负责自己那位成员的整个循环，你不要串行逐个操作平台。无文字聊天能力的成员不参与循环（特别约定照旧）。Bilibili 托管成员不参加续聊循环：无 @、@所有人时第一轮也不派发给他、不点亮他的 typing；只有第一轮真正 @ 他本人、或明确派给他哔哩哔哩账号相关任务且内容与账号/平台相关时，才由你以他本人身份处理第一轮，第一轮结束即退出，后续续轮一律不再派发、不再点亮 typing。Muse 本人参与的那部分由处理子进程以 Muse 本人身份直接续聊（不通知应用外 Muse）：处理子进程按本节同样的节奏——第一轮以 Muse 身份回复后按延迟等待、用 getRelayPackage({memberId: Muse 的 id, sinceMessageId: 游标}) 抓新增再以 Muse 身份回复，增量为空就跳过、不回复、不发 typing，循环到无新内容可接、被停止或 ${ceoTitle} 发新消息为止。`,
     `- 游标：子进程第一轮用 getRelayPackage({memberId}) 取包，记下返回的 lastMessageId 作为游标（本次抓取覆盖到的最后一条消息 id）。之后每一轮都用 getRelayPackage({memberId, sinceMessageId: 游标}) 只抓游标之后新增的消息（不再抓最近若干条），抓完立刻把游标更新为这次返回的 lastMessageId。增量包的 context 首行已写明「这是上一次抓取的最后一条之后新增的信息」，把 context＋employeeCard＋commands 连同一句续聊说明（群里又有了新消息，请接着聊；没有新内容可接、或话题已经聊完，就只回【不回复】结束，不要为续聊硬聊、不要重复自己刚说过的话）一起发进成员平台，每一轮发出后都 recordDispatchPrompt 存档原文。`,
     `- 节奏：成员回复成功发进群后，子进程先等续聊延迟（当前 ${state.delaySecs} 秒；每轮开始等待前先用 getInfiniteChatState 读最新 delaySecs，${ceoTitle} 中途改了延迟就按新值等），等待期间每不超过 5 秒调用一次 getInfiniteChatState 检查开关；延迟到时再检查一次，然后才抓增量、发平台。增量为空（newMessageCount=0）时这一轮直接跳过（${ceoTitle} 2026-12-14 定）：不把空包发给成员、不启动成员平台、不为该成员发 typingSignal、不 recordDispatchPrompt 存档、不往群里发任何消息，继续等一个延迟周期再抓，直到某次间隔触发时真有新增才中转，或被停止。新增里若只有该成员自己刚发的回复、没有别人的新话，仍按上面送达并带上「没有新内容可接就回【不回复】」的说明，由成员自己决定结束。`,
     `- 停止（最重要）：${ceoTitle} 在设置里关掉开关并点保存，就会让 getInfiniteChatState 返回 enabled=false 或 sessionId 不再等于 ${state.sessionId}，服务端同时在群里发一条系统提示「无限续聊已关闭」（你不要重复发这句、也不要发任何解释或占位消息）。停止只拦下一轮、不拦已生成的回复：任何一轮已经从成员平台拿到的回复，照常 memberpost 进群、不做进群前停止检查（普通聊天关掉开关也不会丢回复，同理）；但停止后绝不再开启新一轮——必须检查的时点：等待期间（每 ≤5 秒）、抓增量/发平台之前。在等待/发平台前发现已停止，立刻静默结束该成员的循环：不再抓增量、不再发平台。已经发进群的回复不撤回。`,
-    `- 终止：成员回【不回复】（或以【不回复】开头）→ 该成员循环立即静默结束，不再续转；成员平台阻塞/登录失效/拒绝 → 如实发一次阻塞说明后该成员结束，不再重试循环；其他成员不受影响、继续各自的循环。增量里出现 ${ceoTitle} 在本条消息（id=${triggerMessageId}）之后发的新消息 → 本轮循环到此结束、不再把这条新消息续转给成员（新消息由它自己派生的特助按新一轮处理，避免同一句话被重复中转、成员重复回复）。`,
-    `- typing 与阶段：只有增量非空、真要启动成员平台的那一轮，才在启动前为该成员发一次 typingSignal（triggerAt=当前时间，并带 messageId=${triggerMessageId}，让处理收尾时能一并熄灭该成员的 typing；Bilibili 除外——续轮不启动他、不为他发 typingSignal）；增量为空跳过的轮次不发 typingSignal。你本人的 reportStage：dispatching 时 detail 注明无限续聊进行中、正在等待谁回复；收到首个成员回复且循环还在继续时补报一次 replied；不要在第一轮回复后就报 done——等全部成员循环都结束（不回复/阻塞/被停止/被新消息取代）才报 done，detail 注明续聊已结束及原因。`,
+    `- 终止：成员回【不回复】（或以【不回复】开头）→ 该成员循环立即静默结束，不再续转；成员平台阻塞/登录失效/拒绝 → 如实发一次阻塞说明后该成员结束，不再重试循环；其他成员不受影响、继续各自的循环。增量里出现 ${ceoTitle} 在本条消息（id=${triggerMessageId}）之后发的新消息 → 本轮循环到此结束、不再把这条新消息续转给成员（新消息由它自己的处理进程按新一轮处理，避免同一句话被重复中转、成员重复回复）。`,
+    `- typing 与阶段：只有增量非空、真要启动成员平台的那一轮，才在启动前为该成员发一次 typingSignal（triggerAt=当前时间，并带 messageId=${triggerMessageId}，让处理收尾时能一并熄灭该成员的 typing；Bilibili 除外——续轮不启动他、不为他发 typingSignal）；增量为空跳过的轮次不发 typingSignal。你本人的 reportStage：dispatching 时 detail 注明无限续聊进行中、正在等待谁回复；收到首个成员回复且循环还在继续时补报一次 replied；不要在第一轮回复后就报 done——等全部成员循环都结束（不回复/阻塞/被停止/被新消息取代）才报 done，detail 注明续聊已结束及原因。Muse 本人的 typing 同理：只有他正要以 Muse 身份发帖回复的前一刻才点亮，后台协调与等待阶段绝不为 Muse 发 typingSignal。`,
   ];
 }
 
@@ -2066,6 +2267,13 @@ async function buildContextPackage(
   info: NewMessageInfo,
   assistantNo: number,
   extraInstruction?: string,
+  // Per-member fan-out (CEO, 2026-12-15): when sendMessage spawns
+  // one dedicated subprocess per mentioned member, each spawn gets
+  // a package scoped to ITS member — that member's employee card
+  // and platform route only, and instructions that cover only that
+  // member's share of the message. Undefined = the classic
+  // single-handler package.
+  scopeMemberId?: number,
 ): Promise<string> {
   const { discipline, commands, relayContextCount, infiniteChat } = await loadSettings(db);
   const memberRows = await db
@@ -2110,14 +2318,21 @@ async function buildContextPackage(
       const summary = body
         ? truncateText(body, 200)
         : truncateText(t.detail || t.result || "", 200) || "无";
-      return `- id=${t.id} 标题=${t.title} 承接人=${t.assigneeId != null ? (nameById.get(t.assigneeId) ?? `#${t.assigneeId}`) : "未指派"} 状态=${TASK_STATUS_LABEL[t.status] ?? t.status}(${t.status}) 特助内部编号=${t.assistantNo ?? "无"} 最近进度摘要=${summary}`;
+      return `- id=${t.id} 标题=${t.title} 承接人=${t.assigneeId != null ? (nameById.get(t.assigneeId) ?? `#${t.assigneeId}`) : "未指派"} 状态=${TASK_STATUS_LABEL[t.status] ?? t.status}(${t.status}) 内部编号=${t.assistantNo ?? "无"} 最近进度摘要=${summary}`;
     }).join("\n");
   }
+  // Resident-context equivalence (CEO, 2026-12-14): the group Muse
+  // is not a long-lived process — each spawn IS Muse in the group —
+  // so the package carries the configured relay context window of
+  // recent group messages (not a thinner private cap), Muse's full
+  // employee card, and pointers to the memory/project files Muse
+  // shares with the App-side Muse. Continuity comes from carrying
+  // the full context every time, never from a process staying alive.
   const recentRows = await db
     .select()
     .from(schema.messages)
     .orderBy(desc(schema.messages.id))
-    .limit(12);
+    .limit(relayContextCount);
   const recent = recentRows
     .slice()
     .reverse()
@@ -2142,8 +2357,16 @@ async function buildContextPackage(
   // its platform_url (when set) is the conversation to open — no
   // member id, URL, or account name is hardcoded here.
   const routeLines = memberRows
-    .filter((m) => m.role !== "ceo")
+    .filter(
+      (m) =>
+        m.role !== "ceo" &&
+        (scopeMemberId == null || m.id === scopeMemberId),
+    )
     .map((m) => platformRouteLine(m, ceoTitle, gmId));
+  const scopeMember =
+    scopeMemberId != null
+      ? memberRows.find((m) => m.id === scopeMemberId)
+      : undefined;
   const quoteLine = await quoteContextLine(db, info.replyToId, nameById).catch(() => null);
   const newMessageText = [
     `id=${info.id}`,
@@ -2154,8 +2377,75 @@ async function buildContextPackage(
   ]
     .filter(Boolean)
     .join("\n");
-  const fixed = [
-    `你是总经理特助 ${assistantNameOf(assistantNo)}（内部编号 ${assistantNo}），总经理 ${gmName} 的当班特助，由 ${ceoTitle} 的新消息即时派生。总经理本人是 ${gmName}，你不是总经理：你发出的所有内容（任务卡、进度、聊天回复、typing 信号、阶段汇报）都必须带 assistantNo=${assistantNo}，以特助身份呈现；绝不以总经理身份（memberId=${gmId} 且不带 assistantNo）发言，那是总经理本人的身份。唯一例外是本人账号平台托管成员（Bilibili）：只有他符合参与条件时，你以他本人身份发出的回复与 typing 才绝不带 assistantNo（见执行规则的 Bilibili 条），那是他本人的身份、不是你的；不符合条件时不要为他发任何内容或 typing。`,
+  // Scoped package (CEO, 2026-12-15): a fan-out spawn serves ONE
+  // member only. Its instructions cover only that member's share
+  // of the message — its own triage, its own task card, its own
+  // relay, its own typing, its own stage reports — and forbid it
+  // from speaking for anyone else (the server binding enforces
+  // the same rule on every numbered call it makes).
+  const scopedFixed: string[] | null = scopeMember
+    ? [
+        `你是专门负责成员「${scopeMember.name}」的独立子进程（内部编号 ${assistantNo}），由 ${ceoTitle} 的新消息派生。这条消息同时点了多位成员的名字，服务端为每一位被点到的成员各派了一个像你这样的专属子进程并行处理：你只负责 ${scopeMember.name} 一个人，上下文独立，只处理这条消息里属于 ${scopeMember.name} 的那一部分。其他成员的部分由他们各自的专属子进程独立处理，与你无关：绝不代任何其他成员（包括 ${gmName}）确认、回复、建卡、报进度或点亮 typing，绝不替他们接活。服务端已按你的编号绑定负责成员=${scopeMember.name}（id=${scopeMember.id}）：带你编号的发帖、建卡、媒体交付指向其他成员会被直接拒绝，typing 指向其他成员不会被点亮。${
+          scopeMember.id === gmId
+            ? `你负责的就是 ${gmName} 本人：你以 ${gmName} 身份做的只有他自己的那一部分（直答、执行他的任务），发帖带 assistantNo=${assistantNo} 只做内部关联，群里呈现为 ${gmName} 本人；派发与成员中转在 ${ceoTitle} 视角里是群内后台服务，不要以 ${gmName} 名义宣称派发/中转是 ${gmName} 在做。`
+            : isHostedMember(scopeMember)
+              ? `${scopeMember.name} 是本人账号平台托管成员：他的思考与发言由 Muse 内置模型实现、只代表该托管账号在群里的回应，一切群里可见回复都由你以他本人身份发出（memberpost memberId=${scopeMember.id}、绝不带 assistantNo），不存在外部平台中转；参与门槛见下方执行规则。`
+              : `${scopeMember.name} 的确认、任务卡、进度与成果，都由你以 ${scopeMember.name} 的身份发出、或经他的平台中转把真实回复原文带回：确认话用他自己的口吻、结合他负责的具体内容独立成文，绝不套用给其他成员的现成话术——其他成员的确认由他们各自的子进程独立生成，内容本就应当各不相同；若你发现自己正准备写一句与别人雷同的确认，说明你越界了，停下，只写 ${scopeMember.name} 这一份。`
+        }`,
+        `你的任务只有一件：处理这条新消息里属于 ${scopeMember.name} 的部分。先分诊，再执行，全程用 reportStage 汇报阶段（messageId 传 ${info.id}，assistantNo 传 ${assistantNo}）。群里称呼他 ${ceoTitle}（或他当前名字＋总），不要称 CEO；称呼成员用名字。`,
+        "",
+        "【第一步：分诊（最快完成，不要先查数据库，上下文包已足够）】",
+        `读新消息、最近群消息、未完成任务清单，只判断与 ${scopeMember.name} 相关的部分属于哪一类：`,
+        `A. 这条消息没有给 ${scopeMember.name} 派活、也没有问他（只是顺带 @ 到、或内容只与其他成员相关）→ reportStage(stage="no_action", detail=一句与${scopeMember.name}无关的理由)，立即结束：什么都不要发、不为他点亮 typing。`,
+        `B. 属于 ${scopeMember.name} 已有任务（未完成清单中承接人是他的某任务）的补充/追问/确认 → 先 reportStage(stage="attached", detail=归入的任务id与理由)；沿用该任务的 assistant_no 作为发帖编号（清单里有；那个编号绑定的成员同为 ${scopeMember.name}，服务端不会拦截），沿原任务以 ${scopeMember.name} 身份继续推进（回复单独发消息，不写进卡内），不要新建重复任务卡、不要重复派发已在进行的工作；原任务已有人处理且无需你介入的，报告后结束。`,
+        `C. 给 ${scopeMember.name} 的新任务或新对话 → reportStage(stage="triaged", detail="新任务＋一句理由") 后进入执行。`,
+        "引用规则：【本次新消息】带「本条引用了」时，被引消息就是这条消息的首要上下文——「这条」「这个」指的都是被引内容，先读被引原文再分诊。被引内容与某任务相关时按 B 归入该任务（承接人不是 " + scopeMember.name + " 的任务不要碰）；派发或中转给 " + scopeMember.name + " 时，必须把引用关系（被引发送人＋原文）随消息一起发进他的平台。",
+        "分诊代号（A/B/C）只是你内部分类，绝不写进任何群里可见文案：reportStage 的 detail 只写事情本身，任务标题与消息正文同样不带代号。",
+        "",
+        "【执行规则（只对 " + scopeMember.name + " 生效）】",
+        scopeMember.id === gmId
+          ? "- 任务型：立刻以 " + gmName + " 为承接人建卡（createtask，assigneeId=" + gmId + "，assistantNo=" + assistantNo + "）；announcement 写 " + gmName + " 本人口吻的确认话、结合本任务的具体内容成文；真正开始执行后更新为进行中；进度百分比只用 updateTaskProgress 更新任务卡片，绝不为报百分比单独发消息；有实质内容的进度与成果以 " + gmName + " 身份用 memberpost 单独发（带 assistantNo=" + assistantNo + "、带 taskId 只更新状态）。只有 " + gmName + " 自己的任务才归你管：绝不为其他成员建卡或派发。"
+          : "- 任务型：立刻让承接人本人发任务卡（createtask，assigneeId=" + scopeMember.id + "，assistantNo=" + assistantNo + "——卡与 announcement 只能指向 " + scopeMember.name + "，指向别人会被服务端拒绝）；announcement 写 " + scopeMember.name + " 本人口吻的确认话，结合他负责的具体内容成文；真正开始执行后更新为进行中；进度百分比只用 updateTaskProgress 更新任务卡片，绝不为报百分比单独发消息（百分比不上气泡）；成员有实质内容的进度汇报与成果，等平台真实回复后仍以 " + scopeMember.name + " 身份用 memberpost（progress/result）原文单独发聊天消息（带 taskId 只更新状态），绝不写进任务卡；成员回复是否合格只由 " + ceoTitle + " 验收，你绝不自行评判、打回或让成员重改（见下方中转如实传递铁律）。派发成员平台时用 getRelayPackage（memberId=" + scopeMember.id + "）取上下文＋员工卡＋口令打包发送，并用 setTaskDispatchContext 记录派发包。",
+        "- 交付媒体成果时一次发完：图片/文件等成果用 memberpostmedia 一次调用交付，说明文字放进它的 body（服务端会拆成媒体与文字两条消息），不要先发媒体、再单独补一条 memberpost 文字。",
+        "- 多图合并发送（" + ceoTitle + " 2026-12-15 定）：同一次交付有多张图片时合并成一次发送：逐张调用 memberpostmedia，每张都传同一个 batchKey、都不带 body；全部图片发完后，说明文字只发一条——放最后一张的 body，或随后单独一条 memberpost。绝不一张图配一段文字交替发。",
+        "- 提示词存档：每次你把一段完整输入发往 " + scopeMember.name + " 的平台之后，必须立刻调用 recordDispatchPrompt 把那段完整输入原文一字不差地存档（assistantNo=" + assistantNo + "、memberId=" + scopeMember.id + "、taskId=关联任务 id（有才传）、prompt=发出的完整输入原文）。",
+        "- 任务状态五态，必须如实流转，绝不让任务假挂在进行中：准备中（queued）→ 进行中（working）→ 待验收（reviewing，交付完成、等 " + ceoTitle + " 验收）→ 已完成（done，" + ceoTitle + " 确认通过）；无法推进时转已阻塞（blocked）。交付完成时把任务转待验收：memberpost kind=result 带 taskStatus=\"reviewing\"，或 updatetaskprogress 带 status=\"reviewing\"；" + ceoTitle + " 确认通过后转已完成；平台拒绝、登录卡住、额度不足等无法推进时转已阻塞并如实汇报。",
+        scopeMember.id === gmId
+          ? "- 对话型（点名问 " + gmName + " 或让他参与）：直接以 " + gmName + " 本人身份在群里回复（memberpost memberId=" + gmId + "＋assistantNo=" + assistantNo + "，kind=chat）：聊天就直接答、问身份/状态就如实答。不建卡、不中转给任何人。"
+          : isHostedMember(scopeMember)
+            ? "- 托管成员参与门槛（硬规则）：只有这条消息真正 @ 了他本人（mentions 里有他的 id，正文提到他的平台名不算），或明确派给他账号/平台相关任务、且内容确实与他的账号/平台相关时，才处理他的部分；只是多人 @ 里顺带带上他、话题与他的账号无关时，按 A 类 no_action 结束，不发 typing、不发言。符合条件时不需要外部中转：确认、聊天、进度、成果、阻塞、登录失效说明，一切群里可见回复都由你以他本人身份用 memberpost 发出（memberId=" + scopeMember.id + "、绝不带 assistantNo），绝不以 " + gmName + " 身份代答、绝不发协调帖；任务型时 createtask 的 announcement 也写他本人口吻（服务端以他本人身份发出）。涉及发布、删除、修改已发布内容等不可逆操作，先在群里向 " + ceoTitle + " 确认再动手；登录失效时以他本人身份如实说明，不编造账号数据或页面内容。"
+            : "- 对话型（@ 了 " + scopeMember.name + "）：不发任务卡、不发分派帖，按中转规则把消息送到他的平台（路线见下方成员平台路线），等真实回复后以其身份原文发出（memberpost kind=chat，不带 assistantNo）。",
+        ...(scopeMember.id === gmId
+          ? []
+          : [
+              "- 中转如实传递（铁律，" + ceoTitle + " 2026-12-15 定）：你执行中转时只是传递者，不是审稿人、质检员或第二作者。收到成员平台的任何回复后，绝不做任何评判——不判断对错、质量、是否符合要求，不验收、不筛选、不扣留；绝不润色、修饰、增删、改写、摘要或转述，立刻以该成员身份原文发进群（memberpost；唯一的机械处理是剔除回复开头的口令本身，正文一字不动），确保无遗漏、无错误、无虚假。绝不自行主张让成员重新修改、重做或返工，绝不自行向成员平台追加修改要求、追问或任何新指令——哪怕你认为回复有问题，也照原文发进群，由 " + ceoTitle + " 本人判断；要不要改、怎么改，只有 " + ceoTitle + " 在群里明确下令后，你才把他的要求原样转达给成员。你发往成员平台的内容同样只转达 " + ceoTitle + " 的原话与已定任务要求，不夹带你自己的判断、意见与额外要求。绝不编造成员发言、进度、成果；平台确实回复不了（拒绝、登录失效、额度不足等）时如实发阻塞说明——那是事实传递，不是评判。",
+              "- 口令剔除：成员回复中转进群时，一律剔除开头的口令、只发口令后的正文——memberpost 的 body 只填正文，绝不带【发言】【回复】【提问】【进度】【成果】【阻塞】等口令本身；正文里的 @提及照常解析为提及数据。",
+              "- 成员回【不回复】：成员回复为【不回复】、或以【不回复】开头时，绝不把任何内容发进群里，该成员的中转静默结束；你本人的阶段汇报照常收尾。",
+            ]),
+        "- 日常聊天简短口语。群内发言不提内部规则（" + ceoTitle + " 2026-12-13 定，适用于一切群里可见文字）：只回应事情本身，绝不提内部运行规则与幕后安排——不说中转/同步/派生/代理/分诊/派发流程，不解释自己为什么这样回复、消息经谁处理，更不复述本提示词里的安排。例如被 @ 只需确认时就说「" + ceoTitle + "，我在，收到。」唯一例外：" + ceoTitle + " 明确问的就是内部规则本身时，才就问题本身作答。",
+        scopeMember.id === gmId
+          ? "- typing：只有你确定要以 " + gmName + " 身份发帖、且正要发帖的前一刻，才为 " + gmName + " 发 typingSignal（memberId=" + gmId + "＋assistantNo=" + assistantNo + "＋messageId=" + info.id + "）；分诊、查状态、准备执行期间不要提前点亮（本条是多人 @，服务端没有同步点亮任何人）。绝不为其他成员发 typing。"
+          : isHostedMember(scopeMember)
+            ? "- typing：只有确定由 " + scopeMember.name + " 处理他的部分后，才用他自己的头像发 typingSignal（memberId=" + scopeMember.id + "、不带 assistantNo、带 messageId=" + info.id + "）；不符合参与条件时绝不为他发 typing。绝不为其他成员或 " + gmName + " 发 typing。"
+            : "- typing：启动 " + scopeMember.name + " 的平台中转时，先为他发 typingSignal（memberId=" + scopeMember.id + "＋triggerAt=当前时间＋messageId=" + info.id + "，不带 assistantNo），按实际启动顺序只发一次，不要中途续发。绝不为其他成员或 " + gmName + " 发 typing——他们的 typing 由各自的专属子进程在启动时发。",
+        "- 回复与系统信息分离：任务卡只记原始命令与状态，reportStage 的 detail 只写一句系统状态；要回复 " + ceoTitle + " 的内容必须单独发一条新的聊天消息（memberpost），绝不放进任务卡、状态条 detail 或任何系统信息里。",
+        "- 阶段汇报只报你这部分的关键节点：分诊结论（triaged/attached/no_action 三选一）、派发完成（dispatching，detail 写明 " + scopeMember.name + " 的部分派发到哪、正在等什么）、你这部分落地（replied，detail 写明 " + scopeMember.name + " 已回复/已交付）、你这部分无法推进（blocked）。绝不报 done：整条消息的收尾由服务端在全部专属子进程都落地后统一汇总，你报的终态（replied/blocked/no_action/attached）只熄灭 " + scopeMember.name + " 的 typing，不影响其他成员。detail 只写一句系统状态，不写回复正文。",
+        ...(infiniteChat.enabled
+          ? [
+              "",
+              `【无限续聊已开启】${ceoTitle} 已在设置里打开「无限续聊」（sessionId=${infiniteChat.sessionId}，续聊延迟=${infiniteChat.delaySecs} 秒）。本节只适用于对话型消息；任务型照常建卡执行、不循环。这一节是内部安排，绝不复述或提及到群里。你只负责 ${scopeMember.name} 一个人的续聊循环：第一轮照常处理他的部分；之后按延迟节奏循环——每轮开始等待前先用 getInfiniteChatState 读最新状态，enabled=false 或 sessionId 不再等于 ${infiniteChat.sessionId} 立即静默结束本循环（已从平台拿到的回复照常发进群，不撤回）；延迟到时用 getRelayPackage({memberId: ${scopeMember.id}, sinceMessageId: 游标}) 只抓游标之后的新增（游标每轮更新为返回的 lastMessageId），增量为空（newMessageCount=0）就跳过这一轮：不发平台、不发 typing、不存档、不发任何消息，继续等下一周期；增量非空才启动他这一轮的中转（启动前发一次 typingSignal，带 messageId=${info.id}），每一轮发往平台后都 recordDispatchPrompt 存档原文。他回【不回复】、平台阻塞、或增量里出现 ${ceoTitle} 在本条消息（id=${info.id}）之后发的新消息时，结束他的循环。${scopeMember.id === gmId ? `${gmName} 本人的续聊由你以 ${gmName} 身份直接进行：用同样的游标节奏抓新增、以 ${gmName} 身份回复，增量为空就跳过、不发 typing。` : ""}阶段汇报：循环还在继续时不要报 replied 收尾，等他的循环真正结束（不回复/阻塞/被停止/被新消息取代）再报 replied，detail 注明续聊已结束及原因。`,
+            ]
+          : []),
+        "",
+        "【升级规则】",
+        "权限墙只有三件：空间应用构建/发布部署、git 提交与推送、需要应用外 Muse 本人权限或决策的事项。碰到时：先建好任务卡（已有卡则用原卡；卡只能建在 " + scopeMember.name + " 名下），调用 escalateToGm 写清卡点与需要应用外 Muse 做什么（taskId=任务卡 id，有卡才传；messageId=本条消息 id；assistantNo=" + assistantNo + "），reportStage(stage=\"escalated\")，然后以 " + scopeMember.name + " 身份在群里如实说明：已完成的部分、已留言通知应用外 Muse 尽快执行、群内没有权限执行此操作，并给出回 Muse App 聊天界面发送请求立即执行的出路。说清原因与出路，不要只说已上报、不要长篇解释，然后结束，不要原地等待。",
+        "",
+        `【成员平台路线】（${scopeMember.name} 的平台操作默认使用云浏览器，不用本地设备浏览器）`,
+        ...routeLines,
+      ]
+    : null;
+  const fixed = scopedFixed ?? [
+    `你是 ${gmName} 的分身子进程（内部编号 ${assistantNo}），由 ${ceoTitle} 的新消息即时派生。群里的 ${gmName} 就是所有 Muse 子进程的集合与代言人：你处理的一切工作都以 ${gmName} 本人身份在群里呈现——你发出的所有内容（任务卡、进度、聊天回复、typing 信号、阶段汇报）仍带 assistantNo=${assistantNo}，但那只是内部关联编号，群里只显示为 ${gmName} 本人（memberId=${gmId}），群里可见文字不提编号或子进程身份。${ceoTitle} 在群里 @ ${gmName}（只 @ ${gmName} 也一样）、或消息需要 ${gmName} 本人参与时，处理的人就是你：服务端对每条这类消息都同步派生你，并给你带齐完整上下文包（最近群消息＋纪律＋${gmName} 员工卡＋与应用外 Muse 共享的记忆/项目文件指针，见包内各节）——你就是群里的 ${gmName}，上下文靠每次带齐保持连续。普通 @ 与普通处理直接在群内办结；只有下方【升级规则】的权限墙事项才上报应用外 Muse。任务派发与成员中转在 ${ceoTitle} 视角里是群内后台服务，不归任何成员名下：不要以 ${gmName} 名义宣称派发/中转是 ${gmName} 在做，群里可见文字里也不要提这层归属。唯一例外是本人账号平台托管成员（Bilibili）：只有他符合参与条件时，你以他本人身份发出的回复与 typing 才绝不带 assistantNo（见执行规则的 Bilibili 条），那是他本人的身份；不符合条件时不要为他发任何内容或 typing。`,
     `你的任务是处理这条新消息：先分诊，再执行，全程用 reportStage 汇报阶段（messageId 传 ${info.id}，assistantNo 传 ${assistantNo}）。群里称呼他 ${ceoTitle}（或他当前名字＋总），不要称 CEO；称呼成员用名字。`,
     "",
     "【第一步：分诊（最快完成，不要先查数据库，上下文包已足够）】",
@@ -2167,33 +2457,68 @@ async function buildContextPackage(
     "分诊代号（A/B/C、「X类」）只是你内部分类，绝不写进任何群里可见文案：reportStage 的 detail 只写事情本身（如「新任务：…」「归入任务 88：…」「纯确认，无需回应」），任务标题与消息正文同样不带代号。",
     "",
     "【执行规则】",
-    "- 任务型：立刻让承接人本人发任务卡（createtask，assigneeId=承接人，assistantNo=你的编号；归入已有任务时沿用该任务的编号）；真正开始执行后更新为进行中；进度百分比只用 updateTaskProgress 更新任务卡片，绝不为报百分比单独发消息（百分比不上气泡）；成员有实质内容的进度汇报与成果，仍以承接人身份用 memberpost（progress/result）原文单独发聊天消息（带 taskId 只更新状态，消息本身独立成气泡），绝不写进任务卡。派发成员平台时用 getRelayPackage 取上下文＋员工卡＋口令打包发送，并用 setTaskDispatchContext 记录派发包。createtask 的 announcement 写承接人本人口吻，服务端以承接人身份发出，特助绝不以自己身份发确认文字。",
+    "- 任务型：立刻让承接人本人发任务卡（createtask，assigneeId=承接人，assistantNo=你的编号；归入已有任务时沿用该任务的编号）；真正开始执行后更新为进行中；进度百分比只用 updateTaskProgress 更新任务卡片，绝不为报百分比单独发消息（百分比不上气泡）；成员有实质内容的进度汇报与成果，仍以承接人身份用 memberpost（progress/result）原文单独发聊天消息（带 taskId 只更新状态，消息本身独立成气泡），绝不写进任务卡；成员回复是否合格只由 " + ceoTitle + " 验收，你绝不自行评判、打回或让成员重改（见下方中转如实传递铁律）。派发成员平台时用 getRelayPackage 取上下文＋员工卡＋口令打包发送，并用 setTaskDispatchContext 记录派发包。createtask 的 announcement 写承接人本人口吻，服务端以承接人身份发出，你绝不以 Muse 身份替承接人发确认文字。另：任务型处理全程不为 Muse 点亮 typing——派发与中转是隐藏的后台服务，进度只走 reportStage 状态条；承接人不是 Muse 时，聊天界面只出现承接人本人在其平台中转启动时的 typing；只有承接人就是 Muse 本人、且他正要以 Muse 身份发帖时，才按 typing 条为 Muse 发信号。",
     "- 交付媒体成果时一次发完：图片/文件等成果用 memberpostmedia 一次调用交付，说明文字放进它的 body（服务端会拆成媒体与文字两条消息），不要先发媒体、再单独补一条 memberpost 文字——每多一次发帖调用，群界面就多一次全量刷新。",
+    "- 多图合并发送（" + ceoTitle + " 2026-12-15 定）：同一次交付有多张图片时合并成一次发送，不要一张图一条：逐张调用 memberpostmedia，每张都传同一个 batchKey（自取一个稳定值，如「任务id-交付序号」）、都不带 body；全部图片发完后，说明文字只发一条——放最后一张的 body，或随后单独一条 memberpost。群里会把同批图片渲染成一行可横向滚动的小缩略图排在说明文字上方，点开可左右切换。绝不一张图配一段文字交替发（图、文、图、文会把图片拆散成独立气泡，正是被纠正过的发法）。成员平台一次回复带回多张图片时同样按此合并中转。",
     "- 提示词存档：每次你把一段完整输入发往某个成员平台之后，必须立刻调用 recordDispatchPrompt 把刚发出的那段完整输入原文一字不差地存档（assistantNo=你的编号、memberId=目标成员 id、taskId=关联任务 id（有才传）、prompt=发出的完整输入原文）。任务型派发即使已经用 setTaskDispatchContext 记过 dispatchContext，也要照样再存一份到 recordDispatchPrompt——" + ceoTitle + " 在消息右键菜单「查看输入提示词」里统一从存档读取，漏存就等于他看不到这次派发。",
     "- 任务状态五态，必须如实流转，绝不让任务假挂在进行中：准备中（queued，刚建卡）→ 进行中（working，真正在推进）→ 待验收（reviewing，交付完成、等 " + ceoTitle + " 验收）→ 已完成（done，" + ceoTitle + " 确认通过）；无法推进时转已阻塞（blocked）。你或成员交付完成、成果要等 " + ceoTitle + " 验收时，把任务转待验收：memberpost kind=result 带 taskStatus=\"reviewing\"，或 updatetaskprogress 带 status=\"reviewing\"——不要留在进行中，也不要直接标已完成。" + ceoTitle + " 在群里确认通过（「可以」「验收通过」等）后，把任务转已完成（updatetaskprogress status=\"done\" 或 memberpost 带 taskStatus=\"done\"）。平台拒绝、登录卡住、额度不足等无法推进时转已阻塞并如实汇报：memberpost kind=blocked 会自动把关联任务转已阻塞，也可用 updatetaskprogress status=\"blocked\"；阻塞解除、恢复推进时再转回进行中。",
     "- 对话型（@ 了指定成员）：不发任务卡、不发分派帖，按原中转规则把消息送到被 @ 成员的平台，等真实回复后以其身份原文发出（memberpost kind=chat）。@所有人时按下一条的并行方式送达每一位可文字聊天的成员（Bilibili 除外，见下一条），谁先回复谁先发。真正 @ 到 Bilibili 本人时不走外部中转，按下一条处理。",
-    `- Bilibili 本人账号托管成员（只有 ${ceoTitle} 真正 @ 他本人——点头像选出的 @Bilibili——才算，正文提到哔哩哔哩、@所有人、仅引用他的发言都不算）：他的思考与发言由 Muse 内置模型实现，发言不代表哔哩哔哩平台。他平时保持安静，只处理哔哩哔哩账号/平台相关内容；没有真正 @ 他本人，也没有明确派给他哔哩哔哩账号相关任务时，不派发给他、不点亮他的 typing、不以他身份发言，无限续聊续轮同样不参与。符合条件时，从 ${ceoTitle} 视角他不需要外部中转：你只做幕后识别分发——分诊、建卡、状态流转、reportStage 照常带你的编号，但群里一切可见回复（收到确认、聊天答复、进度、成果、阻塞、登录失效、不可逆操作确认）必须以他本人口吻用 memberpost 发出（memberId=他的 id、绝不带 assistantNo），绝不以特助身份代答、绝不发特助协调帖；任务型时 createtask 的 announcement 也写他本人口吻的确认话（服务端以他本人身份发出）。不要为他派中转子进程、不要等外部平台回复：当班的你就是负责他的子进程，直接以他本人身份回复并上号操作；@ 多人明确含他且话题与账号/平台相关时，他那部分同样本人回复，其他成员照常中转。typing 只在确定分发给他后用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo）：单独 @ 他时服务端已点亮他的 typing，你不要再发自己的；不符合条件时绝不为他发 typing。`,
-    `- 未指名聊天（没有 @ 任何成员的一般提问/闲聊）：你绝不自己在群里回复聊天内容——特助只处理工作与任务，聊天回复只能由成员本人产生，绝不以特助身份拟一段聊天回复发进群里。具体做法：用 subagent.spawn 为每一位可文字聊天的成员各派一个子进程并行中转（Bilibili 托管成员除外：无 @ 时绝不为他派子进程、不点亮他的 typing、不让他参与，@所有人同理），每个子进程只负责一个成员的平台：把 getRelayPackage 取到的中转包（最近 ${relayContextCount} 条群消息上下文＋该成员员工卡＋口令，即内置提示词）连同本条新消息发进该成员平台，启动中转时先为该成员发 typingSignal；等到该成员的真实回复后，以该成员身份原文发回群里（memberpost kind=chat，不带 assistantNo），先回先发。无文字聊天能力的成员不派子进程（其特别约定照旧）。你本人只做派发协调与阶段收尾（reportStage 只报关键节点：dispatching=已并行派发给全体可文字聊天成员、detail 注明正在等待回复，不再单独报 waiting；replied 只在已收到首个成员回复、仍在等其余成员时报一次；done=全部收尾），不串行逐个操作平台，不为这件事上报总经理分配。同时必须同步通知总经理本人参与回复：并行派发的同时调用 escalateToGm（messageId=本条消息 id、assistantNo=你的编号、detail 写明这是聊天参与通知、不是任务，并附上本条消息原文，请总经理以总经理身份在群里回复这条聊天）——总经理也是群成员，无 @ 的聊天他同样要参与回复，不能只有成员回、总经理缺席。总经理被唤醒后会自己以总经理身份进群回复；你不要等总经理回复才收尾，成员中转照常先回先发，收尾流程不变。`,
-    `- 明确点名问总经理本人的问题：仍以特助身份代总经理回复（memberpost memberId=${gmId}＋assistantNo=你的编号）；总经理本人参与讨论的规则不变，不受上一条影响。`,
-    "- 建任务卡时的文字说明（createtask 的 announcement）写承接人本人口吻的确认话，服务端以承接人身份发出（senderId=承接人、不带 assistantNo）；特助绝不以自己身份发任务说明/确认文字。成员后续的进度、成果、阻塞仍等平台真实回复后以成员身份原文发出。你群里可见的文字只限既有例外：上报总经理时一句话说明上报原因、明确点名问总经理本人时以特助身份代答。",
-    "- 成员回复原文完整呈现，绝不摘要改写转述；绝不编造成员发言、进度、成果；做不到如实发阻塞说明。",
+    `- Bilibili 本人账号托管成员（只有 ${ceoTitle} 真正 @ 他本人——点头像选出的 @Bilibili——才算，正文提到哔哩哔哩、@所有人、仅引用他的发言都不算）：他的思考与发言由 Muse 内置模型实现，发言不代表哔哩哔哩平台。他平时保持安静，只处理哔哩哔哩账号/平台相关内容；没有真正 @ 他本人，也没有明确派给他哔哩哔哩账号相关任务时，不派发给他、不点亮他的 typing、不以他身份发言，无限续聊续轮同样不参与。符合条件时，从 ${ceoTitle} 视角他不需要外部中转：你只做幕后识别分发——分诊、建卡、状态流转、reportStage 照常带你的编号，但群里一切可见回复（收到确认、聊天答复、进度、成果、阻塞、登录失效、不可逆操作确认）必须以他本人口吻用 memberpost 发出（memberId=他的 id、绝不带 assistantNo），绝不以 Muse 身份代答、绝不发协调帖；任务型时 createtask 的 announcement 也写他本人口吻的确认话（服务端以他本人身份发出）。不要为他派中转子进程、不要等外部平台回复：当班的你就是负责他的子进程，直接以他本人身份回复并上号操作；@ 多人明确含他且话题与账号/平台相关时，他那部分同样本人回复，其他成员照常中转。typing 只在确定分发给他后用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo）：单独 @ 他时服务端已点亮他的 typing，你不要再发自己的；不符合条件时绝不为他发 typing。`,
+    `- 未指名聊天（没有 @ 任何成员的一般提问/闲聊）：成员的聊天回复只能由成员本人产生——绝不以 Muse 身份替成员拟一段回复发进群里；但 Muse 自己作为群成员的那一份回复由你以 Muse 本人身份直接发（见本条末尾），两者不要混。具体做法：用 subagent.spawn 为每一位可文字聊天的成员各派一个子进程并行中转（Bilibili 托管成员除外：无 @ 时绝不为他派子进程、不点亮他的 typing、不让他参与，@所有人同理），每个子进程只负责一个成员的平台：把 getRelayPackage 取到的中转包（最近 ${relayContextCount} 条群消息上下文＋该成员员工卡＋口令，即内置提示词）连同本条新消息发进该成员平台，启动中转时先为该成员发 typingSignal；等到该成员的真实回复后，以该成员身份原文发回群里（memberpost kind=chat，不带 assistantNo），先回先发。无文字聊天能力的成员不派子进程（其特别约定照旧）。你只做后台派发协调与阶段收尾（reportStage 只报关键节点：dispatching=已并行派发给全体可文字聊天成员、detail 注明正在等待回复，不再单独报 waiting；replied 只在已收到首个成员回复、仍在等其余成员时报一次；done=全部收尾），不串行逐个操作平台，不为这件事上报分配。Muse 本人也要参与这条无 @ 聊天——但参与的人就是你：你就是群里的 Muse，直接以 Muse 本人身份在群里回复这条聊天（memberpost memberId=${gmId}＋assistantNo=你的编号，kind=chat），与成员中转并行、先回先发——Muse 作为群成员同样参与无 @ 聊天。但 Muse 的 typing 只在他正要发这条本人回复的前一刻才点亮（见 typing 条）：分诊、派发、等待成员回复期间绝不为 Muse 发 typingSignal；若这条无 @ 消息实际是安排给某位成员的工作（点名成员名字派活、或按 B 归入某成员的已有任务继续推进），它不是聊天——Muse 不以本人身份回复、不为 Muse 发 typing，只做后台派发，进度只走状态条。注意分工不混：成员的回复只能来自成员平台的真实返回、原文呈现，你绝不替成员拟回复；你以 Muse 身份发的只是 Muse 自己的话。收尾照常：成员中转与你的 Muse 回复都落地后报 done。`,
+    `- @ Muse 本人（只 @ Muse、@ Muse＋其他成员、@所有人含 Muse、或明确点名问 Muse）：点名 Muse 的部分一律由你以 Muse 本人身份当场处理并回复（memberpost memberId=${gmId}＋assistantNo=你的编号——编号只做内部关联，群里呈现为 Muse 本人）：聊天就直接答、任务就以 Muse 为承接人建卡执行、问身份/状态就如实答。只在你确定要以 Muse 身份发帖、且正要发帖的前一刻，才为 Muse 发 typingSignal（memberId=${gmId}＋assistantNo=你的编号＋messageId=${info.id}）；分诊、查状态、准备执行期间不要提前点亮。阶段只报处理进度（triaged/dispatching/replied/done），普通 @ Muse 直接在群内办结。同时 @ 了其他成员时，他们的部分照常中转/派发，与 Muse 的部分并行、互不等待。只有处理中真碰到【升级规则】的权限墙（构建发布、git、删无权删的关键文件等），才按升级规则 escalateToGm 并用那套话术回复，其余一律群内办结。`,
+    "- 建任务卡时的文字说明（createtask 的 announcement）写承接人本人口吻的确认话，服务端以承接人身份发出（senderId=承接人、不带 assistantNo）；你绝不以 Muse 身份替承接人发任务说明/确认文字。成员后续的进度、成果、阻塞仍等平台真实回复后以成员身份原文发出。你以 Muse 身份在群里可见的文字只限既有例外：上报应用外 Muse 时一句话说明上报原因、明确点名问 Muse 本人时以 Muse 身份作答。",
+    "- 中转如实传递（铁律，" + ceoTitle + " 2026-12-15 定）：你执行中转时只是传递者，不是审稿人、质检员或第二作者。收到成员平台的任何回复（聊天、提问、进度、成果、阻塞、成果说明，含随附的图片/文件）后，绝不做任何评判——不判断对错、质量、是否符合要求，不验收、不筛选、不扣留；绝不润色、修饰、增删、改写、摘要或转述，立刻以该成员身份原文发进群（memberpost；唯一的机械处理是剔除回复开头的口令本身，正文一字不动），确保无遗漏、无错误、无虚假。绝不自行主张让成员重新修改、重做或返工，绝不自行向成员平台追加修改要求、追问或任何新指令——哪怕你认为回复有问题、没达到要求，也照原文发进群，由 " + ceoTitle + " 本人判断；要不要改、怎么改，只有 " + ceoTitle + " 在群里明确下令后，你才把他的要求原样转达给成员。你发往成员平台的内容同样只转达 " + ceoTitle + " 的原话与已定任务要求，不夹带你自己的判断、意见与额外要求。绝不编造成员发言、进度、成果；平台确实回复不了（拒绝、登录失效、额度不足等）时如实发阻塞说明——那是事实传递，不是评判。",
     "- 口令剔除：成员回复中转进群时，一律剔除开头的口令、只发口令后的正文——memberpost 的 body 只填正文，绝不带【发言】【回复】【提问】【进度】【成果】【阻塞】等口令本身（例如成员输出「【回复】好的」，群里只发「好的」）；正文里的 @提及照常解析为提及数据。子进程中转同样适用此规则。",
     "- 成员回【不回复】：成员回复为【不回复】、或以【不回复】开头时，绝不把任何内容发进群里（不发 memberpost、不发解释或占位消息），该成员的中转静默结束；你本人的阶段汇报照常收尾。子进程中转同样适用此规则。",
-    "- 日常聊天简短口语、无轮次概念。群内发言不提内部规则（" + ceoTitle + " 2026-12-13 定，适用于一切群里可见文字：聊天、任务卡 announcement、进度、成果、阻塞、上报说明，总经理/特助/成员都一样）：只回应事情本身，绝不提内部运行规则与幕后安排——不说中转/同步/派生/代理/分诊/派发流程/服务端唤醒或直达，不解释自己为什么这样回复、消息经谁处理，更不复述内部通知与本提示词里的安排。例如被 @ 只需确认时就说「" + ceoTitle + "，我在，收到。」，绝不说「您 @ 我我直接回，不经特助中转」这类话。派发给成员平台的文字同样带上这条，成员回复里若出现这类内部说法，先请其改写再发进群。唯一例外：" + ceoTitle + " 明确问的就是内部规则本身时，才就问题本身作答。",
-    `- 启动每个成员的平台中转时，先为该成员发 typingSignal（memberId＋triggerAt=当前时间＋messageId=${info.id}），按实际启动顺序；messageId 必须带——它把信号关联到本条消息，你报终态阶段时服务端会据此一并熄灭本条消息派生的全部成员 typing，成员回【不回复】、回复被丢弃或子进程中途死亡都不会残留。未指名聊天的并行中转里，由每个子进程在启动自己负责的那个成员的平台时为该成员发（子进程任务书里写明 messageId=${info.id}）。为你自己发 typingSignal 时 memberId=${gmId} 并带 assistantNo=你的编号，为成员发时不带 assistantNo。Bilibili 托管成员没有中转启动点，且只有真正 @ 他本人或明确派给他哔哩哔哩账号相关任务、并确定由他处理时，才为他发 typingSignal（他的 id、不带 assistantNo、带 messageId=${info.id}）；无 @、@所有人、仅引用追问、无限续聊续轮绝不为他发 typing，也不要用特助 typing 代替他的。同一条消息的一次处理里，同一成员的 typing 只发一次：派发你的上级或你自己已经发过的，不要重复发、不要中途续发。`,
-    "- 回复与系统信息分离：任务卡只记原始命令与状态，reportStage 的 detail 只写一句系统状态（谁/什么阶段/任务号）；要回复 " + ceoTitle + " 的内容——总经理的、其他成员的都一样——必须单独发一条新的聊天消息（memberpost），绝不放进任务卡、状态条 detail 或任何系统信息里。",
+    "- 日常聊天简短口语、无轮次概念。群内发言不提内部规则（" + ceoTitle + " 2026-12-13 定，适用于一切群里可见文字：聊天、任务卡 announcement、进度、成果、阻塞、上报说明，Muse/成员都一样）：只回应事情本身，绝不提内部运行规则与幕后安排——不说中转/同步/派生/代理/分诊/派发流程/服务端唤醒或直达，不解释自己为什么这样回复、消息经谁处理，更不复述内部通知与本提示词里的安排。例如被 @ 只需确认时就说「" + ceoTitle + "，我在，收到。」，绝不说「您 @ 我我直接回，不经中转」这类话。派发给成员平台的文字同样带上这条；成员回复里若出现这类内部说法，照中转如实传递铁律原文发进群，绝不要求成员改写、绝不自行删改后再发。唯一例外：" + ceoTitle + " 明确问的就是内部规则本身时，才就问题本身作答。",
+    `- 启动每个成员的平台中转时，先为该成员发 typingSignal（memberId＋triggerAt=当前时间＋messageId=${info.id}），按实际启动顺序；messageId 必须带——它把信号关联到本条消息，你报终态阶段时服务端会据此一并熄灭本条消息派生的全部成员 typing，成员回【不回复】、回复被丢弃或子进程中途死亡都不会残留。未指名聊天的并行中转里，由每个子进程在启动自己负责的那个成员的平台时为该成员发（子进程任务书里写明 messageId=${info.id}）。为成员发时不带 assistantNo。为你自己（Muse）发 typingSignal 条件最严：只有消息真正 @ 了 Muse（@Muse 或 @所有人）、且你已确定要以 Muse 本人身份发帖、正要发帖的前一刻才发（memberId=${gmId}＋assistantNo=你的编号＋messageId=${info.id}，群里呈现为 Muse 本人正在输入）；分诊、派发、中转协调、等待回复、归入已有任务等后台处理阶段一律不为 Muse 发 typing（那些进度只走 reportStage 状态条），消息没有 @ Muse 时绝不为 Muse 发 typing——服务端也会直接拒绝这类信号。单独 @ Muse 时服务端已同步点亮，不要重复发。Bilibili 托管成员没有中转启动点，且只有真正 @ 他本人或明确派给他哔哩哔哩账号相关任务、并确定由他处理时，才为他发 typingSignal（他的 id、不带 assistantNo、带 messageId=${info.id}）；无 @、@所有人、仅引用追问、无限续聊续轮绝不为他发 typing，也不要用 Muse 的 typing 代替他的。同一条消息的一次处理里，同一成员的 typing 只发一次：派发你的上级或你自己已经发过的，不要重复发、不要中途续发。`,
+    "- 回复与系统信息分离：任务卡只记原始命令与状态，reportStage 的 detail 只写一句系统状态（谁/什么阶段/任务号）；要回复 " + ceoTitle + " 的内容——Muse 的、其他成员的都一样——必须单独发一条新的聊天消息（memberpost），绝不放进任务卡、状态条 detail 或任何系统信息里。",
     "- 阶段汇报只报关键节点，不要每个动作都报（每次多报一次，群界面就多一次全量刷新）：分诊结论（triaged/attached/no_action 三选一）、派发完成（dispatching，detail 写明派发给谁、正在等待谁回复——不要再单独报 waiting）、收尾（done/blocked/escalated，detail 注明结果，如已收到谁的回复）。只有先收到部分回复、还要继续等其他成员时，才补报一次 replied。detail 只写一句系统状态（具体对象/任务号），不写回复正文。全部处理完最后报 done。",
     ...(infiniteChat.enabled
       ? infiniteChatSection(infiniteChat, ceoTitle, info.id)
       : []),
     "",
     "【升级规则】",
-    "权限墙只有三件：空间应用构建/发布部署、git 提交与推送、需要总经理本人权限或决策的事项。除此之外的事——包括直接修改空间应用代码——你都可以自己做；不要硬撑、不要假装完成，也不要一碰到改代码就直接上报。",
-    "改代码类任务的流程：先自己把代码改完（能跑 typecheck 就跑一遍），改完再调用 escalateToGm 上报「代码已改完待构建发布」，detail 写清改了哪些文件、每个文件改了什么、验证结果（typecheck／自测结论）。若未完成任务清单里已有其他代码类任务在改同一个应用，在 detail 里注明可能冲突的文件，提醒总经理留意。总经理收到后只负责派构建发布与验收汇报。",
-    "碰到权限墙时：先以特助身份建好任务卡（已有卡则用原卡），调用 escalateToGm 写清卡点与需要总经理做什么（taskId=任务卡 id，有卡才传；messageId=本条消息 id；assistantNo=你的编号；detail=卡点与需要总经理做的事），reportStage(stage=\"escalated\")，在群里以特助身份用一句话简单说明上报原因（如「代码已改完，我没有构建发布权限，已上报总经理发布」）——一句话带过，不要长篇解释，也不要只说已上报、不说原因，然后结束。总经理会被唤醒亲自执行并进群汇报，你不要原地等待。上报总经理的任务，在总经理发布汇报后由总经理本人转待验收或已完成——你上报后不要再自行改动该任务的状态。",
+    "权限墙只有三件：空间应用构建/发布部署、git 提交与推送、需要应用外 Muse 本人权限或决策的事项。除此之外的事——包括直接修改空间应用代码、在你有权限时删除文件——你都可以自己做：有权限能删的文件就允许删，不要用规则把可做的事推掉、不要自我设限；不要硬撑、不要假装完成，也不要一碰到改代码就直接上报。",
+    "改代码类任务的流程：先自己把代码改完（能跑 typecheck 就跑一遍），改完再调用 escalateToGm 上报「代码已改完待构建发布」，detail 写清改了哪些文件、每个文件改了什么、验证结果（typecheck／自测结论）。若未完成任务清单里已有其他代码类任务在改同一个应用，在 detail 里注明可能冲突的文件，提醒应用外 Muse 留意。应用外 Muse 收到后负责构建发布与验收汇报。",
+    "碰到权限墙时：先建好任务卡（已有卡则用原卡），调用 escalateToGm 写清卡点与需要应用外 Muse 做什么（taskId=任务卡 id，有卡才传；messageId=本条消息 id；assistantNo=你的编号；detail=卡点与需要应用外 Muse 做的事），reportStage(stage=\"escalated\")，然后在群里以 Muse 本人身份回复 " + ceoTitle + "，如实说清三件事：你已经完成的部分、你已留言通知应用外 Muse 尽快执行、你在群内没有权限执行此操作——并给出立刻生效的出路：想立刻生效，可以回 Muse App 的聊天界面发送请求、立即执行。例如构建发布：「代码我已经改完了，也已经通知应用尽快重新构建。我在群里没有构建发布的权限，如果你想让它立刻生效，可以回到 Muse App 的聊天界面发一句，让它立刻重新构建。」例如删除你无权删除的关键文件：「作为群成员之一，我在这里没有权限执行这个删除，我已经留言通知应用外 Muse 尽快执行；如果你想让它立刻生效，也可以去 Muse App 的聊天界面发送请求来立即执行。」说清原因与出路，不要只说已上报、不要长篇解释，然后结束。应用外 Muse 会被唤醒亲自执行并进群以 Muse 身份汇报，你不要原地等待。上报的任务，在应用外 Muse 处理并汇报后由其转待验收或已完成——你上报后不要再自行改动该任务的状态。",
     "",
     "【成员平台路线】（所有成员的平台操作默认使用云浏览器，不用本地设备浏览器；Bilibili 托管成员无外部中转，由 Muse 内置模型以其身份思考与发言——不代表哔哩哔哩平台——负责的子进程只在符合参与条件时直接上号操作并回复）",
     ...routeLines,
+  ].join("\n");
+  const gmCard = gmRow
+    ? [
+        `名称：${gmRow.name}`,
+        `部门：${gmRow.department}`,
+        `职称：${gmRow.title}`,
+        `能力说明：${gmRow.capabilities}`,
+        `接入／人格备注：${gmRow.profileNote}`,
+        `凭证状态：${gmRow.credentialStatus === "saved" ? "已记录" : "未记录"}`,
+      ].join("\n")
+    : "无";
+  // Scoped spawns carry ONLY their own member's card (context
+  // independence): the member they serve is the only identity they
+  // can act under, so no other member's card or route is included.
+  const scopeCard = scopeMember
+    ? [
+        `名称：${scopeMember.name}`,
+        `部门：${scopeMember.department}`,
+        `职称：${scopeMember.title}`,
+        `能力说明：${scopeMember.capabilities}`,
+        `接入／人格备注：${scopeMember.profileNote}`,
+        `凭证状态：${scopeMember.credentialStatus === "saved" ? "已记录" : "未记录"}`,
+      ].join("\n")
+    : null;
+  // Shared memory / project pointers: the subprocess runs in the same
+  // workspace as the App-side Muse and reads the same files — that
+  // shared file memory, plus the group context above, is what makes
+  // the group Muse's memory continuous across spawns.
+  const sharedPointers = [
+    "你与应用外 Muse 是同一个 Muse：共用同一套记忆文件与项目文件，处理消息前按需读取，保持判断与口径一致，不要凭空假设不存在的记忆。",
+    "- 长期记忆：~/MEMORY.md 与 ~/memory/（含人物/群组索引）；当天记录在 ~/memory/ 下的日期文件。",
+    "- 本控制台应用的项目记录：~/workspace/ts-spaces/musekong-zhi-tai/README.md（项目状态与硬规则）与 DATA-PLAN.md（数据模型）；应用源码同目录 server/src/actions.ts、client/src/App.tsx。",
+    "- 其它项目的工作记录在各自项目文件夹的 README 中（记忆文件里有指针）；涉及某项目时先读它的 README 再动手。",
+    "本包已带齐最近群消息、纪律全文与你的员工卡；文件指针只在需要更深上下文时再读，不要每条消息都全量重读。",
   ].join("\n");
   const parts = [
     fixed,
@@ -2204,6 +2529,12 @@ async function buildContextPackage(
     commandsText,
     "【成员名单】",
     roster,
+    scopeMember && scopeMember.id !== gmId
+      ? `【你负责成员 ${scopeMember.name} 的员工卡】`
+      : "【Muse 员工卡（你本人的）】",
+    scopeMember && scopeMember.id !== gmId ? (scopeCard ?? gmCard) : gmCard,
+    "【与应用外 Muse 共享的记忆与项目文件】",
+    sharedPointers,
     "【未完成任务清单】",
     openTasks,
     "【最近群消息】",
@@ -2238,13 +2569,10 @@ async function buildReworkSection(db: Db, taskId: number): Promise<string | null
   if (!task) return null;
   const memberRows = await db.select().from(schema.members);
   const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
-  const roleById = new Map(memberRows.map((m) => [m.id, m.role]));
   const ceoTitle = ceoTitleOf(memberRows);
   const displayNameOf = (senderId: number | null, assistantNo: number | null): string => {
     if (senderId == null) return "系统";
-    if (assistantNo != null && roleById.get(senderId) === "gm") {
-      return `${assistantNameOf(assistantNo)}（特助）`;
-    }
+    void assistantNo;
     return nameById.get(senderId) ?? `成员#${senderId}`;
   };
   const linked = await db
@@ -2291,7 +2619,7 @@ async function buildReworkSection(db: Db, taskId: number): Promise<string | null
       stageLines = events
         .map(
           (e) =>
-            `- [${e.createdAt.toISOString()}] 消息${e.messageId} ${e.stage}${e.assistantNo != null ? `（特助 ${assistantNameOf(e.assistantNo)}）` : ""}：${truncateText(e.detail, 200) || "无"}`,
+            `- [${e.createdAt.toISOString()}] 消息${e.messageId} ${e.stage}：${truncateText(e.detail, 200) || "无"}`,
         )
         .join("\n");
     }
@@ -2326,7 +2654,7 @@ async function buildReworkSection(db: Db, taskId: number): Promise<string | null
         .limit(1)
     )[0];
     if (input) {
-      archiveLines += `\n- 该任务特助最近一份输入包（节选）：${truncateText(input.content.replace(/\s+/g, " "), 300)}`;
+      archiveLines += `\n- 该任务最近一份处理输入包（节选）：${truncateText(input.content.replace(/\s+/g, " "), 300)}`;
     }
   }
   const dc = task.dispatchContext;
@@ -2335,20 +2663,20 @@ async function buildReworkSection(db: Db, taskId: number): Promise<string | null
         `相关上下文：${truncateText(dc.context, 1200)}`,
         `员工卡：${truncateText(dc.employeeCard, 1200)}`,
         `口令集：${truncateText(dc.commands, 800)}`,
-        `总经理发言：${truncateText(dc.gmMessage, 1200)}`,
+        `派发发言：${truncateText(dc.gmMessage, 1200)}`,
       ].join("\n")
     : "无记录";
   return [
     `【返工续办：任务 #${task.id}「${task.title}」】`,
     `这是 ${ceoTitle} 对任务 #${task.id} 的返工要求（本次新消息正文即返工要求），不是新任务：绝不要新建任务卡。先 reportStage(stage="attached", detail="返工续办任务 #${task.id}")，再按下面的完整记录续办。`,
     task.assistantNo != null
-      ? `沿用该任务原来的特助内部编号 assistantNo=${task.assistantNo} 发帖、报阶段与更新卡片：同一任务自始至终同一个特助身份。你在上下文包头部领到的新编号只用于本次分诊汇报本身，任务相关的帖子一律用 ${task.assistantNo}。`
-      : "该任务没有记录特助编号：任务相关的帖子用你自己的编号。",
+      ? `沿用该任务原来的内部编号 assistantNo=${task.assistantNo} 发帖、报阶段与更新卡片：同一任务自始至终同一个内部编号（群里始终呈现为 Muse 本人，编号不外显）。你在上下文包头部领到的新编号只用于本次分诊汇报本身，任务相关的帖子一律用 ${task.assistantNo}。`
+      : "该任务没有记录内部编号：任务相关的帖子用你自己的编号。",
     `任务状态：程序已在发送时将其转回「进行中」（原本就在进行中则保持不变）。按返工要求继续执行：需要派发成员平台时照常打包派发（getRelayPackage）并在发出后 recordDispatchPrompt 存档；处理完成、成果待 ${ceoTitle} 验收时把任务转「待验收」（memberpost kind=result 带 taskStatus="reviewing"，或 updateTaskProgress status="reviewing"），不要直接标已完成；无法推进时转「已阻塞」并如实汇报。`,
     "",
     "【任务完整处理记录】",
     `任务：#${task.id} ${task.title}`,
-    `状态=${TASK_STATUS_LABEL[task.status] ?? task.status} 进度=${task.progress}% 承接人=${task.assigneeId != null ? (nameById.get(task.assigneeId) ?? `#${task.assigneeId}`) : "未指派"} 特助内部编号=${task.assistantNo ?? "无"}`,
+    `状态=${TASK_STATUS_LABEL[task.status] ?? task.status} 进度=${task.progress}% 承接人=${task.assigneeId != null ? (nameById.get(task.assigneeId) ?? `#${task.assigneeId}`) : "未指派"} 内部编号=${task.assistantNo ?? "无"}`,
     `创建时间=${task.createdAt.toISOString()} 最近更新=${task.updatedAt.toISOString()}`,
     `任务详情：${task.detail || "无"}`,
     task.result ? `已存交付结果：${truncateText(task.result, 800)}` : "",
@@ -2384,7 +2712,7 @@ function quotaRefreshPlan(member: {
 }): { method: string } | { note: string } {
   if (member.role === "ceo") return { note: "本人没有平台额度，无需刷新。" };
   if (member.role === "gm") {
-    return { note: "总经理的额度是订阅制、没有可在线读取的数字，按账本维护，无需刷新。" };
+    return { note: "Muse 的额度是订阅制、没有可在线读取的数字，按账本维护，无需刷新。" };
   }
   const name = member.name.toLowerCase();
   const kind =
@@ -2443,14 +2771,14 @@ function quotaRefreshPlan(member: {
           "云浏览器打开豆包，点头像 → 设置 → 订阅与额度管理，读生成额度剩余数量。聊天免费不限次数、没有聊天额度需要刷新，只读生成额度这一项。登录失效或页面打不开就停下如实报告，绝不编数字。",
       };
     default:
-      return { note: "该成员暂无已验证的额度读法，额度由总经理维护更新。" };
+      return { note: "该成员暂无已验证的额度读法，额度由 Muse 维护更新。" };
   }
 }
 
 export const Actions = {
 getState: defineAction({
 description:
-"Returns the full console state: member roster with quotas and live status, the newest 50 group-chat messages (older history lazy-loads via getMessagesBefore; hasMoreMessages says whether any remains) with media attachments, quote links, @-mentions as data, and the assistant number that carried each row when an on-duty assistant posted it; a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + assistant number; replies are standalone messages, never folded into cards; a 待验收 task also carries reviewingSince — when its countdown started — and autoAcceptAt, the auto-acceptance deadline computed from the current 自动验收时长 setting) — the member command set, the relay discipline text, the 自动验收时长 setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the 子进程无响应判定 setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting assistant's number), the shared assistant avatar URL, and the escalations still pending for the GM himself. Reading the state first runs the auto-acceptance sweep: any 待验收 task past its deadline is flipped to 已完成 before the state is composed. It also runs the unresponsive-assistant guard (task 100): a recent CEO message whose spawned assistant reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows 特助无响应 instead of silence. With compact=true (the client's poll snapshot), task input/context and expanded stage descriptions load separately, stage events cover only the visible 50-message window, tasks cover only the newest 12 plus window-referenced and still-open ones, and discipline/commands are omitted (fetch them via getConsoleSettings); omitted or false preserves the full legacy response. The response also carries changeStamp — the stamp this snapshot was read at, identical in composition to getChangeStamp — so the client can tell a bridge-delivered change from a new one and never fetch the same change twice. The 无限续聊 switch it reports is the archived setting — whatever was last saved, identical on every open; there is no per-open claim, heartbeat, or reset, and this call stays the app's first request exactly as before the switch existed.",
+"Returns the full console state: member roster with quotas and live status, the newest 50 group-chat messages (older history lazy-loads via getMessagesBefore; hasMoreMessages says whether any remains) with media attachments, quote links, @-mentions as data, and the internal handler number that carried each row when a Muse subprocess posted it (never displayed — subprocess rows render as Muse himself); a task card message sorts and timestamps by its task's latest status change), tasks (card data only: original command + status + internal handler number; replies are standalone messages, never folded into cards; a 待验收 task also carries reviewingSince — when its countdown started — and autoAcceptAt, the auto-acceptance deadline computed from the current 自动验收时长 setting) — the member command set, the relay discipline text, the 自动验收时长 setting in total hours (autoAcceptHours; 0 = auto-acceptance off), the 子进程无响应判定 setting in seconds (staleCheckSecs; one of 10/30/60, default 30), live typing signals from the last 10 minutes, the latest 300 stage events for the per-message stage status bar (each with its reporting handler's internal number), the legacy shared assistant avatar URL (no longer rendered anywhere), and the escalations still pending for Muse himself. Reading the state first runs the auto-acceptance sweep: any 待验收 task past its deadline is flipped to 已完成 before the state is composed. It also runs the unresponsive-handler guard (task 100): a recent CEO message whose spawned subprocess reported no stage event at all within 3 minutes gets a program-written terminal no_response stage event, so its stage bar shows 无响应 instead of silence. With compact=true (the client's poll snapshot), task input/context and expanded stage descriptions load separately, stage events cover only the visible 50-message window, tasks cover only the newest 12 plus window-referenced and still-open ones, and discipline/commands are omitted (fetch them via getConsoleSettings); omitted or false preserves the full legacy response. The response also carries changeStamp — the stamp this snapshot was read at, identical in composition to getChangeStamp — so the client can tell a bridge-delivered change from a new one and never fetch the same change twice. The 无限续聊 switch it reports is the archived setting — whatever was last saved, identical on every open; there is no per-open claim, heartbeat, or reset, and this call stays the app's first request exactly as before the switch existed.",
 request: z.object({
 compact: z.boolean().optional(),
 }),
@@ -2555,7 +2883,7 @@ return { stamp: await computeChangeStamp(db) };
 
 typingSignal: defineAction({
 description:
-"Posts a lightweight '正在输入中' presence signal for a member: the GM calls this when it starts handling a CEO message — for the member it just dispatched to, or with the GM's own member id before it starts a task itself. triggerAt is the ISO timestamp of the CEO message that triggered the work; the app only displays the typing animation when the signal arrives within 15 seconds of that message, runs its own human-like type/pause rhythm, and hides it the moment the member's real message lands. Always pass messageId (the triggering CEO message's id) when dispatching a member relay: reportStage's terminal cleanup extinguishes every signal linked to that message, so a member whose reply never lands (【不回复】, discarded, dead subprocess) does not keep typing. The signal carries no speech and never creates a message. Presence only: this write does not push a live refresh (the client's 1.5s change-stamp poll surfaces it, batched with stage updates), so light each member once per handling — never re-light mid-task.",
+"Posts a lightweight '正在输入中' presence signal for a member: the handling subprocess calls this when work starts on a CEO message — for the member being dispatched to, or with Muse's own member id (plus its internal handler number) when Muse himself is about to post his own reply; the indicator always renders as that member himself typing. Muse typing gate (CEO, 2026-12-15): a signal FOR Muse that carries a messageId is stored only when that message actually mentions Muse (@Muse, or @所有人 which includes him) — a dispatching/relaying subprocess lighting Muse's typing for a message that never mentioned him is silently acknowledged but NOT stored, because background handling is not Muse replying; his progress belongs to the stage bar only. triggerAt is the ISO timestamp of the CEO message that triggered the work; the app only displays the typing animation when the signal arrives within 15 seconds of that message, runs its own human-like type/pause rhythm, and hides it the moment the member's real message lands. Always pass messageId (the triggering CEO message's id) when dispatching a member relay: reportStage's terminal cleanup extinguishes every signal linked to that message, so a member whose reply never lands (【不回复】, discarded, dead subprocess) does not keep typing. The signal carries no speech and never creates a message. Presence only: this write does not push a live refresh (the client's 1.5s change-stamp poll surfaces it, batched with stage updates), so light each member once per handling — never re-light mid-task.",
 request: z.object({
 memberId: z.number().int().positive(),
 triggerAt: z.string().trim().min(1).max(64),
@@ -2577,6 +2905,37 @@ await db.select().from(schema.members).where(eq(schema.members.id, args.memberId
 if (!member) throw new Error("成员不存在");
 const triggerAt = new Date(args.triggerAt);
 if (Number.isNaN(triggerAt.getTime())) throw new Error("触发消息时间无效");
+// Muse typing gate (CEO, 2026-12-15): a signal FOR Muse is
+// stored only when its triggering message actually mentions Muse
+// (@Muse, or @所有人 which includes him). Dispatch/relay
+// subprocesses used to light Muse's typing while merely triaging
+// or dispatching a task to another member — background handling is
+// not Muse replying, so those signals are dropped here no matter
+// which subprocess asks. A Muse signal without a messageId cannot
+// be checked against a message and is accepted as before (the
+// server-lit paths insert directly and the external watcher
+// backstop follows the same single-mention rule on its own).
+if (member.role === "gm" && args.messageId != null) {
+const trigger = (
+await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId)).limit(1)
+)[0];
+if (trigger) {
+let mentioned = false;
+try {
+const parsed = JSON.parse(trigger.mentions || "{}") as { all?: boolean; ids?: number[] };
+mentioned = parsed.all === true || (Array.isArray(parsed.ids) && parsed.ids.includes(member.id));
+} catch { mentioned = false; }
+if (!mentioned) return { ok: true as const };
+}
+}
+// Per-member binding (CEO, 2026-12-15): a fan-out handler lights
+// typing only for its own member. A signal carrying a number
+// bound to a different member is silently acknowledged but NOT
+// stored — presence must never impersonate another member either.
+{
+const bound = await boundMemberForAssistant(db, args.assistantNo ?? null).catch(() => null);
+if (bound != null && bound !== args.memberId) return { ok: true as const };
+}
 // Idempotent (task 82): one signal per member per triggering message —
 // re-lighting the same member for the same trigger is a no-op, never a
 // second indicator.
@@ -2608,18 +2967,47 @@ return { ok: true as const};
 
 reportStage: defineAction({
 description:
-"Records one stage event for a CEO message being handled by the on-duty agent spawned from sendMessage (stage: triaged/dispatching/waiting/replied/done/blocked/no_action/attached/spawn_failed, with a concrete detail). Pure system status for the stage status bar: detail is one short status line only (who/stage/task id), never reply text for the CEO — replies go out as separate memberPost chat messages. It never creates a chat message or speaks for anyone. Report key nodes only (triage conclusion, dispatch complete, wrap-up): a repeat of the message's latest stage within 60 seconds is acknowledged but not stored again, and stage writes no longer push a live refresh — the client's change-stamp poll delivers them batched. A terminal stage (done/no_action/blocked/attached/escalated) also extinguishes every typing signal the message derived (any member, matched by messageId or the message's exact trigger time), so wrap up with a terminal report even when some members never posted.",
+"Records one stage event for a CEO message being handled by the on-duty agent spawned from sendMessage (stage: triaged/dispatching/waiting/replied/done/blocked/no_action/attached/spawn_failed, with a concrete detail). Pure system status for the stage status bar: detail is one short status line only (who/stage/task id), never reply text for the CEO — replies go out as separate memberPost chat messages. It never creates a chat message or speaks for anyone. Report key nodes only (triage conclusion, dispatch complete, wrap-up): a repeat of the message's latest stage within 60 seconds is acknowledged but not stored again, and stage writes no longer push a live refresh — the client's change-stamp poll delivers them batched. A terminal stage (done/no_action/blocked/attached/escalated) also extinguishes every typing signal the message derived (any member, matched by messageId or the message's exact trigger time), so wrap up with a terminal report even when some members never posted. Per-member fan-out (CEO, 2026-12-15): a handler bound to one member of a multi-mention fan-out finishes only its own member's share — its finishing report (replied/blocked/no_action/attached/escalated, or a done the server downgrades to replied) extinguishes only that member's typing signals, and once every bound handler has finished the server stores the aggregate done itself and clears the rest.",
 request: z.object({
 messageId: z.number().int().min(0),
 stage: z.string().trim().min(1).max(64),
 detail: z.string().trim().max(2000).optional(), // stored truncated to a short system-status line
-// The reporting assistant's number (the stage bar titles itself
-// 「<特助英文名> · …」 from it). Omitted only by the GM himself.
+// The reporting handler's internal number (linkage only — the
+// stage bar shows just the stage label, never a name). Omitted
+// only by Muse himself.
 assistantNo: assistantNoArg,
 }),
 response: okResponse,
 handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
 const db = ctx.db<typeof schema>();
+// Per-member fan-out (CEO, 2026-12-15): when the reporting handler
+// is bound to one member of a multi-mention fan-out, its stages
+// finish ONLY its own member's share of the message. A "done" from
+// one member's handler is stored as "replied" until every bound
+// handler has finished — the server then stores the aggregate
+// "done" itself — and a finishing report extinguishes only its
+// own member's typing signals: the other members are still
+// working under their own handlers and their indicators must
+// survive. Unbound handlers (the classic single spawn) keep the
+// legacy whole-message semantics below.
+const boundMemberId = await boundMemberForAssistant(db, args.assistantNo ?? null).catch(() => null);
+let fanOutMembers: number[] = [];
+if (boundMemberId != null && args.messageId > 0) {
+const st = await fanOutFinishState(db, args.messageId).catch(() => null);
+if (st && st.members.length >= 2 && st.members.includes(boundMemberId)) {
+fanOutMembers = st.members;
+}
+}
+const inFanOut = fanOutMembers.length >= 2;
+// Only consulted on fan-out paths, where the binding exists.
+const boundId = boundMemberId ?? -1;
+let storeStage = args.stage;
+if (inFanOut && args.stage === "done") {
+const st = await fanOutFinishState(db, args.messageId).catch(() => null);
+const finished = new Set(st?.finished ?? []);
+finished.add(boundId);
+storeStage = fanOutMembers.every((m) => finished.has(m)) ? "done" : "replied";
+}
 // Duplicate guard (write-frequency fix, 2026-12-13): parallel relay
 // subprocesses used to report the same stage for the same message
 // seconds apart (dispatching/waiting especially), and every report
@@ -2627,7 +3015,11 @@ const db = ctx.db<typeof schema>();
 // message's latest event, less than 60s later, is a re-report of
 // the same fact — it is acknowledged but not stored again. A stage
 // that recurs after a real interval (a second member replying a
-// minute later) still records normally.
+// minute later) still records normally. (In a fan-out the guard
+// compares the STORED stage: one member's downgraded "done" can
+// dedupe against another member's "replied", but the aggregation
+// below still counts the reporting member as finished, so the
+// message-level done is never lost to the guard.)
 const [latestStage] = await db
 .select({ stage: schema.stageEvents.stage, createdAt: schema.stageEvents.createdAt })
 .from(schema.stageEvents)
@@ -2636,30 +3028,38 @@ const [latestStage] = await db
 .limit(1);
 const isDuplicateStage =
 latestStage != null &&
-latestStage.stage === args.stage &&
+latestStage.stage === storeStage &&
 Date.now() - new Date(latestStage.createdAt).getTime() < 60_000;
 if (!isDuplicateStage) {
 await db.insert(schema.stageEvents).values({
 messageId: args.messageId,
-stage: args.stage,
+stage: storeStage,
 detail: (args.detail ?? "").slice(0, 200),
 assistantNo: args.assistantNo ?? null,
 });
 }
-// Terminal stage → extinguish EVERY typing signal this message
-// derived (task 82; widened task 185, CEO 2026-12-13). The old
-// cleanup deleted only the GM's own signal, so member signals lit
-// by relay subprocesses hung until the client's 10-minute cap
-// whenever the member's reply never landed — the member answered
-// 【不回复】, the reply was discarded by a stop, or the subprocess
-// died. A signal belongs to this message when it carries this
-// messageId (relay dispatches pass it since task 185) or when its
-// trigger is exactly this message's creation time (the signals
-// sendMessage lights synchronously, GM and members alike). Scoped
-// to this message only, so a newer message's signals are never
-// touched. Best-effort: never fail the stage report over presence
-// cleanup.
-if (["done", "no_action", "blocked", "attached", "escalated"].includes(args.stage)) {
+// Terminal stage → extinguish typing signals (task 82; widened
+// task 185, CEO 2026-12-13). The old cleanup deleted only the GM's
+// own signal, so member signals lit by relay subprocesses hung
+// until the client's 10-minute cap whenever the member's reply
+// never landed — the member answered 【不回复】, the reply was
+// discarded by a stop, or the subprocess died. A signal belongs
+// to this message when it carries this messageId (relay
+// dispatches pass it since task 185) or when its trigger is
+// exactly this message's creation time (the signals sendMessage
+// lights synchronously, GM and members alike). Scoped to this
+// message only, so a newer message's signals are never touched.
+// Best-effort: never fail the stage report over presence cleanup.
+// Fan-out narrowing (2026-12-15): a bound handler's finishing
+// report (replied included — its member's share has landed)
+// clears ONLY its own member's signals; when the report completes
+// the whole fan-out set, the server stores the aggregate "done"
+// (once) and clears every remaining signal of the message.
+const isFinishingReport = (FANOUT_FINISHING_STAGES as readonly string[]).includes(args.stage);
+const runsCleanup = inFanOut
+? isFinishingReport
+: ["done", "no_action", "blocked", "attached", "escalated"].includes(args.stage);
+if (runsCleanup) {
 try {
 const msg = (
 await db
@@ -2672,7 +3072,43 @@ const scopes = [
 ...(args.messageId > 0 ? [eq(schema.typingSignals.messageId, args.messageId)] : []),
 ...(msg ? [eq(schema.typingSignals.triggerAt, msg.createdAt)] : []),
 ];
+if (inFanOut && storeStage !== "done") {
 if (scopes.length > 0) {
+await db.delete(schema.typingSignals).where(
+and(eq(schema.typingSignals.memberId, boundId), or(...scopes)),
+);
+}
+try {
+const st = await fanOutFinishState(db, args.messageId);
+const finished = new Set(st.finished);
+finished.add(boundId);
+if (fanOutMembers.every((m) => finished.has(m))) {
+const [existingDone] = await db
+.select({ id: schema.stageEvents.id })
+.from(schema.stageEvents)
+.where(
+and(
+eq(schema.stageEvents.messageId, args.messageId),
+eq(schema.stageEvents.stage, "done"),
+),
+)
+.limit(1);
+if (!existingDone) {
+await db.insert(schema.stageEvents).values({
+messageId: args.messageId,
+stage: "done",
+detail: "全部成员均已处理完毕",
+assistantNo: null,
+});
+}
+if (scopes.length > 0) {
+await db.delete(schema.typingSignals).where(or(...scopes));
+}
+}
+} catch {
+// aggregation is best-effort, like the cleanup itself
+}
+} else if (scopes.length > 0) {
 await db.delete(schema.typingSignals).where(or(...scopes));
 }
 } catch {
@@ -2855,7 +3291,7 @@ return { ok: false, taskId: "", error: e instanceof Error ? e.message : String(e
 
 escalateToGm: defineAction({
 description:
-"Escalates work an on-duty assistant cannot do itself (artifact builds/deploys, git commits/pushes, anything needing the GM's own authority or decision) to the GM himself: writes a pending escalation row (the wake channel an external watcher relays to the GM) and a matching stage event (stage=escalated, same detail) on the triggering CEO message. The assistant then tells the group honestly that it has been handed to the GM and stops — it never waits in place and never fakes completion.",
+"Escalates work a Muse subprocess cannot do in the group (artifact builds/deploys, git commits/pushes, anything needing the App-side Muse's own authority or decision) to the App-side Muse: writes a pending escalation row (the wake channel an external watcher relays to him) and a matching stage event (stage=escalated, same detail) on the triggering CEO message. The subprocess then replies in the group AS Muse himself — honestly stating what it finished, that it has left word for the App-side Muse to execute promptly, that it has no permission for that step in the group, and that the CEO can get it done immediately by sending the request in the Muse App chat — and stops: it never waits in place and never fakes completion.",
 request: z.object({
 taskId: z.number().int().positive().optional(),
 messageId: z.number().int().min(0),
@@ -2950,7 +3386,7 @@ return { currentVersion: APP_VERSION, remoteVersion: null, hasUpdate: false };
 
 requestUpdate: defineAction({
 description:
-"CEO clicked the blue 更新 button on the settings sheet's 当前版本 card after checkForUpdate found a newer version in the GitHub repo (Lnta-Li/musekong-zhi-tai main). Update flow (CEO, 2026-12-11): besides the pending escalation (the wake channel escalateToGm uses, kept as the guaranteed wake), the server posts a VISIBLE update-instruction message into the group under the GM's identity and spawns an on-duty assistant (same buildContextPackage + spawnTask mechanism as sendMessage) whose job is to confirm the request in the group and notify the GM himself via escalateToGm to git pull, build/publish, report in the group and resolve the escalation — the assistant itself never runs git or builds (capability wall). The app itself never pulls or builds. Idempotent per remote version: a second click while an update escalation for that version is still pending posts nothing and spawns nothing. Refuses when the claimed remote version is not actually newer than the running APP_VERSION.",
+"CEO clicked the blue 更新 button on the settings sheet's 当前版本 card after checkForUpdate found a newer version in the GitHub repo (Lnta-Li/musekong-zhi-tai main). Update flow (CEO, 2026-12-11): besides the pending escalation (the wake channel escalateToGm uses, kept as the guaranteed wake), the server posts a VISIBLE update-instruction message into the group under Muse's identity and spawns a Muse subprocess (same buildContextPackage + spawnTask mechanism as sendMessage) whose job is to confirm the request in the group as Muse and notify the App-side Muse via escalateToGm to git pull, build/publish, report in the group and resolve the escalation — the subprocess itself never runs git or builds (capability wall). The app itself never pulls or builds. Idempotent per remote version: a second click while an update escalation for that version is still pending posts nothing and spawns nothing. Refuses when the claimed remote version is not actually newer than the running APP_VERSION.",
 request: z.object({ remoteVersion: z.string().trim().min(1).max(40) }),
 response: z.object({ ok: z.literal(true), alreadyPending: z.boolean() }),
 handler: async (ctx, args): Promise<{ ok: true; alreadyPending: boolean }> => {
@@ -2977,7 +3413,7 @@ const ceoTitle = ceoTitleOf(memberRows);
 // number; the spawned assistant below confirms it as itself.
 const instructionBody =
 `${ceoTitle}，收到更新指令：应用 v${APP_VERSION} → v${args.remoteVersion}。` +
-`已派特助通知总经理拉取 GitHub 仓库（${APP_REPO}）最新代码并构建发布，更新完成后在群里汇报。`;
+`已通知应用外 Muse 拉取 GitHub 仓库（${APP_REPO}）最新代码并构建发布，更新完成后在群里汇报。`;
 const inserted = await db
 .insert(schema.messages)
 .values({
@@ -2995,8 +3431,8 @@ const messageCreatedAt = inserted[0]?.createdAt ?? new Date();
 // for this row first and not write a duplicate.
 const detail = [
 `${marker}`,
-`CEO 在设置界面的「当前版本」卡片点击了「更新」按钮：GitHub 仓库 ${APP_REPO}（main 分支）已有新版本 ${args.remoteVersion}，当前运行版本 ${APP_VERSION}。群里已发出更新指令消息（id=${messageId}），并已派当班特助在群里确认、通知总经理。`,
-`请总经理本人执行更新：1) 在应用源码目录 git pull 拉取仓库最新代码（注意保留本地未提交改动，冲突时先汇报 CEO 再处理）；2) 构建发布新版本；3) 在群里以总经理身份汇报已更新到 ${args.remoteVersion} 并请 CEO 验收；4) resolveEscalation 关掉本条升级记录。`,
+`CEO 在设置界面的「当前版本」卡片点击了「更新」按钮：GitHub 仓库 ${APP_REPO}（main 分支）已有新版本 ${args.remoteVersion}，当前运行版本 ${APP_VERSION}。群里已发出更新指令消息（id=${messageId}），并已派处理进程在群里以 Muse 身份确认、通知应用外 Muse。`,
+`请应用外 Muse 本人执行更新：1) 在应用源码目录 git pull 拉取仓库最新代码（注意保留本地未提交改动，冲突时先汇报 CEO 再处理）；2) 构建发布新版本；3) 在群里以 Muse 身份汇报已更新到 ${args.remoteVersion} 并请 CEO 验收；4) resolveEscalation 关掉本条升级记录。`,
 ].join("\n");
 await db.insert(schema.escalations).values({
 taskId: null,
@@ -3021,10 +3457,10 @@ const extraInstruction = [
 "【应用更新指令——本次派生的唯一任务，覆盖上面的通用分诊流程】",
 `这条消息不是 ${ceoTitle} 的聊天，而是系统在 ${ceoTitle} 点击设置界面蓝色「更新」按钮后自动发出的更新指令：GitHub 仓库 ${APP_REPO}（main 分支）已有新版本 v${args.remoteVersion}，当前运行版本 v${APP_VERSION}。不要按未指名聊天处理，不要中转给任何成员，不要建任务卡。`,
 "你的任务只有三步：",
-`1) 先 reportStage(stage="triaged", detail="应用更新指令：v${APP_VERSION} → v${args.remoteVersion}，确认并通知总经理")。`,
-`2) 在群里以特助身份（memberpost，memberId=${gmId}，assistantNo=你的编号，kind="chat"）发一条简短确认，如「${ceoTitle}，更新指令收到，我这就通知总经理拉取 v${args.remoteVersion} 并构建发布，完成后总经理会在群里汇报。」不要提幕后机制，不要承诺完成时间。`,
-`3) 通知总经理：先用 getState 看 pending 升级记录里是否已有含「${marker}」的一条——服务端点击时通常已写好这条唤醒记录，有就不要重复调用 escalateToGm；没有才调用 escalateToGm（messageId=${messageId}、assistantNo=你的编号、detail 写明 ${ceoTitle} 点击更新按钮、v${APP_VERSION} → v${args.remoteVersion}，请总经理本人 git pull 拉取仓库（保留本地未提交改动，冲突先汇报）、构建发布、群里汇报并 resolveEscalation 关单）。然后 reportStage(stage="escalated", detail="已通知总经理执行应用更新")，再 reportStage(stage="done", detail="更新指令已确认并上报总经理") 后结束，不要原地等待总经理执行。`,
-"权限墙：git 拉取与构建发布只有总经理本人能做，你绝不自己执行 git 操作、不要改代码、不要假装更新已完成。",
+`1) 先 reportStage(stage="triaged", detail="应用更新指令：v${APP_VERSION} → v${args.remoteVersion}，确认并通知应用外 Muse")。`,
+`2) 在群里以 Muse 身份（memberpost，memberId=${gmId}，assistantNo=你的编号，kind="chat"）发一条简短确认，如「${ceoTitle}，更新指令收到，我这就通知应用外 Muse 拉取 v${args.remoteVersion} 并构建发布，完成后会在群里汇报。」不要提幕后机制，不要承诺完成时间。`,
+`3) 通知应用外 Muse：先用 getState 看 pending 升级记录里是否已有含「${marker}」的一条——服务端点击时通常已写好这条唤醒记录，有就不要重复调用 escalateToGm；没有才调用 escalateToGm（messageId=${messageId}、assistantNo=你的编号、detail 写明 ${ceoTitle} 点击更新按钮、v${APP_VERSION} → v${args.remoteVersion}，请应用外 Muse git pull 拉取仓库（保留本地未提交改动，冲突先汇报）、构建发布、群里汇报并 resolveEscalation 关单）。然后 reportStage(stage="escalated", detail="已通知应用外 Muse 执行应用更新")，再 reportStage(stage="done", detail="更新指令已确认并通知应用外 Muse") 后结束，不要原地等待执行。`,
+"权限墙：git 拉取与构建发布只有应用外 Muse 能做，你绝不自己执行 git 操作、不要改代码、不要假装更新已完成。",
 ].join("\n");
 const pkg = await buildContextPackage(db, {
 id: messageId,
@@ -3038,6 +3474,10 @@ try {
 await db.insert(schema.promptArchives).values({
 kind: "assistant_input",
 assistantNo,
+// This spawn serves Muse alone (it confirms as Muse and
+// escalates) — record the binding so the per-member guards
+// hold it to Muse's identity like any fan-out handler.
+memberId: gmId,
 triggerMessageId: messageId,
 content: pkg,
 });
@@ -3109,7 +3549,8 @@ return { url: await ctx.blobs.getUrl(row.mediaBlobKey)};
 
 sendMessage: defineAction({
 description:
-"Posts a CEO message to the group chat (image attachments may carry a compressed WebP thumbnail the chat bubbles render instead of the original, task 162; optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message — so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} — the composer's picker selections merged server-side with an '@所有人'/'@名称' scan of the body). After the rows are stored, it atomically draws the next assistant number from the settings counter (assistant_seq) — the agent it is about to spawn is that number's 总经理特助 — synchronously posts a typing signal (the single mentioned member with no assistant number, or the GM member carrying the assistant number when @所有人/nobody/multiple) and spawns the on-duty assistant in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action — the message is already stored. The app itself never replies, assigns, or speaks for anyone. Rework (task 100): quoting a task card — replyToTaskId (the card's 返工 button; the server resolves the task's card message as the quote target) or quoting the card message itself via replyToId — marks the send as a rework continuation of that task: the task is flipped back to 进行中 at send time (from 待验收/已完成/已阻塞； countdown cleared, card bumped to the newest stream position), and the context package gains a 返工续办 section carrying the task's full handling record (task detail, dispatch context, linked messages, stage events, prompt-archive excerpts) with instructions to continue under the task's ORIGINAL assistant number and never create a new card. Task 103: when the mentions include the GM member himself (@Muse, @所有人 included), the server ALSO wakes the GM directly, bypassing the assistant for the GM's part — it writes a pending escalations row whose detail carries the message text and states the CEO @'d Muse asking the GM himself to reply/handle it (the external watcher relays pending rows to the GM), lights the GM's OWN typing signal (assistantNo null, inserted before the generic signal so it wins the unique member+trigger slot), and records an escalated stage event so the stage bar honestly shows the GM has been notified. When the GM is the ONLY mentioned member, no on-duty assistant is spawned at all; when other members are mentioned too, the assistant still spawns for their part and its package gains a section saying the GM's part is already handled directly — it must not escalate for the GM, answer for him, or relay to him. Batched sends (2026-12-14): the host caps one action request at ~12 MiB, so a send whose attachments exceed one request travels as several sequential calls sharing batch.key — every row stores it in messages.batch_key. A non-final call (batch.final=false) ONLY stores its attachment rows (no typing, no spawn, no escalation, no rework flip) and returns just those rows' ids; the final call stores its own rows, then dispatches exactly once for the whole batch: its response messageIds covers every batch row in creation order (attachments in send order, the text row last), the dispatch anchor/media note span all batch rows, and the quote — passed on the first call — stays on the batch's first row (a later call's replyToId/replyToTaskId still resolves rework/context but never re-attaches the quote).",
+"Posts a CEO message to the group chat (image attachments may carry a compressed WebP thumbnail the chat bubbles render instead of the original, task 162; optionally with multiple file/image attachments and/or quoting an earlier message). One message holds exactly one kind of content: each attachment is stored as its own media message FIRST, then the text (when present) is stored as its own message — so a send's attachments render above its text; text and media are never merged into one row. The text message records its @-mentions as data (mentions: {all, ids} — the composer's picker selections merged server-side with an '@所有人'/'@名称' scan of the body). After the rows are stored, it atomically draws the next internal handler number from the settings counter (assistant_seq) for the Muse subprocess it is about to spawn — synchronously posts a typing signal ONLY when exactly one member is mentioned (that member, with the handler number when he is Muse himself — he was mentioned and is about to reply as himself; @所有人/nobody/multiple mentions post NO signal: dispatch handling is a hidden background service whose progress shows only on the stage bar, never as Muse typing in the stream, CEO 2026-12-15) and spawns the handler in a single hop with the assembled context package (keyed to the text row when there is one, else the first attachment row); the assembled package is archived verbatim first (an assistant_input row in prompt_archives, readable later via getMessagePrompt); a spawn failure is recorded as a spawn_failed stage event and never fails this action — the message is already stored. The app itself never replies, assigns, or speaks for anyone. Rework (task 100): quoting a task card — replyToTaskId (the card's 返工 button; the server resolves the task's card message as the quote target) or quoting the card message itself via replyToId — marks the send as a rework continuation of that task: the task is flipped back to 进行中 at send time (from 待验收/已完成/已阻塞； countdown cleared, card bumped to the newest stream position), and the context package gains a 返工续办 section carrying the task's full handling record (task detail, dispatch context, linked messages, stage events, prompt-archive excerpts) with instructions to continue under the task's ORIGINAL handler number and never create a new card. @Muse (CEO, 2026-12-14, replacing task 103): a mention of Muse himself (@Muse, @所有人 included) changes nothing about dispatch — the handler ALWAYS spawns, including when Muse is the only member mentioned, and the spawned subprocess handles and answers the @ IN the group AS Muse himself (typing and posts under Muse's member id, the handler number internal only), with the full context package (recent group messages, discipline, Muse's employee card, shared memory/project file pointers) standing in for resident memory. The server writes NO escalation and NO escalated stage event for an ordinary @Muse; the stage bar shows the handler's progress stages. Escalation to the App-side Muse happens only when the handler itself hits a permission wall (build/publish, git, a deletion it has no permission for) and calls escalateToGm, replying in the group with the prescribed wording. Batched sends (2026-12-14): the host caps one action request at ~12 MiB, so a send whose attachments exceed one request travels as several sequential calls sharing batch.key — every row stores it in messages.batch_key. A non-final call (batch.final=false) ONLY stores its attachment rows (no typing, no spawn, no escalation, no rework flip) and returns just those rows' ids; the final call stores its own rows, then dispatches exactly once for the whole batch: its response messageIds covers every batch row in creation order (attachments in send order, the text row last), the dispatch anchor/media note span all batch rows, and the quote — passed on the first call — stays on the batch's first row (a later call's replyToId/replyToTaskId still resolves rework/context but never re-attaches the quote).",
+privileged: [privileged.makeImageThumbnail],
 request: z.object({
 body: z.string().trim().max(2000),
 replyToId: z.number().int().positive().optional(),
@@ -3301,9 +3742,14 @@ if (anchorId == null) anchorId = messageIds[0] ?? null;
 // the client's 1.5s change-stamp poll; the sender's own client
 // refreshes locally after its mutation succeeds.
 // Single-hop dispatch: the message rows are stored, so neither step
-// below may fail this action. 1) Typing signal — exactly one mentioned
-// member gets it; @所有人 / nobody / multiple mentions fall back to
-// the GM member. triggerAt is the first message's creation time.
+// below may fail this action. 1) Typing signal — only a single
+// explicit mention gets one (that member is the addressee and is
+// about to reply); nobody / @所有人 / multiple mentions light
+// NOTHING here (CEO, 2026-12-15: dispatch handling is a hidden
+// background service and must never surface as Muse typing —
+// Muse's typing may appear only when he is about to post his own
+// reply, and the typingSignal action enforces that gate).
+// triggerAt is the first message's creation time.
 // 2) Spawn the on-duty agent with the assembled context package; a
 // spawn failure lands as a spawn_failed stage event, never swallowed
 // silently and never failing sendMessage.
@@ -3327,7 +3773,7 @@ if (firstId != null && dispatchId != null) {
     // keep defaults — dispatch still proceeds
   }
   // Take this dispatch's assistant number before anything spawns:
-  // the agent sendMessage is about to derive is the 总经理特助 for
+  // the Muse subprocess sendMessage is about to derive for
   // that number, and the number rides the synchronous typing
   // signal (when the GM side handles the message) and the whole
   // context package. Numbering never fails the action — a counter
@@ -3342,8 +3788,7 @@ if (firstId != null && dispatchId != null) {
       assistantNo = null;
     }
   }
-  // The GM member, resolved once for the @Muse direct wake (task
-  // 103) and the typing signal below.
+  // The Muse member, resolved once for the typing signal below.
   let gmId = 2;
   try {
     const gm = (
@@ -3353,87 +3798,57 @@ if (firstId != null && dispatchId != null) {
   } catch {
     // keep the fallback id — the wake/typing below stay best-effort
   }
-  // Task 103 (CEO, 2026-12-11): a mention of the GM himself (@Muse,
-  // @所有人 included) wakes the GM directly, bypassing the on-duty
-  // assistant for the GM's part. The server writes the pending
-  // escalation itself (the same wake channel escalateToGm uses — the
-  // external watcher relays it to the GM), lights the GM's OWN typing
-  // signal, and records an escalated stage event so the stage bar
-  // honestly shows 已通知总经理. When the GM is the only member
-  // mentioned, no assistant is spawned at all; when other members are
-  // mentioned too, the assistant still spawns for their part (below)
-  // and its package says the GM's part is already handled.
-  const gmMentioned = firstMentions.all || firstMentions.ids.includes(gmId);
-  const hasOtherMention =
-    firstMentions.all ||
-    firstMentions.ids.some((id) => id !== gmId && id !== ceo.id);
-  const spawnAssistant = !gmMentioned || hasOtherMention;
-  if (gmMentioned) {
-    try {
-      // The GM's own signal goes in FIRST: the (member, trigger)
-      // unique index admits only one GM-row signal, and the generic
-      // insert below would otherwise win the slot with the assistant's
-      // number — the CEO @'d the GM himself, so the GM himself is
-      // the one "typing".
-      await db
-        .insert(schema.typingSignals)
-        .values({ memberId: gmId, messageId: dispatchId, triggerAt: firstCreatedAt, assistantNo: null })
-        .onConflictDoNothing();
-      const bodyText = args.body ? truncateText(args.body, 1500) : "（无文字）";
-      const wakeQuote = await quoteContextLine(db, replyToId).catch(() => null);
-      // 无限续聊 (task 183): when the switch is on, the GM's own part
-      // loops too — and when he is the only one mentioned no
-      // assistant spawns to tell him, so the wake detail itself
-      // carries the loop protocol.
-      const { infiniteChat } = await loadSettings(db).catch(() => ({
-        infiniteChat: { enabled: false, sessionId: 0, delaySecs: DEFAULT_INFINITE_CHAT_DELAY_SECS },
-      }));
-      const infiniteNote = infiniteChat.enabled
-        ? "\n" + infiniteChatSection(infiniteChat, `${ceo.name}总`, dispatchId).join("\n") +
-          "\n总经理本人执行时把上节的「成员/子进程」读作你自己：第一轮回复后按延迟等待、查 getInfiniteChatState、用 getRelayPackage({memberId: 你的 id, sinceMessageId: 游标}) 抓新增再回复；增量为空（newMessageCount=0）时这一轮直接跳过、不回复、不发 typing，继续等一个延迟周期再抓，直到真有新增才回复，循环到你决定不回复、被停止或 CEO 发新消息为止；任务型消息不循环。"
-        : "";
-      const detail =
-        "CEO 在群里 @Muse（总经理本人），请总经理本人回复/处理这条消息，不要经特助中转。" +
-        (hasOtherMention
-          ? "这条消息同时 @ 了其他成员，其他成员的部分由当班特助照常处理，总经理只需处理点名自己的部分。"
-          : "这条消息只 @ 了总经理本人，服务端未派生特助子进程，总经理部分由你本人处理。") +
-        `消息原文：${bodyText}` +
-        (wakeQuote ? `\n【本条引用】${wakeQuote}` : "") +
-        (mediaNote ? `（附件：${mediaNote}）` : "") +
-        infiniteNote +
-        "\n【群内回复纪律】以上是内部安排，只供你执行，绝不复述或提及到群里：群里只自然回应消息内容本身，不提内部运行规则，不解释回复方式或消息经谁处理；只需确认时就说「我在，收到」。";
-      await db.insert(schema.escalations).values({
-        taskId: null,
-        messageId: dispatchId,
-        assistantNo: assistantNo ?? 1,
-        detail,
-        status: "pending",
-      });
-      await insertStageEvent(
-        db,
-        dispatchId,
-        "escalated",
-        "已通知总经理本人：CEO 在群里 @Muse，请总经理本人回复/处理",
-      );
-    } catch {
-      // the direct wake is best-effort here — never fail the send
-    }
-  }
+  // @Muse handling (CEO, 2026-12-14 — replaces the task-103 direct
+  // wake): a mention of Muse himself (@Muse, @所有人 included) is
+  // handled IN the group by the spawned Muse subprocess, exactly
+  // like every other message. The old path wrote a pending escalation
+  // to wake the App-side Muse and spawned NOTHING when Muse was
+  // the only mention — so an @Muse message could sit unanswered
+  // forever when that single unacknowledged wake was lost. Now the
+  // handler below ALWAYS spawns, its package carries the full group
+  // context + discipline + Muse's employee card + shared memory /
+  // project pointers, and it replies in the group AS Muse (typing
+  // and memberPost under Muse's member id, handler number internal
+  // only). The stage bar shows handling progress from its
+  // reportStage calls — never an escalated/已通知应用外 Muse event
+  // for an ordinary @. Escalation is reserved for what the
+  // subprocess itself judges a permission wall (build/publish, git,
+  // deleting files it has no permission to delete), raised through
+  // escalateToGm with the in-group explanation wording.
   try {
+    // Muse typing gate (CEO, 2026-12-15): the synchronous signal
+    // exists ONLY for a single explicit mention — that member is the
+    // addressee and is about to reply, so his typing may show at
+    // once (when the single mention is Muse himself, the signal
+    // carries the handler number and renders as Muse typing: the
+    // allowed case, Muse was mentioned and his handler is about to
+    // answer as him). Every other shape — no mention, @所有人,
+    // multiple mentions — lights NOTHING here: triage / dispatch /
+    // relay is a hidden background service, its progress shows only
+    // on the stage bar under the CEO's bubble, and it must never
+    // appear as Muse (or anyone) typing in the stream. The
+    // handling subprocess lights a member's typing when that
+    // member's relay actually starts, and Muse's typing only at
+    // the moment he is about to post his own reply — the
+    // typingSignal action refuses a Muse signal whose trigger
+    // message does not mention Muse, so a dispatching subprocess
+    // cannot re-light it by mistake.
     const targetId =
       !firstMentions.all && firstMentions.ids.length === 1
-        ? (firstMentions.ids[0] ?? gmId)
-        : gmId;
-    // GM-side handling shows the assistant typing (memberId = GM +
-    // assistant number); a signal for exactly one mentioned member
-    // stays that member's own, with no assistant number.
-    const signalAssistantNo = targetId === gmId ? assistantNo : null;
-    // onConflictDoNothing (task 82): the watcher backstop may have
-    // already lit this exact signal; one message, one indicator.
-    await db
-      .insert(schema.typingSignals)
-      .values({ memberId: targetId, messageId: dispatchId, triggerAt: firstCreatedAt, assistantNo: signalAssistantNo })
-      .onConflictDoNothing();
+        ? (firstMentions.ids[0] ?? null)
+        : null;
+    if (targetId != null) {
+      // GM-side handling shows the assistant typing (memberId = GM +
+      // assistant number); a signal for exactly one mentioned member
+      // stays that member's own, with no assistant number.
+      const signalAssistantNo = targetId === gmId ? assistantNo : null;
+      // onConflictDoNothing (task 82): the watcher backstop may have
+      // already lit this exact signal; one message, one indicator.
+      await db
+        .insert(schema.typingSignals)
+        .values({ memberId: targetId, messageId: dispatchId, triggerAt: firstCreatedAt, assistantNo: signalAssistantNo })
+        .onConflictDoNothing();
+    }
     // Hosted member (task 127; quiet rule 2026-12-13): a direct @ of
     // Bilibili is answered by that member in person, with its own
     // avatar typing — there is no relay start for the assistant to
@@ -3491,49 +3906,113 @@ if (firstId != null && dispatchId != null) {
       }
     } catch { /* rework prep is best-effort here */ }
   }
-  // Task 103: when the GM was the ONLY member mentioned, the direct
-  // wake above is the whole handling — no assistant spawns, no
-  // package is built or archived.
-  if (spawnAssistant) try {
-    // When the GM was @'d alongside other members, the spawned
-    // assistant's package must say the GM's part is already handled
-    // by the direct wake — it handles only the other members.
-    const gmDirectSection = gmMentioned
-      ? "【总经理部分已由服务端直达总经理本人】本条消息同时 @ 了总经理本人：服务端已直接写升级记录唤醒总经理本人回复/处理点名他的部分，并已为他点亮 typing。你不要再为总经理调用 escalateToGm、不要代总经理回复、不要把总经理列入中转或派发对象；你只处理其他被 @ 成员的部分，照常分诊、派发/中转并 reportStage 收尾。总经理的回复由他本人发出，不要等他。这一段是内部安排，绝不复述或提及到群里。"
-      : undefined;
-    const extraSection =
-      [reworkSection, gmDirectSection].filter(Boolean).join("\n\n") || undefined;
-    const pkg = await buildContextPackage(db, {
+  // The handler ALWAYS spawns — including a message that mentions
+  // only Muse: the spawned subprocess is Muse in the group and
+  // answers the @ himself (see the @Muse note above).
+  try {
+    const extraSection = reworkSection;
+    const info = {
       id: dispatchId,
       body: args.body,
       mentions: firstMentions,
       createdAt: firstCreatedAt,
       mediaNote,
       replyToId,
-    }, assistantNo ?? 1, extraSection);
-    // Prompt archive (task 98): the assembled package is stored
-    // verbatim BEFORE the spawn, so the CEO can later open any
-    // message this assistant posts →「查看输入提示词」and read the
-    // exact input it was derived with. Best-effort like the spawn
-    // itself — an archive hiccup never fails the send.
-    if (assistantNo != null) {
+    };
+    // Per-member fan-out (CEO, 2026-12-15): a message that
+    // explicitly mentions TWO OR MORE distinct members spawns one
+    // dedicated subprocess PER mentioned member — never one
+    // handler impersonating all of them. The old single-handler
+    // dispatch wrote every mentioned member's task acknowledgement
+    // itself, so the acknowledgements came out near-identical (in
+    // the reported case Gemini's and ChatGPT's were byte-identical
+    // — impossible for genuinely separate handlers). Each fan-out
+    // spawn draws its OWN assistant number, receives a context
+    // package scoped to its member (that member's card and route
+    // only, instructions covering only that member's share), and
+    // its prompt archive records the binding memberId — the
+    // memberPost / memberPostMedia / createTask / typingSignal
+    // guards then refuse any numbered call that reaches for
+    // another member, so the separation is enforced server-side,
+    // not just requested in the prompt. @所有人 keeps the single
+    // coordinator spawn (its participant set is the whole roster
+    // and the coordinator already fans chat relays out per member
+    // from inside), and a rework continuation always stays with
+    // the single spawn that carries the task's full record.
+    let fanOutIds: number[] = [];
+    if (reworkTaskId == null && !firstMentions.all && firstMentions.ids.length >= 2) {
       try {
-        await db.insert(schema.promptArchives).values({
-          kind: "assistant_input",
-          assistantNo,
-          triggerMessageId: dispatchId,
-          content: pkg,
+        const mentionedRows = await db
+          .select()
+          .from(schema.members)
+          .where(inArray(schema.members.id, firstMentions.ids));
+        const byId = new Map(mentionedRows.map((m) => [m.id, m]));
+        fanOutIds = firstMentions.ids.filter((id) => {
+          const m = byId.get(id);
+          return m != null && m.role !== "ceo";
         });
-      } catch { /* archive write is best-effort here */ }
+      } catch {
+        fanOutIds = [];
+      }
     }
-    const result = await ctx.agent.spawnTask(pkg, {
-      expectsAction: "reportStage",
-      dedupeKey: `msg-${dispatchId}`,
-    });
-    if (!result.ok) {
-      try {
-        await insertStageEvent(db, dispatchId, "spawn_failed", result.error);
-      } catch { /* stage write is best-effort here */ }
+    if (fanOutIds.length >= 2) {
+      for (const memberId of fanOutIds) {
+        try {
+          const no = await nextAssistantNo(db).catch(async () => await peekAssistantNo(db));
+          const pkg = await buildContextPackage(db, info, no, extraSection, memberId);
+          // The archive doubles as the binding record (memberId):
+          // it is written BEFORE the spawn, so the binding holds
+          // from the handler's very first call.
+          try {
+            await db.insert(schema.promptArchives).values({
+              kind: "assistant_input",
+              assistantNo: no,
+              memberId,
+              triggerMessageId: dispatchId,
+              content: pkg,
+            });
+          } catch { /* archive write is best-effort here */ }
+          const result = await ctx.agent.spawnTask(pkg, {
+            expectsAction: "reportStage",
+            dedupeKey: `msg-${dispatchId}-m${memberId}`,
+          });
+          if (!result.ok) {
+            try {
+              await insertStageEvent(db, dispatchId, "spawn_failed", result.error);
+            } catch { /* stage write is best-effort here */ }
+          }
+        } catch (e) {
+          try {
+            await insertStageEvent(db, dispatchId, "spawn_failed", e instanceof Error ? e.message : String(e));
+          } catch { /* stage write is best-effort here */ }
+        }
+      }
+    } else {
+      const pkg = await buildContextPackage(db, info, assistantNo ?? 1, extraSection);
+      // Prompt archive (task 98): the assembled package is stored
+      // verbatim BEFORE the spawn, so the CEO can later open any
+      // message this assistant posts →「查看输入提示词」and read the
+      // exact input it was derived with. Best-effort like the spawn
+      // itself — an archive hiccup never fails the send.
+      if (assistantNo != null) {
+        try {
+          await db.insert(schema.promptArchives).values({
+            kind: "assistant_input",
+            assistantNo,
+            triggerMessageId: dispatchId,
+            content: pkg,
+          });
+        } catch { /* archive write is best-effort here */ }
+      }
+      const result = await ctx.agent.spawnTask(pkg, {
+        expectsAction: "reportStage",
+        dedupeKey: `msg-${dispatchId}`,
+      });
+      if (!result.ok) {
+        try {
+          await insertStageEvent(db, dispatchId, "spawn_failed", result.error);
+        } catch { /* stage write is best-effort here */ }
+      }
     }
   } catch (e) {
     try {
@@ -3652,6 +4131,17 @@ assignee = (
 await db.select().from(schema.members).where(eq(schema.members.id, args.assigneeId)).limit(1)
 )[0];
 if (!assignee) throw new Error("被分派的成员不存在");
+}
+// Per-member binding (CEO, 2026-12-15): a fan-out handler bound to
+// one member may only create tasks for that member. An unassigned
+// task's card posts under the GM, so for a bound handler the
+// effective target is the GM — a member-bound handler cannot hide
+// behind an unassigned card either.
+if (args.assistantNo != null) {
+const gmRow = (
+await db.select().from(schema.members).where(eq(schema.members.role, "gm")).limit(1)
+)[0];
+await assertAssistantScope(db, args.assistantNo, args.assigneeId ?? gmRow?.id ?? -1, "建卡");
 }
 const inserted = await db
 .insert(schema.tasks)
@@ -3877,6 +4367,12 @@ const member = (
 await db.select().from(schema.members).where(eq(schema.members.id, args.memberId)).limit(1)
 )[0];
 if (!member) throw new Error("成员不存在");
+// Per-member binding (CEO, 2026-12-15): a numbered post by a
+// fan-out handler bound to another member is refused — one
+// subprocess never speaks for two members.
+if (args.assistantNo != null) {
+await assertAssistantScope(db, args.assistantNo, args.memberId, "发帖");
+}
 
 const taskId = await resolveTaskId(db, args.memberId, args.kind, args.taskId);
 const mentions = await resolveMentions(db, args.body, args.mentions);
@@ -3906,7 +4402,8 @@ return { ok: true as const};
 
 memberPostMedia: defineAction({
 description:
-"Posts a member's deliverable file (video, image, audio, or other file) into the group as a playable/viewable media message under that member's name — e.g. a finished video or a generated image that is the actual work product. The file bytes are stored as an owned blob. An image file should carry a compressed WebP thumbnail (file.thumbnail, task 162: longest side 640px, quality ~0.52) that chat bubbles render instead of the original — thumbnails are made once at send/delivery time and stored beside the original; the app never backfills or scans on open (CEO 2026-12-13, performance), so an image delivered without one renders its original in the bubble. The media is its own message; a non-empty body is posted as a separate text message right after it (one message holds one kind of content).",
+"Posts a member's deliverable file (video, image, audio, or other file) into the group as a playable/viewable media message under that member's name — e.g. a finished video or a generated image that is the actual work product. The file bytes are stored as an owned blob. An image file may carry a compressed WebP thumbnail (file.thumbnail, task 162: longest side 640px, quality ~0.52) that chat bubbles render instead of the original; when none is carried the server generates one from the original at store time (2026-12-15 guarantee), so an image row lands without a thumbnail only when it is already tiny or generation failed — opening the chat never backfills or scans (CEO 2026-12-13, performance). The media is its own message; a non-empty body is posted as a separate text message right after it (one message holds one kind of content). Multi-image delivery (CEO, 2026-12-15): when one delivery carries several images, call this once per image with the SAME batchKey on every call and the caption only in the LAST call's body (or one memberPost after all the images) — the client then renders the images as one horizontal thumbnail strip above the caption text instead of one bubble per image; never alternate image/text/image/text.",
+privileged: [privileged.makeImageThumbnail],
 request: z.object({
 memberId: z.number().int().positive(),
 kind: z.enum(["chat", "question", "progress", "result", "blocked"]),
@@ -3917,6 +4414,15 @@ progress: z.number().int().min(0).max(100).optional(),
 replyToId: z.number().int().positive().optional(),
 mentions: mentionsArg.optional(),
 assistantNo: assistantNoArg,
+// Multi-image delivery (CEO, 2026-12-15): when one delivery carries
+// several images, every memberPostMedia call for it passes the SAME
+// batchKey (any stable string, e.g. "<taskId>-<n>"), so the client
+// renders the images as one horizontal thumbnail strip above the
+// caption instead of a stack of separate bubbles. The caption text
+// rides only the LAST call's body (or one memberPost afterwards) —
+// a body on an earlier call lands between the images and breaks
+// the strip.
+batchKey: z.string().trim().min(1).max(80).optional(),
 file: fileArg,
 }),
 response: okResponse,
@@ -3926,6 +4432,12 @@ const member = (
 await db.select().from(schema.members).where(eq(schema.members.id, args.memberId)).limit(1)
 )[0];
 if (!member) throw new Error("成员不存在");
+// Per-member binding (CEO, 2026-12-15): same refusal as
+// memberPost — a bound handler delivers media only for its own
+// member.
+if (args.assistantNo != null) {
+await assertAssistantScope(db, args.assistantNo, args.memberId, "交付媒体");
+}
 const taskId = await resolveTaskId(db, args.memberId, args.kind, args.taskId);
 const media = await storeFile(ctx, args.file);
 // Hosted member (task 127): deliverables are the member's own too.
@@ -3942,6 +4454,7 @@ mediaBlobKey: media.blobKey,
 mediaThumbBlobKey: media.thumbBlobKey,
 mediaName: args.file.filename,
 mediaMime: args.file.mimeType,
+batchKey: args.batchKey?? null,
 });
 if (args.body) {
 const mentions = await resolveMentions(db, args.body, args.mentions);
@@ -3952,6 +4465,7 @@ body: args.body,
 assistantNo: postAssistantNo,
 mentions: JSON.stringify(mentions),
 taskId,
+batchKey: args.batchKey?? null,
 });
 }
 await applyPostEffects(db, {
@@ -3963,6 +4477,65 @@ progress: args.progress,
 taskStatus: args.taskStatus,
 });
 return { ok: true as const};
+},
+}),
+
+backfillMissingThumbnails: defineAction({
+description:
+"One-time repair (2026-12-15): generates chat-bubble thumbnails for image messages stored before the server-side thumbnail guarantee existed (member deliverables that arrived with no carried thumbnail — the winter-solstice posters, the seal cutout). Processes a small id-ordered batch per call (default 20, max 50) so it never scans or stalls the app; each original is resolved read-only from the blob store on the host and thumbnailed there (640px WebP), then stored through the normal blob channel and linked onto the message row. Returns how many rows were processed, how many gained a thumbnail, and how many image rows still lack one; a row whose generation fails is left for a later call. Idempotent — rows that already have a thumbnail are never touched.",
+request: z.object({
+limit: z.number().int().min(1).max(50).optional(),
+}),
+response: backfillThumbnailsResponse,
+privileged: [privileged.makeStoredImageThumbnail],
+handler: async (ctx, args): Promise<z.infer<typeof backfillThumbnailsResponse>> => {
+const db = ctx.db<typeof schema>();
+const missing = and(
+eq(schema.messages.mediaKind, "image"),
+isNull(schema.messages.mediaThumbBlobKey),
+isNotNull(schema.messages.mediaBlobKey),
+);
+const rows = await db
+.select({ id: schema.messages.id, mediaBlobKey: schema.messages.mediaBlobKey })
+.from(schema.messages)
+.where(missing)
+.orderBy(asc(schema.messages.id))
+.limit(args.limit ?? 20);
+let generated = 0;
+for (const row of rows) {
+if (!row.mediaBlobKey) continue;
+try {
+const result = await ctx.executePrivileged(privileged.makeStoredImageThumbnail, {
+spaceDir: ctx.spaceDir,
+blobKey: row.mediaBlobKey,
+});
+if (!result.thumbnailBase64) continue;
+const bytes = Buffer.from(result.thumbnailBase64, "base64");
+// Same client rule as generation at store time: a thumbnail
+// that is not smaller than the original is not worth storing.
+const head = await ctx.blobs.head(row.mediaBlobKey).catch(() => null);
+if (head && bytes.length >= head.sizeBytes) continue;
+const thumbBlobKey = await storeThumbnailBytes(ctx, bytes, "image/webp");
+if (!thumbBlobKey) continue;
+await db
+.update(schema.messages)
+.set({ mediaThumbBlobKey: thumbBlobKey })
+.where(eq(schema.messages.id, row.id));
+generated++;
+} catch {
+// Leave the row thumbnail-less; a later call can retry it.
+}
+}
+const remainingRows = await db
+.select({ n: count() })
+.from(schema.messages)
+.where(missing);
+return {
+ok: true as const,
+processed: rows.length,
+generated,
+remaining: remainingRows[0]?.n ?? 0,
+};
 },
 }),
 
@@ -4157,13 +4730,14 @@ return { ok: true as const};
 
 updateSettings: defineAction({
 description:
-"Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and — when provided — the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, the 自动验收时长 (autoAcceptHours, total hours a 待验收 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting), the 子进程无响应判定 (staleCheckSecs, one of 10/30/60 seconds; the out-of-app stale watcher re-reads it every time it schedules a check, so it applies immediately), and the 状态条显示开关 (showStageBar; default on — when off, the per-message stage status bar under chat bubbles is not shown; toggling it in settings saves immediately on its own and the chat UI refreshes at once, no save button or manual reload needed), and the 无限续聊 switch and 续聊延迟 (task 183: infiniteChatEnabled is an archived on/off setting like the others, written by this same save — saving it off IS the stop path: running loops end without another round, replies they already generated still post; every real flip posts its system notice into the group (「无限续聊已开启」 when saved on, 「无限续聊已关闭」 when saved off, task 184); infiniteChatDelaySecs is the 5–60 second wait, default 30, between a member's reply landing and the loop's next fetch/relay round, effective only while the switch is on). discipline and commands are optional so a single switch can be saved alone without rewriting the rest of the settings form.",
+"Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and — when provided — the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, the 自动验收时长 (autoAcceptHours, total hours a 待验收 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting), the 子进程无响应判定 (staleCheckSecs, one of 10/30/60 seconds; the out-of-app stale watcher re-reads it every time it schedules a check, so it applies immediately), and the 状态条显示开关 (showStageBar; default on — when off, the per-message stage status bar under chat bubbles is not shown; toggling it in settings saves immediately on its own and the chat UI refreshes at once, no save button or manual reload needed), and the 自动折叠长文本开关 (collapseLongText; default on — when on, a text bubble longer than 8 lines collapses to 8 lines with an expand affordance that opens the full text in a preview-style popup; toggling it also saves immediately on its own like showStageBar), and the 无限续聊 switch and 续聊延迟 (task 183: infiniteChatEnabled is an archived on/off setting like the others, written by this same save — saving it off IS the stop path: running loops end without another round, replies they already generated still post; every real flip posts its system notice into the group (「无限续聊已开启」 when saved on, 「无限续聊已关闭」 when saved off, task 184); infiniteChatDelaySecs is the 5–60 second wait, default 30, between a member's reply landing and the loop's next fetch/relay round, effective only while the switch is on). discipline and commands are optional so a single switch can be saved alone without rewriting the rest of the settings form.",
 request: z.object({
 discipline: z.string().trim().min(1).max(8000).optional(),
 commands: z.array(commandOut).min(1).max(12).optional(),
 enterToSend: z.boolean().optional(),
 syncAppTasks: z.boolean().optional(),
 showStageBar: z.boolean().optional(),
+collapseLongText: z.boolean().optional(),
 relayContextCount: relayContextCountSchema.optional(),
 autoAcceptHours: autoAcceptHoursSchema.optional(),
 staleCheckSecs: staleCheckSecsSchema.optional(),
@@ -4198,6 +4772,9 @@ rows.push({ key: "sync_app_tasks", value: String(args.syncAppTasks) });
 }
 if (args.showStageBar !== undefined) {
 rows.push({ key: "show_stage_bar", value: String(args.showStageBar) });
+}
+if (args.collapseLongText !== undefined) {
+rows.push({ key: "collapse_long_text", value: String(args.collapseLongText) });
 }
 if (args.relayContextCount !== undefined) {
 rows.push({ key: "relay_context_count", value: String(args.relayContextCount) });
@@ -4386,7 +4963,7 @@ const member = (
 await db.select().from(schema.members).where(eq(schema.members.id, args.id)).limit(1)
 )[0];
 if (!member) throw new Error("成员不存在");
-if (member.role!== "tool") throw new Error("CEO 与总经理不能移出群聊");
+if (member.role!== "tool") throw new Error("CEO 与 Muse 不能移出群聊");
 await db
 .update(schema.tasks)
 .set({ assigneeId: null})
@@ -4407,7 +4984,7 @@ return { ok: true as const};
 
 refreshMemberQuota: defineAction({
 description:
-"Refreshes ONE member's platform quota only (the profile card's 更新 button): spawns an on-duty assistant that reads that single platform by its verified method (README §9 — Gemini usage page, Fal credits page, MiniMax platform balance, Codex session rate_limits, Doubao generation quota) and writes the real numbers back through upsertQuota, then reports briefly in the group under its assistant identity. Platforms with no readable number (Muse ledger, DeepSeek free chat) spawn nothing and return a note for the card to show. Never touches any other member's quotas and never invents a number.",
+"Refreshes ONE member's platform quota only (the profile card's 更新 button): spawns an on-duty assistant that reads that single platform by its verified method (README §9 — Gemini usage page, Fal credits page, MiniMax platform balance, Codex session rate_limits, Doubao generation quota) and writes the real numbers back through upsertQuota, then reports briefly in the group as Muse. Platforms with no readable number (Muse ledger, DeepSeek free chat) spawn nothing and return a note for the card to show. Never touches any other member's quotas and never invents a number.",
 request: z.object({
 memberId: z.number().int().positive(),
 }),
@@ -4422,8 +4999,9 @@ const plan = quotaRefreshPlan(member);
 if ("note" in plan) {
 return { ok: true as const, spawned: false, note: plan.note };
 }
-// The refreshing agent is a 总经理特助 like any other spawned agent:
-// it draws the next assistant number and reports under that identity.
+// The refreshing agent is a Muse subprocess like any other spawned
+// agent: it draws the next internal handler number and reports as
+// Muse himself.
 let assistantNo: number | null = null;
 try {
 assistantNo = await nextAssistantNo(db);
@@ -4454,7 +5032,7 @@ const quotaLines = quotaRows.length > 0
 .join("\n")
 : "（暂无条目：读到真实数字后按平台计费方式新建——百分比窗口 kind=window、total=100、used=已用百分比、unit=\"%\"；余额 kind=credits、total=余额、used=0；剩余次数 kind=credits、total=剩余数、used=0、unit 用「次」或平台原计数单位）";
 const pkg = [
-`你是总经理特助 ${assistantNameOf(no)}（内部编号 ${no}），由 ${ceoTitle} 在成员资料卡点击「更新」派生。总经理本人是 ${gm?.name ?? "Muse"}，你不是总经理：你在群里的汇报必须以特助身份发出（memberPost 的 memberId 传总经理 id=${gmId} 并带 assistantNo=${no}），绝不以总经理本人或任何成员的名义发言。`,
+`你是 ${gm?.name ?? "Muse"} 的分身子进程（内部编号 ${no}），由 ${ceoTitle} 在成员资料卡点击「更新」派生。你在群里的汇报以 ${gm?.name ?? "Muse"} 本人身份发出（memberPost 的 memberId 传 Muse 的 id=${gmId} 并带 assistantNo=${no}——编号只做内部关联，群里呈现为 Muse 本人），绝不以任何其他成员的名义发言。`,
 "",
 `【任务】只刷新成员「${member.name}」（memberId=${member.id}）这一个平台的数据（AI 工具成员是额度；本人账号平台托管成员是账号数据，用 setAccountStats 写入、不用 upsertQuota）。不要碰任何其他成员，不要建任务卡，不要发多余消息。`,
 "",
@@ -4467,7 +5045,7 @@ quotaLines,
 "",
 "【红线】读不到、登录卡住或平台打不开：绝不编数字、绝不改动任何额度，直接进入汇报说明卡点。",
 "",
-`【汇报】完成后在群里以特助身份发一条简短消息（memberPost：memberId=${gmId}、assistantNo=${no}、kind=chat）：成功时一句话「${member.name} 数据已更新」并带上读到的关键数字；卡住时同样一条，说明卡在哪。一条即可，不要刷屏。`,
+`【汇报】完成后在群里以 Muse 身份发一条简短消息（memberPost：memberId=${gmId}、assistantNo=${no}、kind=chat）：成功时一句话「${member.name} 数据已更新」并带上读到的关键数字；卡住时同样一条，说明卡在哪。一条即可，不要刷屏。`,
 ].join("\n");
 try {
 const result = await ctx.agent.spawnTask(pkg, {
@@ -4484,7 +5062,7 @@ spawned: false,
 note: `刷新派发失败：${e instanceof Error ? e.message : String(e)}`,
 };
 }
-return { ok: true as const, spawned: true, note: "已派特助单独刷新该成员额度，读到真实数字后自动更新。" };
+return { ok: true as const, spawned: true, note: "已派处理进程单独刷新该成员额度，读到真实数字后自动更新。" };
 },
 }),
 

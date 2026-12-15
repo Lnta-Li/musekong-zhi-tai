@@ -25,7 +25,7 @@ while true; do
   ROW="$(sqlite3 -batch -noheader "$DB_RO" "
     SELECT latest.id,
            latest.created_at,
-           coalesce((
+           (
              SELECT CASE WHEN count(DISTINCT members.id) = 1 THEN min(members.id) END
              FROM json_each(
                CASE WHEN json_valid(latest.mentions) THEN latest.mentions ELSE '{}' END, '\$.ids'
@@ -34,7 +34,7 @@ while true; do
              WHERE mention.type = 'integer'
                AND (CASE WHEN json_valid(latest.mentions) THEN json_type(latest.mentions, '\$.ids') END) = 'array'
                AND (CASE WHEN json_valid(latest.mentions) THEN json_extract(latest.mentions, '\$.all') END) IS NOT 1
-           ), 2)
+           )
     FROM messages AS latest
     WHERE sender_id = 1 AND id > $WM
     ORDER BY latest.id DESC
@@ -43,7 +43,15 @@ while true; do
   if [[ -n "$ROW" ]]; then
     IFS='|' read -r MID CREATED_MS MEMBER_ID <<< "$ROW"
     NOW_MS="$(( $(date +%s) * 1000 ))"
-    if sqlite3 -cmd ".timeout 3000" "$DB_RW" "INSERT INTO typing_signals (member_id, trigger_at, created_at) VALUES ($MEMBER_ID, $CREATED_MS, $NOW_MS);" 2>/dev/null; then
+    # Muse typing gate (CEO, 2026-12-15), mirroring sendMessage:
+    # MEMBER_ID is empty unless the message mentions exactly one
+    # member — no mention / @所有人 / multiple mentions light
+    # NOTHING (dispatch handling is a hidden background service and
+    # must never surface as Muse typing). Just advance the
+    # watermark for those rows.
+    if [[ -z "$MEMBER_ID" ]]; then
+      echo "$MID" > "$WM_FILE"
+    elif sqlite3 -cmd ".timeout 3000" "$DB_RW" "INSERT INTO typing_signals (member_id, trigger_at, created_at) VALUES ($MEMBER_ID, $CREATED_MS, $NOW_MS);" 2>/dev/null; then
       echo "$MID" > "$WM_FILE"
     fi
   fi

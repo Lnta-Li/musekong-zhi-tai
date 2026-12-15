@@ -1,5 +1,5 @@
 // Muse 控制台 — a turn-based group-chat console in the iOS Messages style.
-// The CEO (right side) directs Muse (总经理) and pulled-in AI tools (left
+// The CEO (right side) directs Muse and pulled-in AI tools (left
 // side). The app is a faithful ledger: it never speaks for anyone — every
 // message was posted by the CEO in the composer or relayed verbatim by the
 // GM through the member-post actions.
@@ -9,22 +9,23 @@ memo,
 useCallback,
 useEffect, useLayoutEffect, useMemo, useRef,
 useState,
+type DragEvent as RDragEvent,
 type FormEvent,
-  type PointerEvent as RPointerEvent,
-  type RefObject,
-  type TouchEvent as RTouchEvent,
+type PointerEvent as RPointerEvent,
+type RefObject,
+type TouchEvent as RTouchEvent,
 type ReactNode
 } from "react";
 import { fetchChangeStamp, fetchConsoleState, noteChangeStamp, shareConsoleState } from "./timeline/consoleState";
 import {
-  DIAG_TOGGLE_EVENT,
-  isDiagEnabled,
-  recordDiagMount,
-  recordDiagPush,
-  recordDiagRender,
-  setDiagEnabled,
-  startDiagLongTaskObserver,
-  stopDiagLongTaskObserver,
+DIAG_TOGGLE_EVENT,
+isDiagEnabled,
+recordDiagMount,
+recordDiagPush,
+recordDiagRender,
+setDiagEnabled,
+startDiagLongTaskObserver,
+stopDiagLongTaskObserver,
 } from "./diagnostics";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { scheduleMarkdown } from "./timeline/markdownQueue";
@@ -44,6 +45,7 @@ ChevronLeft,
 ChevronRight,
 CircleCheck,
 CircleHelp,
+CloudUpload,
 Coins,
 Copy,
 Eye,
@@ -92,7 +94,6 @@ import logoChatgpt from "./assets/logo-chatgpt.svg";
 import logoDeepseek from "./assets/logo-deepseek.svg";
 import logoDoubao from "./assets/logo-doubao.webp";
 import logoBilibili from "./assets/logo-bilibili.svg";
-import avatarAssistantDefault from "./assets/avatar-assistant.webp";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -239,82 +240,13 @@ const AVATAR_IMAGES: Record<string, string> = {
   "logo-bilibili": logoBilibili,
 };
 
-/* ------------------------- GM assistant identity ------------------------- */
-// On-duty assistants (CEO, 2026-12-10) are temporary agents spawned
-// per CEO message — not group members: they never join the roster,
-// the @ picker, or the profile sheets. A row an assistant carried
-// keeps the GM's member id and adds an assistant number; it renders
-// under the assistant identity instead — the one shared assistant
-// avatar (state.assistantAvatarUrl, falling back to the bundled
-// default below) and, since task 90, an English name instead of
-// 「Muse总经理助理<号>」: each number maps deterministically to one
-// word from the pool below (periodic-table element names and physics
-// / chemistry / astronomy terms), and the title is 总经理特助. The
-// server (server/src/actions.ts) carries an identical copy of this
-// pool and formula — keep the two in sync, or the same assistant
-// would show different names in different places. The stride of 31
-// over the 72-word pool (coprime) walks every word before repeating,
-// so neighbouring numbers never share a name. Rows without a number
-// (the GM himself, real members, all history) render exactly as
-// before.
-const ASSISTANT_DEPARTMENT = "总经办";
-const ASSISTANT_TITLE = "总经理特助";
-
-const ASSISTANT_NAME_POOL = [
-  "Helium", "Photon", "Lithium", "Nebula", "Carbon", "Quasar",
-  "Neon", "Entropy", "Silicon", "Aurora", "Sulfur", "Neutron",
-  "Argon", "Proton", "Titanium", "Electron", "Vanadium", "Pulsar",
-  "Chromium", "Quantum", "Cobalt", "Plasma", "Nickel", "Corona",
-  "Copper", "Eclipse", "Zinc", "Comet", "Krypton", "Meteor",
-  "Zirconium", "Orbit", "Silver", "Zenith", "Indium", "Solstice",
-  "Xenon", "Equinox", "Osmium", "Galaxy", "Iridium", "Cosmos",
-  "Platinum", "Asteroid", "Tungsten", "Supernova", "Radon", "Horizon",
-  "Boron", "Meridian", "Aluminum", "Parallax", "Phosphorus", "Spectrum",
-  "Prism", "Vortex", "Flux", "Quanta", "Isotope", "Catalyst",
-  "Molecule", "Crystal", "Magnet", "Kelvin", "Hertz", "Pascal",
-  "Joule", "Ampere", "Vector", "Ion", "Mercury", "Nova",
-];
-
-function assistantDisplayName(no: number): string {
-  const idx =
-    (((no - 1) * 31) % ASSISTANT_NAME_POOL.length + ASSISTANT_NAME_POOL.length) %
-    ASSISTANT_NAME_POOL.length;
-  return ASSISTANT_NAME_POOL[idx] ?? "Helium";
-}
-
-/** The assistant number a row renders under, or null for a plain member/GM row. */
-function rowAssistantNo(
-  sender: Member | undefined,
-  assistantNo: number | null | undefined,
-): number | null {
-  return sender?.role === "gm" ? (assistantNo ?? null) : null;
-}
-
-function AssistantAvatar({
-  url,
-  cacheKey = null,
-  size = 36,
-}: {
-  url: string | null;
-  cacheKey?: string | null;
-  size?: number;
-}) {
-  const src = useCachedImageSrc(cacheKey, url);
-  return (
-    <img
-      src={src ?? avatarAssistantDefault}
-      alt=""
-      draggable={false}
-      className="long-press-target shrink-0 select-none rounded-full object-cover"
-      style={{
-        width: size,
-        height: size,
-        background: "var(--surface-2)",
-        border: "1px solid var(--border)",
-      }}
-    />
-  );
-}
+/* --------------------- handler numbers (internal only) -------------------- */
+// Muse's subprocesses are Muse's own分身. Rows a subprocess carried keep
+// Muse's member id plus an internal handler number (assistantNo) —
+// the number is linkage bookkeeping only and is NEVER displayed:
+// such rows render exactly as Muse himself (his avatar, name,
+// department and title), typing signals carried by a subprocess show
+// as Muse typing, and the stage bar shows only the stage label.
 
 /* ---------------------------------- utils --------------------------------- */
 
@@ -896,9 +828,10 @@ function useLongPress(
 // the browser resolves in-document for both display and save.
 // What remains: absoluteOriginalUrl absolutizes the relative
 // "./blobs/<key>" path ctx.blobs.getUrl signs against
-// document.baseURI, for the file viewer's 「打开文件」 anchor —
-// that link is opened by the shell outside this document, where a
-// relative href lands on about:blank (task 160续).
+// document.baseURI — now used only as downloadMediaFile's
+// fallback (below), where an anchor the shell opens outside this
+// document needs an absolute href (a relative one lands on
+// about:blank, task 160续).
 function absoluteOriginalUrl(url: string): string {
   try {
     const abs = new URL(url, document.baseURI);
@@ -907,6 +840,35 @@ function absoluteOriginalUrl(url: string): string {
       : url;
   } catch {
     return url;
+  }
+}
+
+// Document download (CEO, 2026-12-15): the doc preview's header
+// button downloads the file instead of opening it in the shell
+// (the old 「打开文件」 anchor handed a signed URL to the shell's
+// browser, which some devices simply swallowed). The bytes are
+// fetched in-document and saved through a blob object URL with a
+// download attribute — that path completes on desktop and mobile
+// shells alike. Only when the fetch itself fails does it fall
+// back to a plain download anchor on the absolute URL.
+async function downloadMediaFile(url: string, name: string): Promise<void> {
+  const trigger = (href: string, revoke: boolean) => {
+    const a = document.createElement("a");
+    a.href = href;
+    a.download = name || "file";
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    if (revoke) window.setTimeout(() => URL.revokeObjectURL(href), 4000);
+  };
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    trigger(URL.createObjectURL(blob), true);
+  } catch {
+    trigger(absoluteOriginalUrl(url), false);
   }
 }
 
@@ -1373,6 +1335,106 @@ const MarkdownBody = memo(function MarkdownBody({
   );
 });
 
+// 自动折叠长文本 (CEO, 2026-12-15): with the setting on, a text
+// bubble shows at most 8 lines. Overflow is MEASURED, not guessed
+// from character counts: the body first renders unclamped, and a
+// layout effect compares the content height against 8 line
+// heights; once it overflows, the wrapper clamps with line-clamp
+// (the browser draws the trailing "…" itself) and a small expand
+// button appears at the bubble's lower-right corner. Tapping it
+// opens the full text in the preview-style popup (App root). The
+// verdict is sticky per body — markdown that finishes rendering
+// late (deferred parse) is re-measured on every render until it
+// overflows, and a clamped bubble never un-clamps, so the stream
+// does not oscillate. With the setting off the body renders
+// exactly as before.
+const BUBBLE_MAX_LINES = 8;
+function BubbleText({
+  body,
+  names,
+  onAccentBg,
+  deferInitial,
+  waitForViewport,
+  collapse,
+  onExpand,
+}: {
+  body: string;
+  names: string[];
+  onAccentBg: boolean;
+  deferInitial: boolean;
+  waitForViewport: boolean;
+  collapse: boolean;
+  onExpand: () => void;
+}) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [overflow, setOverflow] = useState(false);
+  useLayoutEffect(() => {
+    if (!collapse || overflow) return;
+    const el = wrapRef.current;
+    if (!el) return;
+    const lh = parseFloat(getComputedStyle(el).lineHeight) || 20;
+    if (el.scrollHeight > lh * BUBBLE_MAX_LINES + 2) setOverflow(true);
+  });
+  if (!collapse) {
+    return (
+      <MarkdownBody
+        body={body}
+        names={names}
+        onAccentBg={onAccentBg}
+        deferInitial={deferInitial}
+        waitForViewport={waitForViewport}
+      />
+    );
+  }
+  return (
+    <div className="relative">
+      <div
+        ref={wrapRef}
+        style={
+          overflow
+            ? {
+                display: "-webkit-box",
+                WebkitBoxOrient: "vertical",
+                WebkitLineClamp: BUBBLE_MAX_LINES,
+                overflow: "hidden",
+              }
+            : undefined
+        }
+      >
+        <MarkdownBody
+          body={body}
+          names={names}
+          onAccentBg={onAccentBg}
+          deferInitial={deferInitial}
+          waitForViewport={waitForViewport}
+        />
+      </div>
+      {overflow && (
+        <button
+          type="button"
+          aria-label="展开全文"
+          title="展开全文"
+          onClick={(e) => {
+            e.stopPropagation();
+            onExpand();
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="pressable absolute bottom-0 right-0 flex items-center justify-center rounded-full"
+          style={{
+            width: 22,
+            height: 22,
+            background: onAccentBg ? "rgba(255,255,255,0.25)" : "var(--surface-2)",
+            color: onAccentBg ? "#fff" : "var(--accent)",
+            boxShadow: "0 1px 4px rgba(0,0,0,0.18)",
+          }}
+        >
+          <Maximize2 size={12} />
+        </button>
+      )}
+    </div>
+  );
+}
+
 function messageWordAtPoint(bubble: HTMLElement, x: number, y: number): Range | undefined {
   const doc = document as Document & {
     caretPositionFromPoint?(x: number, y: number): { offsetNode: Node; offset: number } | null;
@@ -1819,9 +1881,6 @@ const TaskCard = memo(function TaskCard({ task, assignee, onOpen, onRework }: {
   onOpen: (taskId: number) => void;
   onRework: (task: Task) => void;
 }) {
-  // A GM-self-run task an assistant carried shows the assistant as its
-  // handler; member-run tasks keep the member's own name regardless.
-  const assistantNo = rowAssistantNo(assignee, task.assistantNo);
   return (
     <div
       data-task-card={task.id}
@@ -1845,9 +1904,7 @@ const TaskCard = memo(function TaskCard({ task, assignee, onOpen, onRework }: {
       <p className="min-w-0 truncate text-sm font-semibold">#{task.id} {task.title}</p>
       <p className="mt-0.5 truncate text-xs" style={{ color: "var(--dim)" }}>
         {assignee
-          ? assistantNo != null
-            ? `${assistantDisplayName(assistantNo)} · ${ASSISTANT_DEPARTMENT}`
-            : `${assignee.name} · ${assignee.department}`
+          ? `${assignee.name} · ${assignee.department}`
           : "待分派"}
       </p>
       {/* Action row (task 100): the status pill moved off the title
@@ -2332,7 +2389,6 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
   const animations = useRef<Animation[]>([]);
   const closing = useRef(false);
   const assignee = members.find((member) => member.id === task.assigneeId);
-  const assistantNo = rowAssistantNo(assignee, task.assistantNo);
   useLayoutEffect(() => {
     const modal = dialog.current!;
     modal.showModal();
@@ -2446,8 +2502,8 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
           <div className="task-details-scroll" tabIndex={0} aria-label="任务详情内容">
             <h2 id="task-details-title">{task.title}</h2>
             <dl className="task-details-meta">
-              <div><dt>承接部门</dt><dd>{assistantNo != null ? ASSISTANT_DEPARTMENT : assignee?.department || "暂无记录"}</dd></div>
-              <div><dt>承接人</dt><dd>{assistantNo != null ? assistantDisplayName(assistantNo) : assignee?.name ?? (task.assigneeId == null ? "待分派" : "暂无记录")}</dd></div>
+              <div><dt>承接部门</dt><dd>{assignee?.department || "暂无记录"}</dd></div>
+              <div><dt>承接人</dt><dd>{assignee?.name ?? (task.assigneeId == null ? "待分派" : "暂无记录")}</dd></div>
               <div><dt>当前状态</dt><dd><TaskStatusLabel status={task.status} /></dd></div>
               <div><dt>当前进度</dt><dd>{task.progress}%</dd></div>
               {/* Auto-accept countdown (task 101): lives here in the
@@ -2475,7 +2531,7 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
                   <div><dt>相关上下文</dt><dd className="task-details-text">{dispatch.context}</dd></div>
                   <div><dt>员工卡</dt><dd className="task-details-text">{dispatch.employeeCard}</dd></div>
                   <div><dt>口令集</dt><dd className="task-details-text">{dispatch.commands}</dd></div>
-                  <div><dt>总经理发言</dt><dd className="task-details-text">{dispatch.gmMessage}</dd></div>
+                  <div><dt>派发发言</dt><dd className="task-details-text">{dispatch.gmMessage}</dd></div>
                 </dl>
               ) : <p className="task-details-text">{detailStatus ?? "暂无记录"}</p>}
             </section>
@@ -2499,12 +2555,10 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
 // it arrived within 15 seconds of the triggering message, and the
 // member's real message removes it instantly (the parent stops
 // rendering it).
-// Member signals only (task 180, CEO 2026-12-13; capsule removed on
-// rework): a signal carrying an assistant number is the GM assistant
-// dispatching work, not typing a reply, so it never renders here —
-// the stage status bar under the CEO's message already shows the
-// dispatch state, and a floating assistant indicator only covers
-// the chat. The parent filters assistant signals out entirely.
+// Every signal renders as its member himself (CEO, 2026-12-14): a
+// signal carrying an internal handler number is a Muse subprocess
+// at work, and the indicator shows Muse — his avatar, name and the
+// typing dots — exactly like a member's own signal. The parent filters assistant signals out entirely.
 
 type TypingSignal = State["typingSignals"][number];
 
@@ -3055,12 +3109,12 @@ const STAGE_LABELS: Record<string, string> = {
   blocked: "已阻塞",
   no_action: "无需回应",
   attached: "已归入已有任务",
-  escalated: "已上报总经理",
+  escalated: "已通知应用外 Muse",
   spawn_failed: "派生失败",
   // Written by the program itself (task 100) when a message's spawned
   // assistant reported no stage at all within 3 minutes — the bar
   // shows the failure honestly instead of leaving silent nothing.
-  no_response: "特助无响应",
+  no_response: "无响应",
 };
 const STAGE_TERMINAL = new Set(["done", "no_action", "blocked", "spawn_failed", "attached", "escalated", "no_response"]);
 
@@ -3519,14 +3573,10 @@ const StageBar = memo(function StageBar({
   const startMs = new Date(first.createdAt).getTime();
   const endMs = terminal ? new Date(last.createdAt).getTime() : now;
   const totalSecs = Math.max(0, Math.round((endMs - startMs) / 1000));
-  // The handling assistant's number, from the newest event that
-  // carries one — the bar titles itself with that assistant's name
-  // (「Helium · 正在派发」).
-  const assistantNo =
-    [...sorted].reverse().find((ev) => ev.assistantNo != null)?.assistantNo ?? null;
+  // The bar shows only the stage itself (CEO, 2026-12-14): no handler
+  // name or number — it is simply this message's handling progress.
   const label = STAGE_LABELS[last.stage] ?? last.stage;
-  const headerLabel =
-    assistantNo != null ? `${assistantDisplayName(assistantNo)} · ${label}` : label;
+  const headerLabel = label;
   const headerDetail =
     terminal && last.stage !== "done" && last.detail
       ? stageDetailText(last.detail) || null
@@ -3856,14 +3906,12 @@ const MessageRow = memo(function MessageRow({
   onOpenTask,
   onReworkTask,
   onJumpTo,
+  collapseLongText,
+  onShowFullText,
   stageEvents,
-  assistantAvatarUrl,
-  assistantAvatarKey,
 }: {
   message: Message;
   stageEvents?: StageEvent[];
-  assistantAvatarUrl: string | null;
-  assistantAvatarKey?: string | null;
   sender: Member | undefined;
   isCeo: boolean;
   showName: boolean;
@@ -3873,6 +3921,8 @@ const MessageRow = memo(function MessageRow({
   mentionNames: string[];
   deferMarkdown: boolean;
   lazyStartupMarkdown: boolean;
+  collapseLongText: boolean;
+  onShowFullText: (message: Message) => void;
   flash: boolean;
   onOpenMember: (member: Member, origin?: ExpandOrigin | null) => void;
   onAvatarMenu: (e: { clientX: number; clientY: number }, member: Member) => void;
@@ -3959,17 +4009,11 @@ const MessageRow = memo(function MessageRow({
   // message is a single media item or a single text bubble — media and
   // text never share a bubble.
   const isTaskCard = message.kind === "assignment" && task != null;
-  // Assistant-carried rows render under the assistant identity: the
-  // shared assistant avatar (a plain image — assistants are not
-  // members, so there is no profile to open) and the assistant name
-  // line. Everything else about the row is unchanged.
-  const assistantNo = rowAssistantNo(sender, message.assistantNo);
-  const displayName =
-    assistantNo != null ? assistantDisplayName(assistantNo) : sender.name;
-  const displayDeptTitle =
-    assistantNo != null
-      ? `${ASSISTANT_DEPARTMENT} ${ASSISTANT_TITLE}`
-      : `${sender.department} ${sender.title}`;
+  // Every row renders under its member's own identity — including
+  // rows a Muse subprocess carried: they are Muse's posts, with
+  // Muse's avatar, name, department and title (CEO, 2026-12-14).
+  const displayName = sender.name;
+  const displayDeptTitle = `${sender.department} ${sender.title}`;
   // WeChat-style row: the avatar is pinned at the top of its side, and to
   // its side a vertical column — sender name on top, the message content
   // (text bubble / task card / media) below it. CEO rows are mirrored on
@@ -3985,11 +4029,7 @@ const MessageRow = memo(function MessageRow({
       {!isCeo && (
         <div className="mr-2 w-9 shrink-0">
           {showAvatar ? (
-            assistantNo != null ? (
-              <AssistantAvatar url={assistantAvatarUrl} cacheKey={assistantAvatarKey} size={36} />
-            ) : (
-              <ChatAvatar member={sender} onOpen={onOpenMember} onMenu={onAvatarMenu} />
-            )
+            <ChatAvatar member={sender} onOpen={onOpenMember} onMenu={onAvatarMenu} />
           ) : null}
         </div>
       )}
@@ -4063,7 +4103,7 @@ const MessageRow = memo(function MessageRow({
                     borderTopRightRadius: isCeo ? 4 : 20,
                   }}
                 >
-                  <MarkdownBody body={message.body} names={mentionNames} onAccentBg={isCeo} deferInitial={deferMarkdown} waitForViewport={lazyStartupMarkdown} />
+                  <BubbleText body={message.body} names={mentionNames} onAccentBg={isCeo} deferInitial={deferMarkdown} waitForViewport={lazyStartupMarkdown} collapse={collapseLongText} onExpand={() => onShowFullText(message)} />
                 </div>
               )}
             </>
@@ -4098,13 +4138,6 @@ const MessageRow = memo(function MessageRow({
     if (!previousSender || !nextSender || next.showAvatar || previousSender.role !== nextSender.role) return false;
     if (next.showName && (previousSender.name !== nextSender.name ||
       previousSender.department !== nextSender.department || previousSender.title !== nextSender.title)) return false;
-  }
-  // Signed URLs are re-minted every snapshot; the blob key is the
-  // identity. A URL-only change (same key) never re-renders a row —
-  // shareConsoleState already stabilizes the strings, this is the
-  // belt to that braces for rows fed from history pages.
-  if (previous.assistantAvatarKey === next.assistantAvatarKey) {
-    previousProps.assistantAvatarUrl = nextProps.assistantAvatarUrl;
   }
   if (
     previous.taskAssignee?.id === next.taskAssignee?.id &&
@@ -4427,8 +4460,6 @@ const ImageGridRow = memo(function ImageGridRow({
   onOpenMedia,
   onJumpTo,
   stageEvents,
-  assistantAvatarUrl,
-  assistantAvatarKey,
 }: {
   messages: Message[];
   rowKeys: ReadonlyMap<number, number>;
@@ -4447,8 +4478,6 @@ const ImageGridRow = memo(function ImageGridRow({
   onOpenMedia: (media: Media, origin?: ExpandOrigin | null, gallery?: Media[]) => void;
   onJumpTo: (id: number) => void;
   stageEvents?: StageEvent[];
-  assistantAvatarUrl: string | null;
-  assistantAvatarKey?: string | null;
 }) {
   // Stage-bar tuck (task 96 rework): half the image grid's measured
   // height, same rule as the text-bubble rows.
@@ -4464,13 +4493,8 @@ const ImageGridRow = memo(function ImageGridRow({
   if (!first || !sender) return null;
   // Same identity chrome as MessageRow: the run's first message heads
   // it (avatar, name line, quote chip); the cells carry the rest.
-  const assistantNo = rowAssistantNo(sender, first.assistantNo);
-  const displayName =
-    assistantNo != null ? assistantDisplayName(assistantNo) : sender.name;
-  const displayDeptTitle =
-    assistantNo != null
-      ? `${ASSISTANT_DEPARTMENT} ${ASSISTANT_TITLE}`
-      : `${sender.department} ${sender.title}`;
+  const displayName = sender.name;
+  const displayDeptTitle = `${sender.department} ${sender.title}`;
   return (
     <div
       className={`flex px-3 ${isCeo ? "justify-end" : "justify-start"} py-[3px]`}
@@ -4478,11 +4502,7 @@ const ImageGridRow = memo(function ImageGridRow({
       {!isCeo && (
         <div className="mr-2 w-9 shrink-0">
           {showAvatar ? (
-            assistantNo != null ? (
-              <AssistantAvatar url={assistantAvatarUrl} cacheKey={assistantAvatarKey} size={36} />
-            ) : (
-              <ChatAvatar member={sender} onOpen={onOpenMember} onMenu={onAvatarMenu} />
-            )
+            <ChatAvatar member={sender} onOpen={onOpenMember} onMenu={onAvatarMenu} />
           ) : null}
         </div>
       )}
@@ -4564,7 +4584,6 @@ const ImageGridRow = memo(function ImageGridRow({
   previous.flashId === next.flashId &&
   previous.rowKeys === next.rowKeys &&
   previous.stageEvents === next.stageEvents &&
-  previous.assistantAvatarKey === next.assistantAvatarKey &&
   previous.onOpenMember === next.onOpenMember &&
   previous.onAvatarMenu === next.onAvatarMenu &&
   previous.onMessageMenu === next.onMessageMenu &&
@@ -4694,10 +4713,11 @@ function isTextDoc(m: Media): boolean {
 }
 
 // In-app text document body: fetch the blob bytes, decode, render
-// as plain text (the same raw view the iframe gave, minus the
-// encoding guess). Decode order: a UTF-8 BOM wins outright; then
-// strict UTF-8 (fatal — any invalid sequence throws); then GB18030
-// for files genuinely written in a legacy Chinese encoding.
+// (plain text for most files; Markdown files render formatted —
+// see the render branch below). Decode order: a UTF-8 BOM wins
+// outright; then strict UTF-8 (fatal — any invalid sequence
+// throws); then GB18030 for files genuinely written in a legacy
+// Chinese encoding.
 function TextDocView({ url, name }: { url: string; name: string }) {
   const [state, setState] = useState<
     | { phase: "loading" }
@@ -4752,7 +4772,22 @@ function TextDocView({ url, name }: { url: string; name: string }) {
   if (state.phase === "error") {
     return (
       <div className="flex min-h-0 w-full flex-1 items-center justify-center px-6 text-center text-sm" style={{ color: "var(--dim)" }}>
-        文档加载失败，可点上方「打开文件」查看{name ? `「${name}」` : ""}。
+        文档加载失败，可点上方「下载文件」保存{name ? `「${name}」` : ""}后查看。
+      </div>
+    );
+  }
+  // Markdown documents render as a formatted preview (CEO,
+  // 2026-12-15) through the same marked + DOMPurify pipeline the
+  // chat bubbles use; every other text-family file keeps the raw
+  // monospace view.
+  if (/\.(md|markdown)$/i.test(name)) {
+    return (
+      <div className="min-h-0 w-full flex-1 overflow-auto px-4 py-3">
+        <div
+          className="md-body text-sm"
+          style={{ lineHeight: 1.65, color: "var(--text)" }}
+          dangerouslySetInnerHTML={{ __html: buildMarkdownHtml(state.text, []) }}
+        />
       </div>
     );
   }
@@ -4801,32 +4836,61 @@ const ViewerSlide = memo(function ViewerSlide({
   const [originalFailed, setOriginalFailed] = useState(false);
   const [originalLoaded, setOriginalLoaded] = useState(false);
   const [, setNaturalTick] = useState(0);
+  // The in-flight preload Image is held in a ref for the whole
+  // download: an unreferenced `new Image()` whose only handlers are
+  // closures can be garbage-collected mid-load by some engines,
+  // which silently strands the load (no onload, no onerror).
+  const preloadRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
     if (media.kind !== "image" || !media.url || !thumbSrc || !near) return;
     if (originalLoaded || originalFailed) return;
     let cancelled = false;
     const preload = new Image();
+    preloadRef.current = preload;
     preload.onload = () => {
       if (cancelled) return;
+      preloadRef.current = null;
       setOriginalLoaded(true);
       setSrc(media.url);
     };
     preload.onerror = () => {
-      if (!cancelled) setOriginalFailed(true);
+      if (cancelled) return;
+      preloadRef.current = null;
+      setOriginalFailed(true);
     };
     preload.src = media.url;
     return () => {
       cancelled = true;
+      if (preloadRef.current === preload) preloadRef.current = null;
     };
   }, [media.kind, media.url, thumbSrc, near, originalLoaded, originalFailed]);
 
   const originalLoading =
     media.kind === "image" &&
     !!media.url &&
-    !!thumbSrc &&
     !originalLoaded &&
-    !originalFailed;
+    !originalFailed &&
+    // With a thumbnail, the original rides the preload above and
+    // this stays true until it lands. Without one (member-delivered
+    // images carry no thumbnail) the displayed <img> IS the
+    // original, so its own not-yet-loaded state is the signal —
+    // requiring thumbSrc here once left that path reporting "not
+    // loading" for the whole download: the viewer sat on a bare
+    // grey block with no 「原图加载中」 pill on any platform (CEO
+    // report, 2026-12-15: noticed on desktop, where the big
+    // thumbnail-less deliveries are the images he opens).
+    (!!thumbSrc || !imgLoaded);
+  // The pill is rendered by the ACTIVE SLIDE itself, as a pure
+  // function of this same state (2026-12-15 rework): it used to be
+  // reported up to MediaViewer through an effect + key match and
+  // shown after a 150ms anti-flash timer — on the desktop client
+  // that chain dropped the signal for WITH-thumbnail images (the
+  // thumbnail showed, the original swapped in seconds later, and
+  // no pill ever appeared, while the same image on mobile showed
+  // it). The slide's own state is the one that drives the swap, so
+  // an indicator derived from it cannot disagree with what is on
+  // screen; the fade-in animation alone smooths fast loads.
   useEffect(() => {
     if (active) onOriginalState(key, originalLoading, originalFailed);
   }, [active, key, originalLoading, originalFailed, onOriginalState]);
@@ -4850,6 +4914,22 @@ const ViewerSlide = memo(function ViewerSlide({
         aspectRatio: `${natural.w} / ${natural.h}`,
       }
     : undefined;
+  // No recorded size at all (a thumbnail-less image whose original
+  // never loaded anywhere — the member-delivered posters / seal
+  // cutout before the 2026-12-15 server-side thumbnail guarantee):
+  // the image slide still holds a grey placeholder block at the
+  // standard fitted size (bubble fallback ratio 4:3, same caps as a
+  // known-size box) instead of collapsing to zero height while the
+  // original downloads (CEO, 2026-12-15). The img's onLoad records
+  // the real size and the box snaps to the true aspect.
+  const imageBoxStyle: React.CSSProperties | undefined =
+    boxStyle ??
+    (media.kind === "image"
+      ? {
+          width: "min(560px, calc(100vw - 32px), calc((100dvh - 168px) * 1.3333))",
+          aspectRatio: "4 / 3",
+        }
+      : undefined);
   const zoomStyle: React.CSSProperties = zoom
     ? {
         transform: `translate3d(${zoom.tx}px, ${zoom.ty}px, 0) scale(${zoom.s})`,
@@ -4862,19 +4942,43 @@ const ViewerSlide = memo(function ViewerSlide({
 
   return (
     <div
-      className="flex h-full w-full shrink-0 items-center justify-center px-4"
+      className="relative flex h-full w-full shrink-0 items-center justify-center px-4"
       style={{
         paddingTop: "calc(env(safe-area-inset-top, 0px) + 60px)",
         paddingBottom: "calc(env(safe-area-inset-bottom, 0px) + 76px)",
       }}
       aria-hidden={!active}
     >
+      {active && originalLoading && (
+        <div
+          data-viewer-chrome=""
+          role="status"
+          aria-live="polite"
+          className="fade-in pointer-events-none absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full px-3.5 py-2 text-xs font-medium text-white"
+          style={{
+            bottom: "calc(env(safe-area-inset-bottom, 0px) + 86px)",
+            ...VIEWER_GLASS,
+          }}
+        >
+          <span className="whitespace-nowrap">原图加载中…</span>
+          <span
+            aria-hidden="true"
+            className="block h-1 w-24 overflow-hidden rounded-full"
+            style={{ background: "rgba(255,255,255,0.28)" }}
+          >
+            <span
+              className="viewer-original-progress-bar block h-full rounded-full"
+              style={{ width: "40%", background: "#fff" }}
+            />
+          </span>
+        </div>
+      )}
       {media.kind === "image" && media.url && (
         <div
           ref={(el) => registerEl(key, el)}
           data-viewer-current={active ? "" : undefined}
           className="relative overflow-hidden rounded-xl"
-          style={{ background: VIEWER_GREY, lineHeight: 0, ...boxStyle, ...zoomStyle }}
+          style={{ background: VIEWER_GREY, lineHeight: 0, ...imageBoxStyle, ...zoomStyle }}
         >
           <img
             src={src ?? undefined}
@@ -4885,7 +4989,7 @@ const ViewerSlide = memo(function ViewerSlide({
             style={{
               opacity: imgLoaded ? 1 : 0,
               transition: "opacity 180ms ease",
-              ...(natural ? { height: "100%" } : {}),
+              ...(natural || imageBoxStyle ? { height: "100%" } : {}),
             }}
             onLoad={(e) => {
               setImgLoaded(true);
@@ -4982,15 +5086,17 @@ const ViewerSlide = memo(function ViewerSlide({
             <p className="flex items-center gap-2 px-4 py-3 text-sm font-medium">
               <FileText size={16} style={{ color: "var(--accent)" }} />
               <span className="min-w-0 truncate">{media.name}</span>
-              <a
-                href={absoluteOriginalUrl(media.url)}
-                target="_blank"
-                rel="noreferrer"
+              <button
+                type="button"
+                aria-label={`下载文件 ${media.name}`}
+                onClick={() => {
+                  if (media.url) void downloadMediaFile(media.url, media.name);
+                }}
                 className="ml-auto shrink-0 rounded-full px-3.5 py-1.5 text-xs font-semibold text-white"
                 style={{ background: "var(--accent)" }}
               >
-                打开文件
-              </a>
+                下载文件
+              </button>
             </p>
             {isTextDoc(media) ? (
               <TextDocView url={media.url} name={media.name} />
@@ -5081,19 +5187,12 @@ function MediaViewer({
     },
     [],
   );
-  const originalLoading =
-    originalState.key === currentKey && originalState.loading;
+  // Only the failure side still rides this report (it feeds the
+  // filename bar's 「原图加载失败」 note). The loading pill itself is
+  // rendered by the active slide from its own state — see
+  // ViewerSlide (2026-12-15 rework).
   const originalFailed =
     originalState.key === currentKey && originalState.failed;
-  const [showOriginalLoading, setShowOriginalLoading] = useState(false);
-  useEffect(() => {
-    if (!originalLoading) {
-      setShowOriginalLoading(false);
-      return;
-    }
-    const timer = window.setTimeout(() => setShowOriginalLoading(true), 150);
-    return () => window.clearTimeout(timer);
-  }, [originalLoading]);
 
   // Live mirror for the window-level gesture handlers.
   const liveRef = useRef({ index, zoom, drag, current, carousel, closing });
@@ -5756,30 +5855,6 @@ function MediaViewer({
           ))}
         </div>
       </div>
-      {showOriginalLoading && (
-        <div
-          data-viewer-chrome=""
-          role="status"
-          aria-live="polite"
-          className="fade-in pointer-events-none absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full px-3.5 py-2 text-xs font-medium text-white"
-          style={{
-            bottom: "calc(env(safe-area-inset-bottom, 0px) + 86px)",
-            ...VIEWER_GLASS,
-          }}
-        >
-          <span className="whitespace-nowrap">原图加载中…</span>
-          <span
-            aria-hidden="true"
-            className="block h-1 w-24 overflow-hidden rounded-full"
-            style={{ background: "rgba(255,255,255,0.28)" }}
-          >
-            <span
-              className="viewer-original-progress-bar block h-full rounded-full"
-              style={{ width: "40%", background: "#fff" }}
-            />
-          </span>
-        </div>
-      )}
       <button
         type="button"
         aria-label="关闭"
@@ -6639,7 +6714,6 @@ const Sidebar = memo(function Sidebar({
             <div className="space-y-2">
               {recentTasks.map((t) => {
                 const assignee = state.members.find((m) => m.id === t.assigneeId);
-                const tAssistantNo = rowAssistantNo(assignee, t.assistantNo);
                 return (
                   <div
                     key={t.id}
@@ -6668,7 +6742,7 @@ const Sidebar = memo(function Sidebar({
                       <p className="min-w-0 truncate text-sm font-medium">#{t.id} {t.title}</p>
                       <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>
                         {assignee
-                          ? `${tAssistantNo != null ? assistantDisplayName(tAssistantNo) : assignee.name} 负责`
+                          ? `${assignee.name} 负责`
                           : "待分派"} ·{" "}
                         {new Date(t.createdAt).toLocaleDateString("zh-CN")}
                       </p>
@@ -7389,8 +7463,7 @@ function TaskBoardSheet({
 
   const renderCard = (t: BoardTask) => {
     const assignee = members.find((m) => m.id === t.assigneeId);
-    const aNo = rowAssistantNo(assignee, t.assistantNo);
-    const who = assignee ? (aNo != null ? assistantDisplayName(aNo) : assignee.name) : "待分派";
+    const who = assignee ? assignee.name : "待分派";
     return (
       <div
         key={t.id}
@@ -7976,7 +8049,7 @@ function PromptArchiveSheet({
       ) : (
         <>
           <PromptArchiveSection
-            title="特助输入包"
+            title="处理输入包"
             content={result.assistantInput}
             onNotify={onNotify}
           />
@@ -8470,7 +8543,7 @@ function MemberSheet({
           <div className="mt-2.5 space-y-3">
             {member.quotas.length === 0 && (
               <p className="text-sm" style={{ color: "var(--dim)" }}>
-                还没有额度记录，由总经理维护录入。
+                还没有额度记录，由 Muse 维护录入。
               </p>
             )}
             {member.quotas.map((q) => (
@@ -8489,7 +8562,7 @@ function MemberSheet({
       {member.role !== "ceo" && (
         <div className="mt-5 rounded-2xl p-3" style={{ background: "var(--surface-2)" }}>
           <p className="flex items-center gap-1.5 text-sm font-semibold">
-            <Globe size={14} /> 平台路线（总经理维护）
+            <Globe size={14} /> 平台路线（Muse 维护）
           </p>
           <dl className="mt-2 space-y-1.5 text-sm">
             <div className="flex gap-2">
@@ -8550,7 +8623,7 @@ function MemberSheet({
               />
             </div>
           </div>
-          <FieldLabel>能力说明（总经理按此分派任务）</FieldLabel>
+          <FieldLabel>能力说明（任务派发按此匹配）</FieldLabel>
           <textarea
             {...FIELDS.updateMember.capabilities}
             aria-label="能力说明"
@@ -8611,7 +8684,7 @@ function AddMemberSheet({ onClose, closing = false, expandOrigin = null }: { onC
           推荐在 Muse App 的主对话里邀请新成员：直接告诉 Muse 想接入的平台或工具，由 Muse 完成配置后拉入群。
         </p>
         <p className="mt-2 w-full text-left text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
-          配置可能需要来回确认几轮，在主对话里沟通更顺畅，不用在群里等回复。Muse 会为新成员建好员工卡、接入方式与额度记录；在群里 @总经理也能办理，只是节奏会慢一些。
+          配置可能需要来回确认几轮，在主对话里沟通更顺畅，不用在群里等回复。Muse 会为新成员建好员工卡、接入方式与额度记录；在群里 @Muse 也能办理，只是节奏会慢一些。
         </p>
         <button
           type="button"
@@ -9118,6 +9191,9 @@ function SettingsSheet({
   // 状态条显示开关 (task 109), default on; a pre-109 cached state has
   // no field, which must read as on, not off.
   const [showStageBar, setShowStageBar] = useState(state.showStageBar !== false);
+  // 自动折叠长文本开关 (2026-12-15), default on; a cached state from
+  // before the field existed must read as on, not off.
+  const [collapseLongText, setCollapseLongText] = useState(state.collapseLongText !== false);
   // 性能诊断面板开关（任务 166）：纯客户端开关，持久化在
   // localStorage（diagnostics 模块），不走服务端设置、不需保存。
   const [diagEnabledUi, setDiagEnabledUi] = useState(() => isDiagEnabled());
@@ -9142,33 +9218,6 @@ function SettingsSheet({
     Math.min(60, Math.max(5, Math.trunc(state.infiniteChatDelaySecs ?? 30))),
   );
   const [error, setError] = useState("");
-  const [assistantAvatarError, setAssistantAvatarError] = useState("");
-  const assistantAvatarInputRef = useRef<HTMLInputElement>(null);
-
-  // The shared assistant avatar: one image for every numbered
-  // assistant, replaceable here; it takes effect immediately and is
-  // independent of the settings form's save button below.
-  const uploadAssistantAvatar = useMutation({
-    mutationFn: async (file: File) => {
-      // Member-image module (task 131): avatar spec 160x160 WebP.
-      const prepared = await prepareMemberImage(file, "avatar");
-      const encoded = await fileToBase64(prepared);
-      return await api.setAssistantAvatar({
-        file: {
-          dataBase64: encoded.dataBase64,
-          mimeType: encoded.mimeType || prepared.type || "application/octet-stream",
-          filename: prepared.name,
-        },
-      });
-    },
-    onSuccess: () => {
-      setAssistantAvatarError("");
-      queryClient.invalidateQueries({ queryKey: ["state"] });
-    },
-    onError: (e) =>
-      setAssistantAvatarError(e instanceof Error ? e.message : "头像上传失败，请重试"),
-  });
-
   // 状态条开关切换即生效 (task 109 follow-up): flipping the switch
   // refreshes the chat UI immediately — the cached state updates at
   // once so the stage bars under the bubbles appear/disappear behind
@@ -9213,8 +9262,46 @@ function SettingsSheet({
       });
   };
 
+  // 自动折叠长文本切换即生效 (2026-12-15): same immediate-save
+  // pattern as the stage-bar switch — the cached state updates at
+  // once so bubbles behind the sheet fold/unfold immediately, the
+  // choice persists on its own, and a failed persist reverts both.
+  const toggleCollapseLongText = (next: boolean) => {
+    setCollapseLongText(next);
+    queryClient.setQueryData<State>(["state"], (current) =>
+      current && { ...current, collapseLongText: next },
+    );
+    void withSettingsDeadline(api.updateSettings({ collapseLongText: next }), SETTINGS_SAVE_DEADLINE_MS)
+      .then(() => queryClient.invalidateQueries({ queryKey: ["state"] }))
+      .catch(async (e) => {
+        if (isUnconfirmedSettingsSave(e)) {
+          const landed = await withSettingsDeadline(
+            fetchConsoleState(new AbortController().signal),
+            SETTINGS_SAVE_DEADLINE_MS,
+          )
+            .then((s) => s.collapseLongText === next)
+            .catch(() => false);
+          if (landed) {
+            void queryClient.invalidateQueries({ queryKey: ["state"] });
+            return;
+          }
+          setCollapseLongText(!next);
+          queryClient.setQueryData<State>(["state"], (current) =>
+            current && { ...current, collapseLongText: !next },
+          );
+          setError("自动折叠开关保存未确认，已恢复为服务端状态，请重试");
+          return;
+        }
+        setCollapseLongText(!next);
+        queryClient.setQueryData<State>(["state"], (current) =>
+          current && { ...current, collapseLongText: !next },
+        );
+        setError(e instanceof Error ? e.message : "自动折叠开关保存失败，请重试");
+      });
+  };
+
   const save = useMutation({
-    mutationFn: async (vars: { enterToSend: boolean; syncAppTasks: boolean; showStageBar: boolean; relayContextCount: number; autoAcceptHours: number; staleCheckSecs: 10 | 30 | 60; infiniteChatEnabled: boolean; infiniteChatDelaySecs: number }) => {
+    mutationFn: async (vars: { enterToSend: boolean; syncAppTasks: boolean; showStageBar: boolean; collapseLongText: boolean; relayContextCount: number; autoAcceptHours: number; staleCheckSecs: 10 | 30 | 60; infiniteChatEnabled: boolean; infiniteChatDelaySecs: number }) => {
       const payload = {
         discipline: discipline.trim(),
         commands,
@@ -9226,6 +9313,7 @@ function SettingsSheet({
         enterToSend: vars.enterToSend,
         syncAppTasks: vars.syncAppTasks,
         showStageBar: vars.showStageBar,
+        collapseLongText: vars.collapseLongText,
       };
       try {
         await withSettingsDeadline(api.updateSettings(payload), SETTINGS_SAVE_DEADLINE_MS);
@@ -9247,6 +9335,7 @@ function SettingsSheet({
             fresh.enterToSend === vars.enterToSend &&
             fresh.syncAppTasks === vars.syncAppTasks &&
             fresh.showStageBar === vars.showStageBar &&
+            fresh.collapseLongText === vars.collapseLongText &&
             fresh.relayContextCount === vars.relayContextCount &&
             fresh.autoAcceptHours === vars.autoAcceptHours &&
             fresh.staleCheckSecs === vars.staleCheckSecs &&
@@ -9268,6 +9357,7 @@ function SettingsSheet({
           enterToSend: vars.enterToSend,
           syncAppTasks: vars.syncAppTasks,
           showStageBar: vars.showStageBar,
+          collapseLongText: vars.collapseLongText,
           relayContextCount: vars.relayContextCount,
           autoAcceptHours: vars.autoAcceptHours,
           staleCheckSecs: vars.staleCheckSecs,
@@ -9329,6 +9419,7 @@ function SettingsSheet({
                 enterToSend,
                 syncAppTasks,
                 showStageBar,
+                collapseLongText,
                 relayContextCount,
                 autoAcceptHours,
                 staleCheckSecs: staleCheckSecs === 10 || staleCheckSecs === 60 ? staleCheckSecs : 30,
@@ -9410,6 +9501,30 @@ function SettingsSheet({
         </label>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
           开：气泡下方显示处理进度（分诊、派发、等待回复）。切换立即生效，无需保存。
+        </p>
+      </div>
+      <div
+        className="mb-6 rounded-2xl px-3.5 py-3"
+        style={{ background: "var(--surface-2)" }}
+      >
+        <label className="flex min-h-6 cursor-pointer items-center justify-between gap-3 text-sm font-semibold">
+          自动折叠长文本
+          <input
+            type="checkbox"
+            role="switch"
+            aria-label="自动折叠长文本"
+            className="peer sr-only"
+            checked={collapseLongText}
+            disabled={save.isPending}
+            onChange={(e) => toggleCollapseLongText(e.target.checked)}
+          />
+          <span
+            aria-hidden="true"
+            className="relative h-6 w-11 shrink-0 rounded-full bg-[var(--dim)] transition-colors after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform peer-checked:bg-[var(--accent)] peer-checked:after:translate-x-5 peer-focus-visible:outline peer-focus-visible:outline-offset-2"
+          />
+        </label>
+        <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+          开：超过 8 行的气泡只显示 8 行，点气泡右下角的放大图标弹窗看全文。切换立即生效，无需保存。
         </p>
       </div>
       <div
@@ -9504,7 +9619,7 @@ function SettingsSheet({
           <Timer size={14} /> 子进程无响应判定
         </p>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-          你发消息后超过此时长无任何动态，看守判定特助无响应并通知总经理。保存后即时生效。
+          你发消息后超过此时长无任何动态，看守判定处理无响应并通知 Muse。保存后即时生效。
         </p>
         <div
           className="mt-2.5 flex rounded-full p-0.5"
@@ -9539,46 +9654,6 @@ function SettingsSheet({
             );
           })}
         </div>
-      </div>
-      <div
-        className="mb-6 rounded-2xl px-3.5 py-3"
-        style={{ background: "var(--surface-2)" }}
-      >
-        <div className="flex items-center gap-3">
-          <AssistantAvatar url={state.assistantAvatarUrl} cacheKey={state.assistantAvatarBlobKey} size={44} />
-          <div className="min-w-0 flex-1">
-            <p className="text-sm font-semibold">总经理特助头像</p>
-            <p className="mt-0.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-              所有特助共用，仅名字不同。
-            </p>
-          </div>
-          <input
-            ref={assistantAvatarInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            aria-label="上传总经理特助头像"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              e.target.value = "";
-              if (file) uploadAssistantAvatar.mutate(file);
-            }}
-          />
-          <button
-            type="button"
-            className="pressable flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-2 text-sm font-medium text-white disabled:opacity-50"
-            style={{ background: "var(--accent)", minHeight: 36 }}
-            disabled={uploadAssistantAvatar.isPending}
-            onClick={() => assistantAvatarInputRef.current?.click()}
-          >
-            <Upload size={15} /> {uploadAssistantAvatar.isPending ? "上传中…" : "更换头像"}
-          </button>
-        </div>
-        {assistantAvatarError && (
-          <p className="mt-2 text-sm" style={{ color: "var(--red)" }}>
-            {assistantAvatarError}
-          </p>
-        )}
       </div>
       <p className="flex items-center gap-1.5 text-sm font-semibold">
         <ScrollText size={14} /> 中转纪律
@@ -9890,11 +9965,11 @@ function MessageRowShell({
 
 const TimelineRows = memo(function TimelineRows({
   messages, members, tasks, stageEvents, typing, ceoId, rowKeys, flashId,
-  assistantAvatarUrl, assistantAvatarKey, onOpenMember, onAvatarMenu, onMessageMenu, onOpenMedia,
-  onOpenTask, onReworkTask, onJumpTo,
+  onOpenMember, onAvatarMenu, onMessageMenu, onOpenMedia,
+  onOpenTask, onReworkTask, onJumpTo, onShowFullText, collapseLongText,
 }: Pick<React.ComponentProps<typeof MessageRow>,
   "onOpenMember" | "onAvatarMenu" | "onMessageMenu" | "onOpenMedia" |
-  "onOpenTask" | "onReworkTask" | "onJumpTo" | "assistantAvatarUrl" | "assistantAvatarKey"
+  "onOpenTask" | "onReworkTask" | "onJumpTo" | "onShowFullText"
 > & {
   messages: Message[];
   members: Member[];
@@ -9904,6 +9979,7 @@ const TimelineRows = memo(function TimelineRows({
   ceoId?: number;
   rowKeys: ReadonlyMap<number, number>;
   flashId: number | null;
+  collapseLongText: boolean;
 }) {
   // The stream opens at the bottom. Keep the newest bubbles formatted
   // on the first paint. Format older long text as it nears the viewport.
@@ -10176,16 +10252,23 @@ const TimelineRows = memo(function TimelineRows({
     // attachment rows are consecutive in the stream and land within
     // moments of each other), renders as one square-thumbnail grid row
     // instead of a stack of large image cards. A divider, a different
-    // sender/assistant, a task-bound media row, or a >10s gap breaks
-    // the run; a lone image stays a single row with the large card.
+    // sender/assistant, or a >10s gap breaks the run; a lone image
+    // stays a single row with the large card. Task-bound media rows
+    // join runs since 2026-12-15 (see isGridImage below).
     // Batched sends (2026-12-14): rows sharing a batchKey are one
     // batch by definition — a dozen full-size photos upload in
     // several sequential requests and can land more than 10s apart,
     // so the gap rule is waived inside a batch; the strip still
     // breaks on a divider or a different sender/assistant.
     type GroupedRow = (typeof grouped)[number];
+    // Task-linked images group too (CEO, 2026-12-15): member task
+    // deliverables are exactly the multi-image sends he wants in
+    // one strip — the old taskId exclusion kept every deliverable
+    // image a separate full-size bubble no matter how they were
+    // posted. The cells keep their own message ids, so quote-jumps
+    // and menus still land on the exact image.
     const isGridImage = (m: Message) =>
-      m.media?.kind === "image" && !m.body && m.taskId == null;
+      m.media?.kind === "image" && !m.body;
     const renderItems: { first: GroupedRow; grid?: Message[] }[] = [];
     for (let i = 0; i < grouped.length; i++) {
       const g = grouped[i]!;
@@ -10308,8 +10391,6 @@ const TimelineRows = memo(function TimelineRows({
               onOpenMedia={onOpenMedia}
               onJumpTo={onJumpTo}
               stageEvents={stageEventsByMessage[msg.id] ?? noStageEvents}
-              assistantAvatarUrl={assistantAvatarUrl}
-              assistantAvatarKey={assistantAvatarKey}
             />
           ) : (
             <MessageRow
@@ -10331,9 +10412,9 @@ const TimelineRows = memo(function TimelineRows({
               onOpenTask={onOpenTask}
               onReworkTask={onReworkTask}
               onJumpTo={onJumpTo}
+              collapseLongText={collapseLongText}
+              onShowFullText={onShowFullText}
               stageEvents={stageEventsByMessage[msg.id] ?? noStageEvents}
-              assistantAvatarUrl={assistantAvatarUrl}
-              assistantAvatarKey={assistantAvatarKey}
             />
           )}
         </MessageRowShell>
@@ -10525,12 +10606,25 @@ export function App() {
   // replyToTaskId, which sendMessage resolves to the card message.
   const [quoteTask, setQuoteTask] = useState<Task | null>(null);
   const [pendings, setPendings] = useState<PendingFile[]>([]);
+  // File drag-and-drop onto the chat column (CEO, 2026-12-15): while
+  // a file drag hovers anywhere over the column, the composer wears
+  // the drop overlay; releasing stages the files through the exact
+  // pickFiles path the attachment button and paste use. dragenter /
+  // dragleave fire per element boundary crossed, so a depth counter
+  // (not the boolean) decides when the drag truly left.
+  const [fileDragActive, setFileDragActive] = useState(false);
+  const fileDragDepthRef = useRef(0);
   const [menu, setMenu] = useState<MenuState>(null);
   const [detailTaskId, setDetailTaskId] = useState<number | null>(null);
   const [viewer, setViewer] = useState<Media | null>(null);
   // The batch a gallery preview was opened from (multi-image strip):
   // the viewer switches inside it. Null = single-media preview.
   const [viewerGallery, setViewerGallery] = useState<Media[] | null>(null);
+  // 自动折叠长文本's full-text popup (2026-12-15): the message whose
+  // complete body the preview-style popup is showing. The message
+  // object is snapshotted at tap time, so a poll landing mid-read
+  // never swaps the text under the reader.
+  const [fullTextMessage, setFullTextMessage] = useState<Message | null>(null);
   // Task 189: showViewer (defined above visibleMessages) reads the
   // current stream through this ref to derive a mixed-attachment
   // carousel from the clicked item's batch / run.
@@ -10862,8 +10956,7 @@ export function App() {
             m.media != null &&
             m.media.kind !== "file" &&
             !!m.media.url &&
-            !m.body &&
-            m.taskId == null;
+            !m.body;
           const clicked = rows[at]!;
           let run: Message[];
           if (clicked.batchKey != null) {
@@ -10897,6 +10990,17 @@ export function App() {
     },
     [bumpOverlay, rememberExpandOrigin],
   );
+  // 自动折叠长文本's expand tap: open the full-text popup.
+  const showFullText = useCallback(
+    (m: Message) => {
+      bumpOverlay("fulltext");
+      setFullTextMessage(m);
+    },
+    [bumpOverlay],
+  );
+  const closeFullText = useCallback(() => {
+    beginClose("fulltext", () => setFullTextMessage(null));
+  }, [beginClose]);
   // Card clicks open their popup synchronously (the task-174
   // preload wait was reverted, CEO 2026-12-14): the panel grows out
   // of the tapped element's captured position at once, and any
@@ -11845,6 +11949,73 @@ export function App() {
     });
   };
 
+  /* ------------------------- file drag-and-drop -------------------------- */
+  // Only real file drags arm the overlay: text selections, dragged
+  // links and in-page drags carry no "Files" type and pass through
+  // untouched. dropEffect "copy" is what makes the OS cursor show
+  // the attach affordance instead of the no-drop slash.
+  const dragHasFiles = (e: RDragEvent) =>
+    Array.from(e.dataTransfer?.types ?? []).includes("Files");
+  const onFileDragEnter = (e: RDragEvent) => {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    fileDragDepthRef.current += 1;
+    setFileDragActive(true);
+  };
+  const onFileDragOver = (e: RDragEvent) => {
+    if (!dragHasFiles(e)) return;
+    // dragover must be cancelled continuously or the drop never fires.
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    if (!fileDragActive) setFileDragActive(true);
+  };
+  const onFileDragLeave = (e: RDragEvent) => {
+    if (!dragHasFiles(e)) return;
+    fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
+    if (fileDragDepthRef.current === 0) setFileDragActive(false);
+  };
+  const onFileDrop = (e: RDragEvent) => {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    fileDragDepthRef.current = 0;
+    setFileDragActive(false);
+    // Same single-view extraction as paste (clipboardFiles): the
+    // files list and the file items are two views of one payload.
+    const files = clipboardFiles(e.dataTransfer);
+    if (files.length > 0) pickFiles(files);
+  };
+  // A file dropped anywhere OUTSIDE the chat column must never make
+  // the browser navigate away to open it, and a drag that leaves the
+  // window without dropping (or ends over another app) must not
+  // strand the overlay: window-level guards reset both.
+  useEffect(() => {
+    const swallow = (e: DragEvent) => {
+      if (Array.from(e.dataTransfer?.types ?? []).includes("Files")) e.preventDefault();
+    };
+    const resetOnLeave = (e: DragEvent) => {
+      if (e.clientX <= 0 && e.clientY <= 0) {
+        fileDragDepthRef.current = 0;
+        setFileDragActive(false);
+      }
+    };
+    const reset = () => {
+      fileDragDepthRef.current = 0;
+      setFileDragActive(false);
+    };
+    window.addEventListener("dragover", swallow);
+    window.addEventListener("drop", swallow);
+    window.addEventListener("dragleave", resetOnLeave);
+    window.addEventListener("dragend", reset);
+    window.addEventListener("blur", reset);
+    return () => {
+      window.removeEventListener("dragover", swallow);
+      window.removeEventListener("drop", swallow);
+      window.removeEventListener("dragleave", resetOnLeave);
+      window.removeEventListener("dragend", reset);
+      window.removeEventListener("blur", reset);
+    };
+  }, []);
+
   /* ------------------------------ side effects ----------------------------- */
 
   // Unlock the audio context on the first gesture so message sounds can play.
@@ -11996,13 +12167,19 @@ export function App() {
       : [];
   }, [data?.messages, data?.stageEvents, data?.typingSignals, typingActive, visibleMessages]);
 
-  // Task 180 rework (CEO 2026-12-13): assistant signals (assistantNo
-  // set — the assistant is triaging/dispatching, not composing) show
-  // nothing at all: no typing bubble, no floating capsule (it covered
-  // the chat; the stage status bar already shows dispatch progress).
-  // Member signals keep their typing bubble rows.
+  // Typing identity (CEO, 2026-12-14 — supersedes the task-180 rule
+  // that hid subprocess signals): every typing signal renders as its
+  // member himself. A signal carried by a Muse subprocess
+  // (assistantNo set, memberId = Muse) IS Muse typing — the
+  // subprocesses are Muse's分身 — so it shows with Muse's avatar
+  // and name like any member signal. One indicator per member: when
+  // Muse's own signal and a subprocess signal are both in flight,
+  // the stream shows Muse typing once (first signal per member).
   const streamTypingSignals = useMemo(
-    () => activeTypingSignals.filter((s) => s.assistantNo == null),
+    () =>
+      activeTypingSignals.filter(
+        (s, i, rows) => rows.findIndex((r) => r.memberId === s.memberId) === i,
+      ),
     [activeTypingSignals],
   );
 
@@ -12278,7 +12455,7 @@ export function App() {
           label: "移出群聊",
           icon: <Trash2 size={16} />,
           danger: true,
-          onSelect: () => showGmNotice("移除成员请联系总经理办理"),
+          onSelect: () => showGmNotice("移除成员请联系 Muse 办理"),
         });
       }
       showMenu({ x: e.clientX, y: e.clientY, items });
@@ -12399,7 +12576,13 @@ export function App() {
           </div>
         </aside>
 
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div
+          className="flex min-w-0 flex-1 flex-col"
+          onDragEnter={onFileDragEnter}
+          onDragOver={onFileDragOver}
+          onDragLeave={onFileDragLeave}
+          onDrop={onFileDrop}
+        >
           <>
               {/* Keep the picker and message scroller in separate layers. */}
               <div className="relative isolate min-h-0 flex-1">
@@ -12459,8 +12642,6 @@ export function App() {
                         ceoId={ceo?.id}
                         rowKeys={rowKeys}
                         flashId={flashId}
-                        assistantAvatarUrl={data.assistantAvatarUrl}
-                        assistantAvatarKey={data.assistantAvatarBlobKey}
                         onOpenMember={showMemberSheet}
                         onAvatarMenu={openAvatarMenu}
                         onMessageMenu={openMessageMenu}
@@ -12468,6 +12649,8 @@ export function App() {
                         onOpenTask={openTaskDetails}
                         onReworkTask={startRework}
                         onJumpTo={jumpTo}
+                        onShowFullText={showFullText}
+                        collapseLongText={data.collapseLongText !== false}
                       />
                       <div className="h-2" />
                     </div>
@@ -12616,6 +12799,50 @@ export function App() {
                   borderTop: "1px solid var(--border)",
                 }}
               >
+                {/* Drop overlay (CEO, 2026-12-15): while a file drag
+                    hovers the chat column, the composer itself becomes
+                    the drop target. The veil covers the composer box
+                    EXACTLY (inset-0 — the composer never resizes) and
+                    the accent dashed border runs along that outer
+                    edge, flush with the input box on all four sides:
+                    no floating card, no side margins (CEO correction,
+                    same day — the first version's centered card was
+                    narrower than the composer and read as a stray
+                    sticker). The medallion + copy lay out as one
+                    centered row inside that frame. pointer-events:
+                    none so the drop lands on the column's handlers
+                    beneath; it never intercepts the gesture it
+                    advertises. */}
+                {fileDragActive && (
+                  <div
+                    aria-hidden
+                    className="composer-drop-overlay pointer-events-none absolute inset-0 z-30 flex items-center justify-center px-4"
+                    style={{
+                      border: "1.5px dashed color-mix(in srgb, var(--accent) 60%, transparent)",
+                      background:
+                        "color-mix(in srgb, var(--accent) 10%, var(--header-bg))",
+                      backdropFilter: "blur(3px)",
+                      WebkitBackdropFilter: "blur(3px)",
+                    }}
+                  >
+                    <div className="composer-drop-frame flex items-center gap-3">
+                      <span
+                        className="composer-drop-icon flex shrink-0 items-center justify-center rounded-full text-white"
+                        style={{ width: 40, height: 40, background: "var(--accent)" }}
+                      >
+                        <CloudUpload size={20} strokeWidth={2.2} />
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block text-[15px] font-semibold leading-snug" style={{ color: "var(--text)" }}>
+                          拖放到这里以添加附件
+                        </span>
+                        <span className="mt-0.5 block text-xs leading-snug" style={{ color: "var(--dim-2)" }}>
+                          松开后文件会加入待发送区，可继续编辑再发送
+                        </span>
+                      </span>
+                    </div>
+                  </div>
+                )}
                 {(quote || quoteTask) && (
                   <div
                     className="fade-in mx-3 mt-2 flex items-center gap-2 rounded-xl px-3 py-2 text-[13px]"
@@ -12984,6 +13211,53 @@ export function App() {
           closing={closingOverlays.has("viewer")}
           expandOrigin={expandOrigins.viewer ?? null}
         />
+      )}
+      {fullTextMessage && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center p-4">
+          <button
+            type="button"
+            aria-label="关闭全文"
+            onClick={closeFullText}
+            className={`absolute inset-0 h-full w-full cursor-default ${closingOverlays.has("fulltext") ? "backdrop-out" : "fade-in"}`}
+            style={{ background: "rgba(10, 12, 16, 0.55)", backdropFilter: "blur(3px)", WebkitBackdropFilter: "blur(3px)" }}
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="消息全文"
+            className={`relative flex max-h-[85dvh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl shadow-2xl ${closingOverlays.has("fulltext") ? "sheet-out" : "sheet-up"}`}
+            style={{ background: "var(--surface)", color: "var(--text)" }}
+          >
+            <p className="flex items-center gap-2 border-b px-4 py-3 text-sm font-medium" style={{ borderColor: "var(--border)" }}>
+              <span className="min-w-0 truncate">
+                {(fullTextMessage.senderId != null
+                  ? data.members.find((m) => m.id === fullTextMessage.senderId)?.name
+                  : undefined) ?? "消息全文"}
+                <span className="ml-2 text-xs font-normal" style={{ color: "var(--dim)" }}>
+                  {timeDividerLabel(fullTextMessage.createdAt)}
+                </span>
+              </span>
+              <button
+                type="button"
+                aria-label="关闭"
+                onClick={closeFullText}
+                className="pressable ml-auto flex shrink-0 items-center justify-center rounded-full"
+                style={{ width: 28, height: 28, background: "var(--surface-2)", color: "var(--dim)" }}
+              >
+                <X size={15} />
+              </button>
+            </p>
+            <div className="min-h-0 flex-1 overflow-auto px-4 py-3">
+              <MarkdownBody
+                body={fullTextMessage.body}
+                names={data.members.map((m) => m.name)}
+                onAccentBg={false}
+                deferInitial={false}
+                waitForViewport={false}
+              />
+            </div>
+          </div>
+        </div>
       )}
       {promptMessageId != null && (
         <PromptArchiveSheet

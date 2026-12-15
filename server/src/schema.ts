@@ -124,12 +124,11 @@ export const tasks = sqliteTable("tasks", {
     .notNull()
     .default("queued"),
   progress: integer("progress").notNull().default(0),
-  // The on-duty assistant number that created this task (CEO,
-  // 2026-12-10): assistants are temporary spawned agents, not members —
-  // they carry the GM member id as assignee/sender and are told apart
-  // only by this number, which drives their display identity (a
-  // 总经理特助 with a deterministic English name — see assistantNameOf
-  // in actions.ts). Null = posted by the GM himself or a member.
+  // Internal handler number of the Muse subprocess that created
+  // this task: subprocesses are Muse's分身, carry Muse's member id
+  // as assignee/sender, and everything they post renders as Muse
+  // himself; the number is linkage bookkeeping only, never displayed.
+  // Null = posted by Muse himself or a member.
   assistantNo: integer("assistant_no"),
   // Auto-acceptance countdown start (task 99, CEO, 2026-12-11):
   // stamped every time the task is set to 待验收 (reviewing) — entering
@@ -192,10 +191,10 @@ export const messages = sqliteTable("messages", {
     .notNull()
     .default("chat"),
   body: text("body").notNull(),
-  // Display identity only (see tasks.assistantNo): the member id still
-  // names the member who took the work (the GM, id 2, for assistant-run
-  // work); a non-null assistantNo renders the row as that numbered
-  // assistant instead. Null on every historical row — display unchanged.
+  // Internal linkage only (see tasks.assistantNo): the member id
+  // still names the member who took the work (Muse, id 2, for
+  // subprocess-run work); a non-null assistantNo no longer changes
+  // how the row renders — it displays as Muse himself.
   assistantNo: integer("assistant_no"),
   taskId: integer("task_id").references(() => tasks.id),
   // Optional media attachment: the bytes live in ctx.blobs under
@@ -206,10 +205,14 @@ export const messages = sqliteTable("messages", {
   // Compressed WebP thumbnail for image bubbles (task 162): the chat
   // timeline renders this small image; mediaBlobKey stays the
   // original, loaded only when the preview opens (and for download /
-  // copy). Written once at send/delivery time beside the original;
-  // null only on non-image media or a send that carried no
-  // thumbnail. No backfill runs in the app (CEO 2026-12-13:
-  // history was backfilled once outside the program).
+  // copy). Written once at send/delivery time beside the original.
+  // Since 2026-12-15 the server guarantees it at store time: a
+  // carried thumbnail is kept, otherwise one is generated host-side
+  // from the original (member deliveries used to arrive with none
+  // and stay thumbnail-less forever). Null only on non-image media,
+  // an already-tiny original, or a generation failure. No on-open
+  // backfill runs in the app (CEO 2026-12-13: pre-guarantee rows
+  // were repaired once by the backfillMissingThumbnails action).
   mediaThumbBlobKey: text("media_thumb_blob_key"),
   mediaName: text("media_name").notNull().default(""),
   mediaMime: text("media_mime").notNull().default(""),
@@ -268,8 +271,8 @@ export const typingSignals = sqliteTable(
     // lit before the linkage existed (sendMessage's own inserts and
     // the terminal cleanup still find those by exact triggerAt).
     messageId: integer("message_id"),
-    // Set when the signal stands for an on-duty assistant (memberId is
-    // then the GM's): the indicator renders as that numbered assistant.
+    // Set when the signal stands for a Muse subprocess (memberId is
+    // then Muse's): the indicator renders as Muse himself typing.
     assistantNo: integer("assistant_no"),
     // When the triggering (CEO) message was sent — the 15-second display
     // window is measured from the signal's arrival against this instant.
@@ -295,9 +298,9 @@ export const stageEvents = sqliteTable("stage_events", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   // The CEO message that triggered the handling (0 = triage regression test).
   messageId: integer("message_id").notNull(),
-  // The on-duty assistant that reported this stage (null = the GM
-  // himself or a pre-assistant-system event). The stage bar titles
-  // itself with it: 「助理3 · 正在派发」.
+  // The subprocess that reported this stage (null = Muse himself
+  // or a pre-subprocess-system event). Internal linkage only: the
+  // stage bar shows just the stage label, never a handler name.
   assistantNo: integer("assistant_no"),
   stage: text("stage").notNull(),
   detail: text("detail").notNull().default(""),
@@ -306,14 +309,15 @@ export const stageEvents = sqliteTable("stage_events", {
     .$defaultFn(() => new Date()),
 });
 
-// Escalations (CEO, 2026-12-10): an on-duty assistant that hits
-// something only the GM himself can do (artifact builds/deploys, git
-// commits, GM-only decisions) writes one of these through escalateToGm
-// instead of faking completion. Spawned assistants cannot message the
-// main agent directly, so this table is the wake channel: an external
-// watcher sees a pending row and wakes the GM, who does the work and
-// closes the row with resolveEscalation. getState surfaces the pending
-// rows so the GM can verify none are waiting.
+// Escalations (CEO, 2026-12-10): a Muse subprocess that hits
+// something only the App-side Muse can do (artifact builds/deploys,
+// git commits, App-side decisions) writes one of these through
+// escalateToGm instead of faking completion. Subprocesses cannot
+// message the main agent directly, so this table is the wake channel:
+// an external watcher sees a pending row and wakes the App-side
+// Muse, who does the work and closes the row with
+// resolveEscalation. getState surfaces the pending rows so he can
+// verify none are waiting.
 export const escalations = sqliteTable("escalations", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   // The task the escalation belongs to, when the assistant had already
@@ -321,7 +325,7 @@ export const escalations = sqliteTable("escalations", {
   taskId: integer("task_id").references(() => tasks.id),
   // The CEO message whose handling hit the wall.
   messageId: integer("message_id").notNull(),
-  // The assistant that escalated.
+  // The subprocess (internal handler number) that escalated.
   assistantNo: integer("assistant_no").notNull(),
   // What is blocked and what the GM needs to do — written by the
   // assistant, read by the GM verbatim.
@@ -336,14 +340,14 @@ export const escalations = sqliteTable("escalations", {
 });
 
 // Prompt archives (CEO, task 98, 2026-12-11): the verbatim prompt
-// packages behind member/assistant messages, kept so the CEO can open
-// any member or assistant message's context menu →「查看输入提示词」and
+// packages behind member/Muse messages, kept so the CEO can open
+// any member or Muse message's context menu →「查看输入提示词」and
 // read exactly what went in. Two kinds of rows:
 //   assistant_input — the full context package sendMessage assembled
-//     when it spawned the on-duty assistant for a CEO message
+//     when it spawned the handling subprocess for a CEO message
 //     (assistant_no + trigger_message_id identify it).
-//   member_dispatch — the full input an assistant actually sent into a
-//     member's platform, recorded verbatim by the assistant through
+//   member_dispatch — the full input a subprocess actually sent into
+//     a member's platform, recorded verbatim through
 //     recordDispatchPrompt right after sending (assistant_no +
 //     member_id, task_id when the dispatch served a task).
 // Nothing is ever generated or summarized here — rows store only text

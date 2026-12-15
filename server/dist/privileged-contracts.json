@@ -2,19 +2,19 @@
   "format": "hatch-space-privileged-contracts-v1",
   "contracts": [
     {
-      "name": "readDeliverableFile",
+      "name": "makeImageThumbnail",
       "request_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "path": {
+          "dataBase64": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 500
+            "maxLength": 50000000
           }
         },
         "required": [
-          "path"
+          "dataBase64"
         ],
         "additionalProperties": false
       },
@@ -22,24 +22,72 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "dataBase64": {
-            "type": "string"
-          },
-          "sizeBytes": {
-            "type": "number"
+          "thumbnailBase64": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
-          "dataBase64",
-          "sizeBytes"
+          "thumbnailBase64"
         ],
         "additionalProperties": false
       },
-      "capabilities": [
-        "fs.read"
-      ],
-      "timeout_ms": 60000,
-      "contract_hash": "5dcfef46709d71a863d3499c910669177708be7c38d4942b5a102ce8e393d4ad"
+      "capabilities": [],
+      "timeout_ms": 30000,
+      "contract_hash": "18d93280a5d210b4e725971fd31b20741075ea4c5c43c57c95d872c3a230be97"
+    },
+    {
+      "name": "makeStoredImageThumbnail",
+      "request_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "spaceDir": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "blobKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "spaceDir",
+          "blobKey"
+        ],
+        "additionalProperties": false
+      },
+      "response_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "thumbnailBase64": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "thumbnailBase64"
+        ],
+        "additionalProperties": false
+      },
+      "capabilities": [],
+      "timeout_ms": 30000,
+      "contract_hash": "d7db3862130d4a2251baac2fe52c7e1e8ffa55903927625e539d1d16a4897e01"
     }
   ]
 }

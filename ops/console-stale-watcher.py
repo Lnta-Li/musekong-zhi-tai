@@ -115,8 +115,8 @@ def check_message(msg_id, retries=0):
         assistant_no = arch[0] if arch else 0
         detail = (
             f"群消息超过30秒无人回复（脚本判定）：消息 id={msg_id}，"
-            f"原文「{body[:200]}」。{quote_note}派生特助无任何阶段事件、无后续回复，"
-            f"疑似无声消失。请总经理本人检查：正常则静默退出，不正常则介入接手原任务（不创建新任务；无原任务卡时才为原请求建卡）。"
+            f"原文「{body[:200]}」。{quote_note}处理子进程无任何阶段事件、无后续回复，"
+            f"疑似无声消失。请应用外 Muse 本人检查：正常则静默退出，不正常则介入接手原任务（不创建新任务；无原任务卡时才为原请求建卡）。"
         )
         wcon = sqlite3.connect(DB_PATH, timeout=10)
         wcon.execute(

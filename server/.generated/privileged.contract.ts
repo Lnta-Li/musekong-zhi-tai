@@ -2,10 +2,23 @@
 import { definePrivilegedContracts, z } from "@hatch/space-sdk";
 
 export const privileged = definePrivilegedContracts({
-  readDeliverableFile: {
-    request: z.object({ path: z.string().min(1).max(500) }),
-    response: z.object({ dataBase64: z.string(), sizeBytes: z.number() }),
-    capabilities: ["fs.read"],
-    timeoutMs: 60000,
+  makeImageThumbnail: {
+    request: z.object({
+      dataBase64: z.string().min(1).max(50_000_000),
+    }),
+    response: z.object({
+      thumbnailBase64: z.string().nullable(),
+    }),
+    timeoutMs: 30_000,
+  },
+  makeStoredImageThumbnail: {
+    request: z.object({
+      spaceDir: z.string().min(1).max(500),
+      blobKey: z.string().min(1).max(500),
+    }),
+    response: z.object({
+      thumbnailBase64: z.string().nullable(),
+    }),
+    timeoutMs: 30_000,
   },
 });

@@ -281,6 +281,55 @@
       "when": 1797196866178,
       "tag": "0040_drop_bogus_no_response_events_on_batch_non_anchor_rows",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "6",
+      "when": 1797244176582,
+      "tag": "0041_abolish_assistant_identity_muse_ordinary_member",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "6",
+      "when": 1797244324372,
+      "tag": "0042_stored_discipline_gm_title_sweep",
+      "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "6",
+      "when": 1797244482521,
+      "tag": "0043_sweep_stage_event_detail_old_gm_wording",
+      "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "6",
+      "when": 1797245047225,
+      "tag": "0044_at_muse_handled_in_group_by_subprocess",
+      "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "6",
+      "when": 1797305546234,
+      "tag": "0045_append_relay_verbatim_no_judgment_rule_to_discipline",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "6",
+      "when": 1797316050988,
+      "tag": "0046_append_multi_image_batch_rule_to_discipline",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "6",
+      "when": 1797318064478,
+      "tag": "0047_per_member_dedicated_subprocess_discipline",
+      "breakpoints": true
     }
   ]
 }

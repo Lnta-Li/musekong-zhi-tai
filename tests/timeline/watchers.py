@@ -57,7 +57,12 @@ def measure(root, fixture):
         # Keep the WAL open for the whole test, as it is with active clients.
         time.sleep(0.25)
         before = [cpu_seconds(process) for process in watchers]
-        db.execute("INSERT INTO messages VALUES (1, 1, ?, NULL)", (int(time.time() * 1000),))
+        # A single explicit mention is the one shape the fallback
+        # lighter may light (Muse typing gate, CEO 2026-12-15).
+        db.execute(
+            "INSERT INTO messages VALUES (1, 1, ?, ?)",
+            (int(time.time() * 1000), '{"all":false,"ids":[3]}'),
+        )
         delays = []
         for _ in range(60):
             started = time.monotonic()
@@ -67,6 +72,15 @@ def measure(root, fixture):
         cpu = [round(cpu_seconds(process) - start, 2)
                for process, start in zip(watchers, before)]
         signals = db.execute("SELECT count(*) FROM typing_signals").fetchone()[0]
+        # A no-mention message lights NOTHING: background dispatch
+        # must never surface as Muse typing. Give the watcher its
+        # full grace period plus margin to (not) act on it.
+        db.execute("INSERT INTO messages VALUES (2, 1, ?, NULL)", (int(time.time() * 1000),))
+        time.sleep(3.5)
+        signals_after_plain = db.execute(
+            "SELECT count(*) FROM typing_signals").fetchone()[0]
+        assert signals_after_plain == signals, (
+            "a no-mention message must not gain a fallback typing signal")
         return max(delays), cpu, signals
     finally:
         for process in watchers:
@@ -84,7 +98,7 @@ if __name__ == "__main__":
         write_ms, (typing_cpu, stale_cpu), signals = measure(args.source, Path(path))
     print(f"slowest stage write {write_ms:.1f} ms, CPU seconds typing={typing_cpu:.2f} "
           f"stale={stale_cpu:.2f}, fallback typing signals={signals}")
-    assert signals == 1, "exactly one fallback typing signal should be inserted"
+    assert signals == 1, "exactly one fallback typing signal (for the single-mentioned member) should be inserted"
     if not args.compare_only:
         assert write_ms < 750, "stage writes should proceed during the 2-second typing grace period"
         assert stale_cpu < 0.5, "stale watcher should sleep between database changes"
