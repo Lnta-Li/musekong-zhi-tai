@@ -16,16 +16,9 @@
 // by route interception so the loading window is wide enough to
 // sample mid-flight.
 //
-// Fifth scenario (2026-12-15, the CEO's actual failure): the
-// fetch() transport STALLS — the request is never answered at all,
-// neither completing nor erroring, the way a weak link / gateway
-// can hold a multi-MB fetch open indefinitely. The old slide had
-// no recovery (pill forever, verified at 40 s). The slide must
-// rescue itself: after its stall window it starts a detached
-// <img> preload of the same URL (image-type requests here answer
-// normally after 2.5 s), the thumbnail stays on screen the whole
-// time, and the original lands via the preload.
-//
+// A stalled fetch must time out and resume through the shared transport.
+// No competing direct image request is allowed.
+
 // Run (from the artifact root, source server in another shell):
 //   bun tests/timeline/source-server.ts            # port 4197
 //   PLAYWRIGHT_MODULE=/path/to/playwright \
@@ -119,7 +112,7 @@ function snapshot() {
   return state;
 }
 
-async function openAndSample(page, state, imageName, seedSizes, beforeClick) {
+async function openAndSample(page, state, imageName, seedSizes, beforeClick, video = false) {
   if (seedSizes) {
     // Poisoned-profile simulation (CEO, 2026-12-15): a natural size
     // persisted by an earlier build generation sits in localStorage
@@ -130,6 +123,7 @@ async function openAndSample(page, state, imageName, seedSizes, beforeClick) {
       } catch {}
     }, seedSizes);
   }
+  let stalled = false;
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
     if (url.origin !== fixture) return route.abort();
@@ -148,10 +142,9 @@ async function openAndSample(page, state, imageName, seedSizes, beforeClick) {
       return route.fulfill({ contentType: 'image/png', body: ORIG });
     }
     if (url.pathname === '/orig-c.png') {
-      // Stall scenario: fetch-type requests are never answered;
-      // image-type requests (the slide's rescue preload) answer
-      // after the usual delay.
-      if (route.request().resourceType() === 'fetch') {
+      assert.equal(route.request().resourceType(), 'fetch');
+      if (!stalled) {
+        stalled = true;
         return new Promise(() => {});
       }
       await new Promise(r => setTimeout(r, 2500));
@@ -167,7 +160,7 @@ async function openAndSample(page, state, imageName, seedSizes, beforeClick) {
     });
   });
   await page.goto(fixture + '/', { timeout: 90000 });
-  const btn = page.locator('.chat-scrollbar').getByRole('button', { name: '查看图片 ' + imageName });
+  const btn = page.locator('.chat-scrollbar').getByRole('button', { name: (video ? '播放视频 ' : '查看图片 ') + imageName });
   await btn.waitFor();
   // Let the chat thumbnails settle into the byte cache first — the
   // production case is "the bubble already shows the thumbnail".
@@ -199,6 +192,7 @@ async function run(browser, label, viewportOpts, imageName, mode) {
   const pill = page.getByText('原图加载中…', { exact: false });
   assert.equal(await pill.count(), 1, `${label}/${imageName}: loading pill must be in the DOM while the original loads`);
   assert.equal(await pill.first().isVisible(), true, `${label}/${imageName}: loading pill must be visible while the original loads`);
+  assert.equal(await page.locator(progressSelector).count(), 0, 'unknown total must not show a percentage bar');
   const slide = await page.evaluate(() => {
     const box = document.querySelector('[data-viewer-current]');
     const img = box ? box.querySelector('img') : null;
@@ -220,6 +214,9 @@ async function run(browser, label, viewportOpts, imageName, mode) {
     assert.equal(slide.imgOpacity, '1', `${label}/${imageName}: thumbnail must be opaque mid-flight`);
     assert.ok(slide.boxW >= 200 && slide.boxH >= 150, `${label}/${imageName}: slide box must hold the fitted size mid-flight, got ${slide.boxW}x${slide.boxH}`);
   } else {
+    const placeholder = page.locator('[data-viewer-current] [data-image-placeholder]');
+    assert.equal(await placeholder.locator('svg').count(), 1);
+    assert.equal(await placeholder.evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(128, 128, 128, 0.2)');
     // No thumbnail: the grey placeholder box itself holds the
     // fitted size while the original downloads.
     assert.ok(slide.boxW >= 200 && slide.boxH >= 150, `${label}/${imageName}: grey placeholder must hold the fitted size mid-flight, got ${slide.boxW}x${slide.boxH}`);
@@ -252,6 +249,67 @@ async function runGallery(browser) {
   await page.close();
 }
 
+const progressSelector = '[data-viewer-chrome] [role="progressbar"]';
+
+async function assertProgress(page, percent) {
+  const bar = page.locator(progressSelector);
+  assert.equal(await bar.getAttribute('aria-valuenow'), String(percent));
+  const metrics = await bar.evaluate(track => {
+    const pill = track.closest('[data-viewer-chrome]');
+    const fill = track.firstElementChild;
+    const rect = pill.getBoundingClientRect();
+    return {
+      text: pill.textContent,
+      fits: rect.left >= 0 && rect.right <= innerWidth,
+      rounded: [pill, track, fill].every(el =>
+        parseFloat(getComputedStyle(el).borderRadius) >= el.getBoundingClientRect().height / 2),
+      height: track.getBoundingClientRect().height,
+      width: track.getBoundingClientRect().width,
+      filled: fill.getBoundingClientRect().width,
+    };
+  });
+  assert.ok(metrics.text.endsWith(percent + '%'));
+  assert.ok(metrics.fits && metrics.rounded);
+  assert.equal(metrics.height, 4);
+  assert.ok(metrics.width >= 80 && metrics.width <= 96);
+  assert.ok(Math.abs(metrics.filled - metrics.width * percent / 100) < 0.1);
+}
+
+async function runRetry(browser, mobile = false) {
+  const page = await browser.newPage(mobile ? {
+    viewport: { width: 320, height: 640 }, hasTouch: true, isMobile: true,
+  } : {});
+  const state = snapshot();
+  const media = state.messages.find(m => m.id === 201).media;
+  media.sizeBytes = ORIG.length;
+  const cut = mobile ? Math.ceil(ORIG.length / 100) : Math.floor(ORIG.length / 2);
+  const ranges = [];
+  await openAndSample(page, state, media.name, null, async page => {
+    await page.route('**/orig-a.png', async route => {
+      ranges.push(route.request().headers().range);
+      if (ranges.length === 1) return route.fulfill({ contentType: 'image/png', body: ORIG.subarray(0, cut) });
+      if (ranges.length === 2) {
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        return route.fulfill({ status: 403 });
+      }
+      return route.fulfill({ status: 206, contentType: 'image/png',
+        headers: { 'Content-Range': 'bytes ' + cut + '-' + (ORIG.length - 1) + '/' + ORIG.length },
+        body: ORIG.subarray(cut) });
+    });
+  });
+  const percent = Math.floor(100 * cut / ORIG.length);
+  await assertProgress(page, percent);
+  const retry = page.getByRole('button', { name: '加载失败，点击重试' });
+  await retry.waitFor();
+  assert.equal(await page.locator('[data-viewer-current] img').evaluate(img => img.naturalWidth), 300);
+  assert.equal(await page.locator('[data-viewer-current] [data-image-placeholder]').count(), 0);
+  await retry.click();
+  await assertOriginalLands(page, 'manual retry');
+  assert.deepEqual(ranges, [undefined, 'bytes=' + cut + '-', 'bytes=' + cut + '-']);
+  await page.close();
+  console.log('ok retry: byte percentage, retained thumbnail and exact Range after manual retry');
+}
+
 async function runStall(browser) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   await openAndSample(page, snapshot(), 'stall.png');
@@ -267,9 +325,7 @@ async function runStall(browser) {
   });
   assert.equal(mid.imgNatural, 300, 'stall: thumbnail must be displayed while the fetch is stalled');
   assert.equal(mid.imgOpacity, '1', 'stall: thumbnail must be opaque while the fetch is stalled');
-  // The fetch never answers; the slide's stall window (10s) plus
-  // the rescue preload's own 2.5s delay must still land the
-  // original well inside this budget.
+  // Retry after the first stalled request.
   await page.waitForFunction(
     () => {
       const img = document.querySelector('[data-viewer-current] img');
@@ -279,8 +335,8 @@ async function runStall(browser) {
     { timeout: 30000 },
   );
   await page.waitForTimeout(300);
-  assert.equal(await pill.count(), 0, 'stall: pill must hide once the rescue preload lands the original');
-  console.log('ok stall: stalled fetch rescued by the parallel img preload, thumbnail stayed on screen');
+  assert.equal(await pill.count(), 0, 'stall: pill must hide once the retry lands the original');
+  console.log('ok stall: stalled fetch resumed via the shared downloader, thumbnail stayed on screen');
   await page.close();
 }
 
@@ -356,7 +412,7 @@ async function runEviction(browser) {
   const page = await browser.newPage();
   await openAndSample(page, snapshot(), 'with-thumb.png', null, async page => {
     await page.evaluate(async ([original, thumbnail]) => {
-      const { resolveCachedImage } = window.load('./imageCache', '/client/src/App.tsx');
+      const { lookup } = window.load('./imageCache', '/client/src/App.tsx');
       const blob = bytes => new Blob([new Uint8Array(bytes)], { type: 'image/png' });
       const orig = blob(original), other = blob(thumbnail);
       const cache = await caches.open('console-image-cache-v1');
@@ -366,10 +422,10 @@ async function runEviction(browser) {
         const first = request.url.endsWith('/orig-a');
         if (first) {
           window.pressure = Promise.all(Array.from({ length: 161 }, (_, i) =>
-            resolveCachedImage('pressure-' + i, '/thumb-a.png')));
+            lookup({ key: 'pressure-' + i, url: '/thumb-a.png', image: true })));
         }
         await gate;
-        return { blob: async () => first ? orig : other };
+        return new Response(first ? orig : other);
       };
       window.errors = [];
       document.addEventListener('error', e => {
@@ -407,10 +463,98 @@ async function runEviction(browser) {
   await page.close();
 }
 
+// Gate the media body at 42% while allowing a distinct MP4 index range.
+// Exercise real audio/video tracks and the browser decoder, including a
+// rebuffer without a source reset. These cases require FFmpeg with x264/VP9.
+async function runVideo(browser, format) {
+  const webm = format === 'webm';
+  const ext = webm ? 'webm' : 'mp4';
+  const fs = require('node:fs');
+  const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'muse-stream-'));
+  const path = dir + '/movie.' + ext;
+  let bytes;
+  try {
+    require('node:child_process').execFileSync('ffmpeg', [
+      '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=192x108:rate=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '6', '-c:v', webm ? 'libvpx-vp9' : 'libx264',
+      '-g', '24', ...(webm ? ['-an'] : ['-c:a', 'aac']), ...(format === 'faststart' ? ['-movflags', '+faststart'] : []),
+      path,
+    ]);
+    bytes = fs.readFileSync(path);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  const page = await browser.newPage();
+  const state = snapshot();
+  const media = state.messages.at(-1).media;
+  Object.assign(media, {kind: 'video', mime: 'video/' + ext, name: 'movie.' + ext,
+    url: fixture + '/movie.' + ext, blobKey: 'movie', sizeBytes: bytes.length });
+  const cut = Math.floor(bytes.length * 0.42);
+  await page.addInitScript(({ base64, cut, ext }) => {
+    const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+    const fetch = window.fetch;
+    window.ranges = [];
+    const gate = new Promise(resolve => window.release = resolve);
+    window.fetch = async (url, init) => {
+      if (!String(url).endsWith('/movie.' + ext)) return fetch(url, init);
+      const range = new Headers(init.headers).get('Range');
+      window.ranges.push(range);
+      const [, start, end] = /^bytes=(\d+)-(\d*)$/.exec(range || 'bytes=0-');
+      const from = +start, to = end ? +end + 1 : bytes.length;
+      const headers = { 'Content-Type': 'video/' + ext, 'Content-Length': String(to - from) };
+      if (range) headers['Content-Range'] = 'bytes ' + from + '-' + (to-1) + '/' + bytes.length;
+      let cancelled = false;
+      const stream = new ReadableStream({
+        cancel() { cancelled = true; },
+        async start(controller) {
+          if (from < cut) controller.enqueue(bytes.slice(from, cut));
+          if (from <= cut) await gate;
+          if (!cancelled && !init.signal.aborted) {
+            controller.enqueue(bytes.slice(Math.max(from, cut), to));
+            controller.close();
+          }
+        },
+      });
+      return new Response(stream, {status: range ? 206 : 200, headers});
+    };
+  }, {base64: bytes.toString('base64'), cut, ext});
+  await openAndSample(page, state, media.name, null, null, true);
+  const video = page.locator('[data-viewer-current] video');
+  await video.evaluate(v => { v.muted = true; void v.play(); });
+  await page.waitForFunction(() => document.querySelector('[data-viewer-current] video')?.currentTime > 0.1, null, {timeout: 5000});
+  const src = await video.evaluate(v => v.src);
+  assert.equal(await video.evaluate(v => getComputedStyle(v).opacity), '1');
+  assert.deepEqual(await page.evaluate(() => window.ranges), format !== 'tail' ? [null] :
+    [null, 'bytes=' + (bytes.indexOf('moov')-4) + '-', 'bytes=' + cut + '-' + (bytes.indexOf('moov')-5)]);
+  if (format === 'tail') {
+    const progress = page.locator(progressSelector);
+    await progress.waitFor({ timeout: 5000 });
+    const loaded = cut + bytes.length - (bytes.indexOf('moov') - 4);
+    await assertProgress(page, Math.floor(100 * loaded / bytes.length));
+    assert.equal(await video.evaluate(v => getComputedStyle(v).opacity), '1');
+    assert.ok(await video.evaluate(v => v.currentTime) > 1);
+  }
+  await page.evaluate(() => window.release());
+  await page.waitForFunction(() => {
+    const v = document.querySelector('[data-viewer-current] video');
+    return v && v.buffered.length && v.buffered.end(0) > 5.8 && v.currentTime > 3;
+  }, null, { timeout: 5000 });
+  assert.equal(await video.evaluate(v => v.src), src);
+  assert.equal(await page.locator(progressSelector).count(), 0);
+  await page.close();
+  console.log('ok streaming before EOF and uninterrupted source: ' + format);
+}
+
 (async () => {
   const browser = await chromium.launch(
     { executablePath: process.env.PW_EXE, args: ['--no-sandbox'] },
   );
+  await runVideo(browser, 'webm');
+  await runVideo(browser, 'tail');
+  await runVideo(browser, 'faststart');
+  if (process.env.ONLY_VIDEO) return browser.close();
+  await runRetry(browser);
+  await runRetry(browser, true);
   await runEviction(browser);
   await runPoisonedBytes(browser);
   await run(browser, 'desktop', { viewport: { width: 1440, height: 900 } }, 'with-thumb.png', 'thumb');

@@ -6551,7 +6551,7 @@ function validateMemberImage(kind, bytes, mimeType) {
 }
 
 // src/version.ts
-var APP_VERSION = "0.2.1215-19";
+var APP_VERSION = "0.2.1215-22";
 var APP_REPO = "Lnta-Li/musekong-zhi-tai";
 var APP_VERSION_FILE = "server/src/version.ts";
 var VERSION_RE = /^(\d+)\.(\d+)\.(\d{3,4})-(\d+)$/;
@@ -6669,7 +6669,8 @@ var mediaOut = object({
   url: string2(),
   blobKey: string2().optional(),
   thumbUrl: string2().optional(),
-  thumbBlobKey: string2().optional()
+  thumbBlobKey: string2().optional(),
+  sizeBytes: number2().nullable().optional()
 });
 var mentionsOut = object({
   all: boolean2(),
@@ -7294,6 +7295,21 @@ async function resolveBlobUrls(ctx, keys) {
   return urls;
 }
 var messageBlobKeys = (rows) => rows.flatMap((row) => row.mediaKind ? [row.mediaBlobKey, row.mediaThumbBlobKey] : []);
+async function resolveBlobSizes(ctx, keys) {
+  const unique = [...new Set(keys.filter((key) => Boolean(key)))];
+  const sizes = new Map;
+  const concurrency = 8;
+  for (let offset = 0;offset < unique.length; offset += concurrency) {
+    await Promise.all(unique.slice(offset, offset + concurrency).map(async (key) => {
+      try {
+        const head = await ctx.blobs.head(key);
+        if (head && typeof head.sizeBytes === "number")
+          sizes.set(key, head.sizeBytes);
+      } catch {}
+    }));
+  }
+  return sizes;
+}
 async function composeMessages(ctx, db, messageRows, memberRows, taskRows, blobUrls) {
   const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
   const displayNameOf = (senderId, assistantNo) => {
@@ -7329,6 +7345,7 @@ async function composeMessages(ctx, db, messageRows, memberRows, taskRows, blobU
   };
   const orderedRows = streamRows.slice().sort((a, b) => displayTimeOf(a) - displayTimeOf(b) || a.id - b.id);
   const urls = blobUrls ?? await resolveBlobUrls(ctx, messageBlobKeys(orderedRows));
+  const sizes = await resolveBlobSizes(ctx, orderedRows.map((r) => r.mediaBlobKey));
   const messages2 = [];
   for (const r of orderedRows) {
     const media = r.mediaBlobKey && r.mediaKind ? {
@@ -7337,6 +7354,7 @@ async function composeMessages(ctx, db, messageRows, memberRows, taskRows, blobU
       mime: r.mediaMime,
       url: urls.get(r.mediaBlobKey) ?? "",
       blobKey: r.mediaBlobKey,
+      sizeBytes: sizes.get(r.mediaBlobKey) ?? null,
       ...r.mediaThumbBlobKey ? { thumbUrl: urls.get(r.mediaThumbBlobKey) ?? "", thumbBlobKey: r.mediaThumbBlobKey } : {}
     } : null;
     let replyTo = null;

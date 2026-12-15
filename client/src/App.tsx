@@ -51,6 +51,7 @@ Copy,
 Eye,
 FileText,
 Globe,
+Image as ImageIcon,
 ImagePlus,
 Info,
 KeyRound,
@@ -82,19 +83,14 @@ import { TimelineViewport, snapTimelineToBottom, trackTimelineHeight } from "./t
 import { clipboardFiles } from "./clipboardFiles";
 import { prepareMemberImage } from "./memberImage";
 import {
-  abortCachedImageFetch,
-  acquireImage,
-  boostCachedImagePriority,
-  clearImageFailure,
-  discardCachedImage,
-  fetchFileResumable,
-  getImageLoadProgress,
+  useMedia,
+  videoPoster,
+  rememberVideoFrame,
   prefetchOriginalImage,
-  resolveCachedImage,
   setOriginalPrefetchEnabled,
   useCachedImageSrc,
-  useImageLoadProgress,
 } from "./imageCache";
+import { canStream, useVideoStream } from "./videoStream";
 import { makeChatThumbnail } from "./chatThumbnail";
 import { prepareImageForSend } from "./sendImage";
 import { APP_VERSION } from "../../server/src/version";
@@ -832,59 +828,14 @@ function useLongPress(
   return { handlers, consumeLongPressClick };
 }
 
-// Original-image URL helper. Task 163 (CEO 2026-12-13) removed
-// every in-app download entry — the chat menu's 「下载原图」 and
-// the viewer's download button — along with the share/prefetch
-// machinery behind them; saving now happens only through the
-// preview image's browser-native menu (task 160续2), and the
-// preview <img> points at the original's own (relative) URL, which
-// the browser resolves in-document for both display and save.
-// What remains: absoluteOriginalUrl absolutizes the relative
-// "./blobs/<key>" path ctx.blobs.getUrl signs against
-// document.baseURI — now used only as downloadMediaFile's
-// fallback (below), where an anchor the shell opens outside this
-// document needs an absolute href (a relative one lands on
-// about:blank, task 160续).
-function absoluteOriginalUrl(url: string): string {
-  try {
-    const abs = new URL(url, document.baseURI);
-    return abs.protocol === "http:" || abs.protocol === "https:"
-      ? abs.href
-      : url;
-  } catch {
-    return url;
-  }
-}
-
-// Document download (CEO, 2026-12-15): the doc preview's header
-// button downloads the file instead of opening it in the shell
-// (the old 「打开文件」 anchor handed a signed URL to the shell's
-// browser, which some devices simply swallowed). The bytes are
-// fetched in-document and saved through a blob object URL with a
-// download attribute — that path completes on desktop and mobile
-// shells alike. Only when the fetch itself fails does it fall
-// back to a plain download anchor on the absolute URL.
-async function downloadMediaFile(url: string, name: string): Promise<void> {
-  const trigger = (href: string, revoke: boolean) => {
-    const a = document.createElement("a");
-    a.href = href;
-    a.download = name || "file";
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    if (revoke) window.setTimeout(() => URL.revokeObjectURL(href), 4000);
-  };
-  try {
-    // Weak-network pass (2026-12-15): downloads go through the
-    // resumable engine — a dropped connection resumes from the
-    // bytes already pulled instead of restarting the file, and
-    // transient failures retry with backoff before giving up.
-    const blob = await fetchFileResumable(url);
-    trigger(URL.createObjectURL(blob), true);
-  } catch {
-    trigger(absoluteOriginalUrl(url), false);
-  }
+function saveFile(blob: Blob, name: string) {
+  const anchor = document.createElement("a");
+  anchor.href = URL.createObjectURL(blob);
+  anchor.download = name || "file";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(anchor.href), 4000);
 }
 
 /* --------------------------------- avatar --------------------------------- */
@@ -3212,74 +3163,63 @@ function mediaBox(
   return { width, ratio: clamped, cropped: natural != null && Math.abs(ratio - clamped) > 0.01 };
 }
 
-// Native loading="lazy" covers plain URLs. The stable-key byte cache
-// fetches explicitly, so delay entering that path until the thumbnail
-// approaches the scroller. The full viewer can still load immediately.
+function mediaSource(media: Media) {
+  return { key: media.blobKey || media.url || "", url: media.url || "",
+    size: media.sizeBytes, mime: media.mime, image: media.kind === "image" };
+}
+
+function EmptyImage({ failed }: { failed?: boolean } = {}) {
+  return (
+    <span aria-hidden="true" data-image-placeholder=""
+      className="pointer-events-none absolute inset-0 flex items-center justify-center"
+      style={{ background: "rgba(128,128,128,0.2)", color: "var(--dim)" }}>
+      <ImageIcon size={28} />
+      {failed && <span className="absolute bottom-2 text-xs">点按查看原图</span>}
+    </span>
+  );
+}
+
+// Vertical chat clipping and horizontal gallery clipping are independent.
+// An expanded chat root alone cannot see through a nested overflow strip.
 function useTimelineImage(media: Media) {
   const ref = useRef<HTMLButtonElement>(null);
-  const [nearViewport, setNearViewport] = useState(false);
-  // Weak-network priority (CEO, 2026-12-15): a second observer
-  // with NO margin tracks what is actually on screen right now.
-  // Near-viewport thumbnails (600px ring) fetch at "background"
-  // tier; the moment one enters the viewport it is boosted to
-  // "visible" tier — ahead of the near ring, concurrency-capped,
-  // still behind the viewer's foreground/neighbour originals.
-  // Scrolling away demotes nothing (a started fetch finishes; the
-  // scheduler's caps keep the visible set first in practice).
-  const [inViewport, setInViewport] = useState(false);
-  // Task 162: the bubble renders the stored compressed WebP
-  // thumbnail, never the original bytes; media.url/blobKey (the
-  // original) are only for the preview / copy paths. Thumbnails are
-  // made once at send time and stored beside the original — opening
-  // the chat only reads them, with no scan/backfill (CEO 2026-12-13,
-  // performance). An image stored without one renders its original.
-  const hasThumb = !!media.thumbBlobKey && !!media.thumbUrl;
-  const bubbleKey = hasThumb ? media.thumbBlobKey : media.blobKey;
-  const bubbleUrl = hasThumb ? media.thumbUrl : media.url;
-  useEffect(() => {
-    if (!media.blobKey || !media.url || nearViewport) return;
-    const element = ref.current;
-    if (!element || typeof IntersectionObserver === "undefined") {
-      setNearViewport(true);
+  const [tier, setTier] = useState<"visible" | "background" | null>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setTier("visible");
       return;
     }
-    const observer = new IntersectionObserver((entries) => {
-      if (entries.some(entry => entry.isIntersecting)) {
-        observer.disconnect();
-        setNearViewport(true);
-      }
-    }, { root: element.closest(".chat-scrollbar"), rootMargin: "600px 0px" });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [media.blobKey, media.url, nearViewport]);
-  useEffect(() => {
-    if (!media.blobKey || !media.url) return;
-    const element = ref.current;
-    if (!element || typeof IntersectionObserver === "undefined") {
-      setInViewport(true);
-      return;
+    const strip = el.closest("[data-image-strip]");
+    const chat = el.closest(".chat-scrollbar");
+    let visible = false, vertical = false, horizontal = !strip;
+    const update = () => setTier(visible ? "visible" : vertical && horizontal ? "background" : null);
+    function observe(target: Element, root: Element | null, rootMargin: string, set: (value: boolean) => void) {
+      const observer = new IntersectionObserver(entries => {
+        for (const entry of entries) set(entry.isIntersecting);
+        update();
+      }, { root, rootMargin });
+      observer.observe(target);
+      return observer;
     }
-    const observer = new IntersectionObserver((entries) => {
-      for (const entry of entries) setInViewport(entry.isIntersecting);
-    }, { root: element.closest(".chat-scrollbar"), rootMargin: "0px" });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [media.blobKey, media.url]);
-  const cachedSrc = useCachedImageSrc(
-    bubbleKey,
-    !bubbleKey || nearViewport ? bubbleUrl : null,
-    inViewport ? "visible" : "background",
-  );
-  // 预加载原图 (CEO, 2026-12-15): with the setting on, an image
-  // whose thumbnail is on screen warms its original bytes on idle
-  // time at prefetch priority (imageCache decides — the module
-  // flag mirrors the saved setting, default off, and the fetch
-  // never competes with visible thumbnails or the viewer).
+    const observers = [
+      observe(el, chat, "0px", value => visible = value),
+      observe(strip || el, chat, "600px", value => vertical = value),
+    ];
+    if (strip) observers.push(observe(el, strip, "360px", value => horizontal = value));
+    return () => observers.forEach(observer => observer.disconnect());
+  }, []);
+  const source = media.thumbUrl
+    ? { key: media.thumbBlobKey || media.thumbUrl, url: media.thumbUrl, image: true }
+    : media.kind === "video" ? videoPoster(viewerMediaKey(media)) : mediaSource(media);
+  const image = useMedia(source, tier && media.kind === "video" && !media.thumbUrl ? "cached" : tier);
+  const cachedOriginal = useMedia(mediaSource(media),
+    tier && media.kind === "image" && media.thumbUrl && !image.src ? "cached" : null);
   useEffect(() => {
-    if (!nearViewport || media.kind !== "image") return;
-    prefetchOriginalImage(media.blobKey, media.url);
-  }, [nearViewport, media.kind, media.blobKey, media.url]);
-  return { ref, src: cachedSrc };
+    if (tier === "visible" && media.thumbUrl && media.kind === "image")
+      return prefetchOriginalImage(mediaSource(media));
+  }, [tier, media]);
+  return { ref, src: image.src || cachedOriginal.src, tier, failed: image.failed };
 }
 
 function ImageMedia({
@@ -3297,9 +3237,10 @@ function ImageMedia({
   const [natural, setNatural] = useState<NaturalSize | null>(() =>
     sizeKey ? (naturalSizeCache.get(sizeKey) ?? null) : null,
   );
-  const { ref, src } = useTimelineImage(media);
+  const { ref, src, failed } = useTimelineImage(media);
   const box = mediaBox(natural, 4 / 3);
-  const [imgLoaded, setImgLoaded] = useState(false);
+  const [loadedSrc, setLoadedSrc] = useState<string>();
+  const imgLoaded = !!src && loadedSrc === src;
   return (
     <button
       ref={ref}
@@ -3310,16 +3251,14 @@ function ImageMedia({
       style={{
         border: "1px solid var(--border)",
         lineHeight: 0,
-        // Task 189 (CEO): an image that has not loaded yet is a
-        // plain grey block — never the browser's broken-image
-        // icon with the filename beside it.
-        background: "#d3d3d8",
+        background: "transparent",
         width: box.width,
         maxWidth: "100%",
       }}
       onClick={(e) => onOpen(media, captureExpandOrigin(e.currentTarget))}
     >
       <span className="relative block w-full" style={{ aspectRatio: String(box.ratio) }}>
+        {!imgLoaded && <EmptyImage failed={failed} />}
         <img
           src={src ?? undefined}
           alt=""
@@ -3328,7 +3267,7 @@ function ImageMedia({
           className="absolute inset-0 h-full w-full object-cover"
           style={{ opacity: imgLoaded ? 1 : 0, transition: "opacity 180ms ease" }}
           onLoad={(e) => {
-            setImgLoaded(true);
+            setLoadedSrc(e.currentTarget.src);
             const size = {
               w: e.currentTarget.naturalWidth,
               h: e.currentTarget.naturalHeight,
@@ -3350,6 +3289,36 @@ function ImageMedia({
   );
 }
 
+// A visible legacy bubble can borrow the beginning of the shared transfer.
+// Stop after the first decoded frame or a bounded preview budget. The viewer
+// promotes/replays those bytes instead of racing a native metadata request.
+function VideoPosterFrame({ media }: { media: Media }) {
+  const key = viewerMediaKey(media);
+  const stream = useVideoStream(key);
+  const [stop, setStop] = useState(false);
+  const original = useMedia(mediaSource(media), stop ? null : canStream ? "visible" : "cached", stream.consume);
+  const src = stream.src || original.src;
+  const [shown, setShown] = useState<string>();
+  useEffect(() => {
+    if ((original.progress?.loaded ?? 0) >= 2 * 1024 ** 2) setStop(true);
+  }, [original.progress]);
+  return <>
+    {(!src || src !== shown) && <EmptyImage />}
+    {src && <video src={src} preload="auto" playsInline muted disableRemotePlayback
+      className="absolute inset-0 h-full w-full object-cover"
+      style={{ opacity: src === shown ? 1 : 0 }}
+      onLoadedData={e => {
+        const video = e.currentTarget;
+        rememberNaturalSize(key, { w: video.videoWidth, h: video.videoHeight });
+        rememberVideoFrame(key, video);
+        setShown(src);
+        setStop(true);
+      }}
+      onError={() => { setStop(true); setShown(undefined); }}
+    />}
+  </>;
+}
+
 function VideoMedia({
   media,
   onOpen,
@@ -3357,65 +3326,23 @@ function VideoMedia({
   media: Media;
   onOpen: (media: Media, origin?: ExpandOrigin | null) => void;
 }) {
-  const [natural, setNatural] = useState<NaturalSize | null>(() =>
-    media.url ? (naturalSizeCache.get(media.url) ?? null) : null,
-  );
+  const natural = naturalSizeCache.get(viewerMediaKey(media)) ?? null;
   const box = mediaBox(natural, 16 / 9);
-  // Weak-network gate (CEO, 2026-12-15): a video bubble used to
-  // fetch its metadata the moment it mounted — every video in a
-  // long history competed with the visible thumbnails on a lossy
-  // link. The source now attaches only when the bubble approaches
-  // the viewport (same 600px ring as image thumbnails); off-screen
-  // videos hold their black box and fetch nothing.
-  const videoWrapRef = useRef<HTMLDivElement>(null);
-  const [videoNear, setVideoNear] = useState(false);
-  useEffect(() => {
-    if (videoNear) return;
-    const element = videoWrapRef.current;
-    if (!element || typeof IntersectionObserver === "undefined") {
-      setVideoNear(true);
-      return;
-    }
-    const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) {
-        observer.disconnect();
-        setVideoNear(true);
-      }
-    }, { root: element.closest(".chat-scrollbar"), rootMargin: "600px 0px" });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [videoNear]);
+  const { ref, src, tier } = useTimelineImage(media);
   return (
     <div
-      ref={videoWrapRef}
       data-media-thumb={media.blobKey ?? media.url ?? media.name}
       className="relative overflow-hidden rounded-2xl"
-      style={{
-        border: "1px solid var(--border)",
-        lineHeight: 0,
-        background: "#000",
-        width: box.width,
-        maxWidth: "100%",
-      }}
+      style={{ border: "1px solid var(--border)", lineHeight: 0, width: box.width, maxWidth: "100%" }}
     >
       <div className="relative w-full" style={{ aspectRatio: String(box.ratio) }}>
-        <video
-          src={videoNear ? media.url : undefined}
-          preload="metadata"
-          playsInline
-          className="absolute inset-0 h-full w-full object-cover"
-          onLoadedMetadata={(e) => {
-            const size = {
-              w: e.currentTarget.videoWidth,
-              h: e.currentTarget.videoHeight,
-            };
-            if (media.url) rememberNaturalSize(media.url, size);
-            setNatural(size);
-          }}
-        />
+        {src ? <img src={src} alt="" className="absolute inset-0 h-full w-full object-cover" />
+          : tier === "visible" && media.url && !media.thumbUrl
+            ? <VideoPosterFrame key={viewerMediaKey(media)} media={media} /> : <EmptyImage />}
       </div>
       <button
         type="button"
+        ref={ref}
         aria-label={`播放视频 ${media.name}`}
         className="absolute inset-0 flex items-center justify-center"
         onClick={(e) =>
@@ -3485,10 +3412,10 @@ const MediaCard = memo(function MediaCard({
         <p className="mb-1.5 flex items-center gap-1.5 truncate text-xs font-medium" style={{ color: "var(--dim-2)" }}>
           <FileText size={13} /> {media.name}
         </p>
-        {/* preload="none" (weak-network pass, 2026-12-15): a long
-            history's audio bubbles must not each pull metadata on
-            mount; the file loads when the user presses play. */}
-        <audio src={media.url} controls preload="none" className="w-full" style={{ height: 36 }} />
+        <button type="button" className="flex items-center gap-2 text-sm"
+          onClick={e => onOpen(media, captureExpandOrigin(e.currentTarget.parentElement))}>
+          <Play size={16} /> 播放音频
+        </button>
       </div>
     ) : (
       <MediaPlaceholder media={media} isCeo={isCeo} />
@@ -4657,6 +4584,9 @@ const MessageRow = memo(function MessageRow({
       ) &&
       previous.message.media.kind === next.message.media?.kind &&
       previous.message.media.name === next.message.media?.name &&
+      previous.message.media.sizeBytes === next.message.media?.sizeBytes &&
+      previous.message.media.url === next.message.media?.url &&
+      previous.message.media.thumbUrl === next.message.media?.thumbUrl &&
       previous.message.media.thumbBlobKey === next.message.media?.thumbBlobKey
     ) {
       previousProps.message = nextProps.message;
@@ -4796,7 +4726,7 @@ function HStrip({
         })`
       : undefined;
   return (
-    <div
+    <div data-image-strip=""
       ref={(el) => {
         ownRef.current = el;
         if (elementRef) elementRef.current = el;
@@ -4869,8 +4799,9 @@ const ImageGridCell = memo(function ImageGridCell({
   ) => void;
 }) {
   const media = message.media!;
-  const { ref, src } = useTimelineImage(media);
-  const [imgLoaded, setImgLoaded] = useState(false);
+  const { ref, src, failed } = useTimelineImage(media);
+  const [loadedSrc, setLoadedSrc] = useState<string>();
+  const imgLoaded = !!src && loadedSrc === src;
   const touchPressRef = useRef(false);
   const cellLongPress = useLongPress(
     (x, y, el) => {
@@ -4912,10 +4843,7 @@ const ImageGridCell = memo(function ImageGridCell({
         style={{
           border: "1px solid var(--border)",
           borderRadius: 10,
-          // Task 189: not-yet-loaded = plain grey, no placeholder
-          // icon, no filename (the img below also stays invisible
-          // until its bytes land, alt empty).
-          background: "#d3d3d8",
+          background: "transparent",
           lineHeight: 0,
           padding: 0,
         }}
@@ -4923,6 +4851,7 @@ const ImageGridCell = memo(function ImageGridCell({
           if (media.url) onOpenMedia(media, captureExpandOrigin(e.currentTarget), gallery);
         }}
       >
+        {media.url && !imgLoaded && <EmptyImage failed={failed} />}
         {media.url ? (
           <img
             src={src ?? undefined}
@@ -4932,7 +4861,7 @@ const ImageGridCell = memo(function ImageGridCell({
             className="absolute inset-0 h-full w-full object-cover"
             style={{ opacity: imgLoaded ? 1 : 0, transition: "opacity 180ms ease" }}
             onLoad={(e) => {
-              setImgLoaded(true);
+              setLoadedSrc(e.currentTarget.src);
               // Task 189: remember the thumbnail's size so the
               // carousel slide can pin its box to the right aspect
               // before the original lands (no size jump on swap).
@@ -4946,7 +4875,7 @@ const ImageGridCell = memo(function ImageGridCell({
             }}
           />
         ) : (
-          <span aria-hidden className="block h-full w-full" style={{ background: "#d3d3d8" }} />
+          <EmptyImage />
         )}
       </button>
     </div>
@@ -5140,9 +5069,7 @@ const ImageGridRow = memo(function ImageGridRow({
 //     playable, only the current one plays); documents open an
 //     independent in-app preview (PDF/text in a frame), other file
 //     types show an icon card with no open affordance.
-//  7. A not-yet-loaded image is a plain grey block everywhere —
-//     no broken-image icon, no filename (alt is empty, the <img>
-//     stays invisible until its bytes land).
+//  7. Keep the thumbnail painted through decode. Only empty frames show an icon.
 // Kept from before: thumbnail-first display with the original
 // swapped in once it lands (task 162; since 2026-12-15 both images
 // resolve through the stable-key byte cache — see ViewerSlide), the 「原图加载中」 pill
@@ -5159,15 +5086,6 @@ const VIEWER_GLASS: React.CSSProperties = {
   border: "1px solid rgba(255,255,255,0.18)",
   boxShadow: "0 4px 18px rgba(0,0,0,0.28)",
 };
-const VIEWER_GREY = "#d3d3d8";
-// Rescue window for a DEAD byte read (weak-network pass,
-// 2026-12-15): if the resumable engine has delivered zero bytes
-// after this long, the connection is treated as hung and the
-// browser image loader rescues the slide in parallel. When bytes
-// are merely slow, no rescue starts — a second full download
-// would compete with the first on the same weak link.
-const VIEWER_ORIGINAL_STALL_MS = 10_000;
-
 function viewerMediaKey(m: Media): string {
   return m.blobKey ?? m.url ?? m.name;
 }
@@ -5238,31 +5156,16 @@ function isTextDoc(m: Media): boolean {
 // outright; then strict UTF-8 (fatal — any invalid sequence
 // throws); then GB18030 for files genuinely written in a legacy
 // Chinese encoding.
-function TextDocView({ url, name }: { url: string; name: string }) {
+function TextDocView({ blob, name }: { blob: Blob; name: string }) {
   const [state, setState] = useState<
     | { phase: "loading" }
     | { phase: "ready"; text: string }
     | { phase: "error" }
   >({ phase: "loading" });
-  // Real download progress on weak links (CEO, 2026-12-15): the
-  // bytes come through the resumable engine (Range resume +
-  // stall detection + backoff retries), and the loading state
-  // shows the actual percent once the total is known.
-  const [loadProgress, setLoadProgress] = useState<{ loaded: number; total: number | null }>({
-    loaded: 0,
-    total: null,
-  });
   useEffect(() => {
     let cancelled = false;
-    setState({ phase: "loading" });
-    setLoadProgress({ loaded: 0, total: null });
     (async () => {
       try {
-        const blob = await fetchFileResumable(url, {
-          onProgress: (loaded, total) => {
-            if (!cancelled) setLoadProgress({ loaded, total });
-          },
-        });
         const buf = await blob.arrayBuffer();
         if (cancelled) return;
         const bytes = new Uint8Array(buf);
@@ -5289,34 +5192,8 @@ function TextDocView({ url, name }: { url: string; name: string }) {
     return () => {
       cancelled = true;
     };
-  }, [url]);
-  if (state.phase === "loading") {
-    const pct =
-      loadProgress.total && loadProgress.total > 0
-        ? Math.min(99, Math.floor((loadProgress.loaded / loadProgress.total) * 100))
-        : null;
-    return (
-      <div
-        className="flex min-h-0 w-full flex-1 flex-col items-center justify-center gap-2 text-sm"
-        style={{ color: "var(--dim)" }}
-        aria-busy="true"
-      >
-        <span>{pct != null ? `正在加载 ${pct}%` : "正在加载…"}</span>
-        {pct != null && (
-          <span
-            aria-hidden="true"
-            className="block h-1 w-40 overflow-hidden rounded-full"
-            style={{ background: "var(--border)" }}
-          >
-            <span
-              className="block h-full rounded-full"
-              style={{ width: `${pct}%`, background: "var(--accent)", transition: "width 200ms ease" }}
-            />
-          </span>
-        )}
-      </div>
-    );
-  }
+  }, [blob]);
+  if (state.phase === "loading") return <span>正在解析文档…</span>;
   if (state.phase === "error") {
     return (
       <div className="flex min-h-0 w-full flex-1 items-center justify-center px-6 text-center text-sm" style={{ color: "var(--dim)" }}>
@@ -5355,179 +5232,96 @@ function TextDocView({ url, name }: { url: string; name: string }) {
   );
 }
 
+function ViewerTransferProgress({ label, loaded, total }: {
+  label: string;
+  loaded: number;
+  total?: number | null;
+}) {
+  const percent = total && total > 0 ? Math.min(100, Math.floor(100 * loaded / total)) : null;
+  return (
+    <>
+      <span className="tabular-nums">{label} {percent == null ? `${loaded} B` : `${percent}%`}</span>
+      {percent != null && (
+        <span
+          role="progressbar"
+          aria-label={label}
+          aria-valuenow={percent}
+          className="block h-1 overflow-hidden rounded-full"
+          style={{ width: "min(6rem, 25vw)", background: "rgba(255,255,255,0.28)" }}
+        >
+          <span
+            className="block h-full rounded-full"
+            style={{ width: `${percent}%`, background: "currentColor" }}
+          />
+        </span>
+      )}
+    </>
+  );
+}
+
 const ViewerSlide = memo(function ViewerSlide({
   media,
   active,
   near,
-  neighboursReady,
   zoom,
   zoomAnim,
   registerEl,
-  onOriginalState,
-  onMediaReady,
 }: {
   media: Media;
   active: boolean;
   // Current ±1: only these preload their original bytes; farther
   // slides show the thumbnail (or grey) until they approach.
   near: boolean;
-  // Neighbour media (video/audio) may only mount their source once
-  // the CURRENT item is ready — the current original loads first,
-  // the left/right originals immediately after, never in parallel
-  // competition (CEO, 2026-12-15). Image neighbours need no such
-  // gate: the imageCache scheduler orders them itself (current =
-  // foreground tier, ±1 = neighbour tier right behind it).
-  neighboursReady: boolean;
   zoom: ViewerZoom | null;
   zoomAnim: boolean;
   registerEl: (key: string, el: HTMLElement | null) => void;
-  onOriginalState: (key: string, loading: boolean, failed: boolean) => void;
-  onMediaReady: (key: string) => void;
 }) {
   const key = viewerMediaKey(media);
-  const thumbSrc =
-    media.kind === "image" && media.thumbUrl ? media.thumbUrl : null;
-  const thumb = useCachedImageSrc(media.thumbBlobKey, thumbSrc);
-  const [original, setOriginal] = useState<string | null>(null);
-  const [originalFailed, setOriginalFailed] = useState(false);
-  const [originalLoaded, setOriginalLoaded] = useState(false);
-  const [imgLoaded, setImgLoaded] = useState(false);
+  const poster = useMedia(videoPoster(key), near && media.kind === "video" && !media.thumbUrl ? "cached" : null);
+  const thumb = useCachedImageSrc(media.thumbBlobKey, media.thumbUrl, active ? "foreground" : near ? "neighbour" : null) || poster.src;
+  const [download, setDownload] = useState(false);
+  const needed = media.kind !== "file" || isPreviewableDoc(media) || download;
+  const video = active && media.kind === "video";
+  const stream = useVideoStream(video ? key : null);
+  const original = useMedia(mediaSource(media), !needed ? null : active ? "foreground" : near ? "neighbour" : null, stream.consume);
+  const src = stream.src || original.src;
+  const [waiting, setWaiting] = useState(false);
+  const [shown, setShown] = useState<string>();
+  const playbackTime = useRef(0);
+  useLayoutEffect(() => {
+    if (media.kind !== "video") return;
+    if (!active) playbackTime.current = 0;
+    setShown(undefined);
+    setWaiting(false);
+  }, [active, media.kind, src]);
   const [, setNaturalTick] = useState(0);
-  const latestUrl = useRef(media.url);
-  useLayoutEffect(() => { latestUrl.current = media.url; }, [media.url]);
-
-  // Once requested, retain this slide's original through navigation.
-  // Polling can refresh a signature without changing the image identity.
-  const [requested, setRequested] = useState(near);
-  useEffect(() => { if (near) setRequested(true); }, [near]);
-  // Becoming the current slide upgrades this original's in-flight
-  // fetch to foreground in place (it may have started at neighbour
-  // tier while it was still a ±1 slide).
+  const ready = !!src && (media.kind === "file" || shown === src);
+  const progress = original.progress;
+  const total = progress?.total ?? media.sizeBytes;
+  const loaded = progress?.loaded ?? 0;
+  const label = progress?.status === "offline" ? "网络已断开，等待重连"
+    : progress?.status === "retrying" ? `等待第 ${progress.attempt} 次尝试`
+    : progress?.status === "queued" ? "等待下载"
+    : video && !original.blob ? "视频缓冲中…"
+    : original.src || progress?.status === "checking" ? "正在解析"
+    : media.kind === "image" ? "原图加载中…" : "文件加载中…";
   useEffect(() => {
-    if (active && media.blobKey) {
-      boostCachedImagePriority(media.blobKey, "foreground");
+    if (download && original.blob) {
+      saveFile(original.blob, media.name);
+      setDownload(false);
     }
-  }, [active, media.blobKey]);
-  const originalKey = media.kind === "image" && media.url
-    ? media.blobKey ?? media.url
-    : null;
-  // Manual retry counter (weak-network pass, 2026-12-15): bumping
-  // it re-runs the load effect after a total failure; the effect
-  // clears the failure record first, and the engine RESUMES from
-  // whatever partial bytes survived — a retry never restarts a
-  // multi-MB original from zero.
-  const [retryNonce, setRetryNonce] = useState(0);
-  useEffect(() => {
-    const url = latestUrl.current;
-    if (!requested || !originalKey || !url) return;
-    const blobKey = media.blobKey;
-    let cancelled = false;
-    let timer: number | undefined;
-    let held: ReturnType<typeof acquireImage> | undefined;
-    const probe = new Image();
-    const preload = (src: string) => new Promise<boolean>((resolve) => {
-      probe.onload = () => resolve(true);
-      probe.onerror = () => resolve(false);
-      probe.src = src;
-    });
-
-    void (async () => {
-      if (blobKey) {
-        if (retryNonce > 0) clearImageFailure(blobKey);
-        // Priority (CEO, 2026-12-15): the current slide's
-        // original is "foreground" — it pauses every other image
-        // fetch in the app until it lands; ±1 neighbours are
-        // "neighbour" — they start the moment the foreground
-        // drains, still ahead of all background traffic. See
-        // imageCache's priority scheduler. The engine itself is
-        // resumable (Range resume + stall abort + backoff), so
-        // this promise is the primary path, not a race to beat.
-        const enginePromise = resolveCachedImage(
-          blobKey,
-          url,
-          active ? "foreground" : "neighbour",
-        );
-        let bytes: Blob | null = null;
-        const stallMark = await Promise.race([
-          enginePromise.then((b) => {
-            bytes = b;
-            return "settled" as const;
-          }),
-          new Promise<"stall">((resolve) => {
-            timer = window.setTimeout(() => resolve("stall"), VIEWER_ORIGINAL_STALL_MS);
-          }),
-        ]);
-        window.clearTimeout(timer);
-        if (cancelled) return;
-        if (stallMark === "stall") {
-          const progress = getImageLoadProgress(blobKey);
-          if (progress && progress.loaded > 0) {
-            // Bytes ARE flowing, just slowly: never start a
-            // competing second download on a weak link — wait
-            // for the engine (its progress drives the pill).
-            bytes = await enginePromise;
-            if (cancelled) return;
-          } else {
-            // Zero bytes after the whole stall window: the
-            // connection is dead or hung, so the engine's bytes
-            // are not competing — rescue with the browser-native
-            // preload, and stop the hung engine fetch once the
-            // rescue lands (its partial stays for later resumes).
-            const direct = latestUrl.current ?? url;
-            const rescued = await preload(direct);
-            if (cancelled) return;
-            if (rescued) {
-              setOriginal(probe.src);
-              abortCachedImageFetch(blobKey);
-              return;
-            }
-            bytes = await enginePromise;
-            if (cancelled) return;
-          }
-        } else {
-          bytes = await enginePromise;
-          if (cancelled) return;
-        }
-        if (bytes) {
-          held = acquireImage(bytes);
-          const ok = await preload(held.src);
-          if (cancelled) return;
-          // A transparent 2x2 placeholder passes both MIME and load.
-          // Recheck suspicious bytes against the source, allowing real
-          // tiny images when the signed URL confirms them.
-          if (ok && isPlausibleNaturalSize({ w: probe.naturalWidth, h: probe.naturalHeight })) {
-            setOriginal(held.src);
-            return;
-          }
-          held.release();
-          held = undefined;
-          void discardCachedImage(blobKey, bytes);
-        }
-      }
-      const direct = latestUrl.current ?? url;
-      const ok = await preload(direct);
-      if (cancelled) return;
-      if (ok) setOriginal(probe.src);
-      else setOriginalFailed(true);
-    })();
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-      probe.onload = probe.onerror = null;
-      held?.release();
-    };
-    // `active` is read at effect start for the tier; activation
-    // upgrades an in-flight fetch separately (boost effect above).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [requested, originalKey, media.blobKey, retryNonce]);
-
-  const src = originalFailed ? thumb : original ?? thumb;
-  const originalLoading = media.kind === "image" && !!media.url &&
-    !originalLoaded && !originalFailed;
-  useEffect(() => {
-    if (active) onOriginalState(key, originalLoading, originalFailed);
-  }, [active, key, originalLoading, originalFailed, onOriginalState]);
-
+  }, [download, original.blob, media.name]);
+  const downloadButton = (
+    <button type="button" aria-label={`下载文件 ${media.name}`}
+      onClick={() => {
+        if (original.failed) original.retry();
+        setDownload(true);
+      }}
+      className="ml-auto shrink-0 rounded-full px-3.5 py-1.5 text-xs font-semibold text-white"
+      style={{ background: "var(--accent)" }}>
+      {download && !original.failed ? "下载中…" : "下载文件"}
+    </button>
+  );
   const originalNatural =
     (media.blobKey ? naturalSizeCache.get(media.blobKey) : null) ??
     (media.url ? (naturalSizeCache.get(media.url) ?? null) : null) ??
@@ -5582,28 +5376,17 @@ const ViewerSlide = memo(function ViewerSlide({
       }}
       aria-hidden={!active}
     >
-      {active && originalLoading && (
-        <div
-          data-viewer-chrome=""
-          role="status"
-          aria-live="polite"
-          className="fade-in pointer-events-none absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full px-3.5 py-2 text-xs font-medium text-white"
-          style={{
-            bottom: "calc(env(safe-area-inset-bottom, 0px) + 86px)",
-            ...VIEWER_GLASS,
-          }}
-        >
-          <span className="whitespace-nowrap">原图加载中…</span>
-          <span
-            aria-hidden="true"
-            className="block h-1 w-24 overflow-hidden rounded-full"
-            style={{ background: "rgba(255,255,255,0.28)" }}
-          >
-            <span
-              className="viewer-original-progress-bar block h-full rounded-full"
-              style={{ width: "40%", background: "#fff" }}
-            />
-          </span>
+      {active && needed && media.url && (!ready || (video && (waiting || original.failed || progress?.status === "offline" || progress?.status === "retrying"))) && (
+        <div data-viewer-chrome="" role="status"
+          className="fade-in absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 whitespace-nowrap rounded-full px-3.5 py-2 text-xs font-medium text-white"
+          style={{ bottom: "calc(env(safe-area-inset-bottom, 0px) + 86px)", ...VIEWER_GLASS }}>
+          {original.failed ? (
+            <button type="button" className="flex items-center gap-2" onClick={original.retry}>
+              <RefreshCw size={14} /> 加载失败，点击重试
+            </button>
+          ) : (
+            <ViewerTransferProgress label={label} loaded={loaded} total={total} />
+          )}
         </div>
       )}
       {media.kind === "image" && media.url && (
@@ -5611,37 +5394,29 @@ const ViewerSlide = memo(function ViewerSlide({
           ref={(el) => registerEl(key, el)}
           data-viewer-current={active ? "" : undefined}
           className="relative overflow-hidden rounded-xl"
-          style={{ background: VIEWER_GREY, lineHeight: 0, ...imageBoxStyle, ...zoomStyle }}
+          style={{ lineHeight: 0, ...imageBoxStyle, ...zoomStyle }}
         >
-          <img
-            src={src ?? undefined}
-            alt=""
-            draggable={false}
-            data-native-context-menu=""
-            className="viewer-native-image block max-h-[calc(100dvh-168px)] w-full max-w-[calc(100vw-32px)] object-contain"
-            style={{
-              opacity: imgLoaded ? 1 : 0,
-              transition: "opacity 180ms ease",
-              ...(natural || imageBoxStyle ? { height: "100%" } : {}),
-            }}
-            onLoad={(e) => {
-              setImgLoaded(true);
-              if (original && e.currentTarget.currentSrc === original) {
-                setOriginalLoaded(true);
-                const sizeKey = media.blobKey ?? media.url;
-                if (sizeKey) {
-                  rememberNaturalSize(sizeKey, {
-                    w: e.currentTarget.naturalWidth,
-                    h: e.currentTarget.naturalHeight,
-                  });
-                  setNaturalTick((t) => t + 1);
-                }
-              }
-            }}
-            onError={() => {
-              if (original && src === original) setOriginalFailed(true);
-            }}
-          />
+          {!ready && !thumb && <EmptyImage />}
+          {!ready && thumb && (
+            <img key="thumbnail" src={thumb} alt="" draggable={false}
+              className="absolute inset-0 h-full w-full object-contain"
+              onLoad={e => {
+                if (media.thumbBlobKey) rememberNaturalSize(media.thumbBlobKey, {
+                  w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight,
+                });
+                setNaturalTick(n => n + 1);
+              }} />
+          )}
+          {original.src && (
+            <img key={original.src} src={original.src} alt="" draggable={false} data-native-context-menu=""
+              className="viewer-native-image absolute inset-0 h-full w-full object-contain"
+              style={{ opacity: ready ? 1 : 0 }}
+              onLoad={e => {
+                rememberNaturalSize(key, { w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight });
+                setShown(e.currentTarget.src);
+              }}
+              onError={original.fail} />
+          )}
         </div>
       )}
       {media.kind === "video" && media.url && (
@@ -5649,36 +5424,28 @@ const ViewerSlide = memo(function ViewerSlide({
           ref={(el) => registerEl(key, el)}
           data-viewer-current={active ? "" : undefined}
           className="relative overflow-hidden rounded-xl"
-          style={{ background: "#000", lineHeight: 0, ...boxStyle }}
+          style={{ lineHeight: 0, ...(boxStyle || { width: "min(960px, 90vw)", aspectRatio: "16 / 9" }) }}
         >
-          <video
-            // The current slide plays first and alone; its ±1
-            // neighbours mount a source at preload="auto" only once
-            // the current item is ready (neighboursReady), so their
-            // original files buffer right behind it instead of
-            // competing with it in parallel (CEO, 2026-12-15).
-            // Farther slides carry no source: they never decode or
-            // play off-screen, and switching away stops playback by
-            // unmounting the source.
-            src={active || (near && neighboursReady) ? media.url : undefined}
-            controls={active}
-            autoPlay={active}
-            playsInline
-            preload={active || (near && neighboursReady) ? "auto" : "none"}
-            onCanPlay={() => { if (active) onMediaReady(key); }}
-            onError={() => { if (active) onMediaReady(key); }}
-            className="block max-h-[calc(100dvh-168px)] w-full max-w-[calc(100vw-32px)]"
-            style={natural ? { height: "100%" } : undefined}
-            onLoadedMetadata={(e) => {
-              if (media.url) {
-                rememberNaturalSize(media.url, {
-                  w: e.currentTarget.videoWidth,
-                  h: e.currentTarget.videoHeight,
-                });
-                setNaturalTick((t) => t + 1);
-              }
+          {!ready && (thumb ? <img alt="" src={thumb} className="absolute inset-0 h-full w-full object-contain" /> : <EmptyImage />)}
+          {active && src && <video
+            key={src} src={src} controls autoPlay playsInline disableRemotePlayback
+            onLoadedData={e => {
+              setShown(src);
+              if (!media.thumbUrl) rememberVideoFrame(key, e.currentTarget);
             }}
-          />
+            onTimeUpdate={e => { playbackTime.current = e.currentTarget.currentTime; }}
+            onWaiting={() => setWaiting(true)}
+            onCanPlay={() => setWaiting(false)}
+            onPlaying={() => setWaiting(false)}
+            onError={stream.src ? stream.fail : original.fail}
+            className="block h-full max-h-[calc(100dvh-168px)] w-full"
+            style={{ opacity: ready ? 1 : 0 }}
+            onLoadedMetadata={e => {
+              if (playbackTime.current > 0) e.currentTarget.currentTime = playbackTime.current;
+              rememberNaturalSize(key, { w: e.currentTarget.videoWidth, h: e.currentTarget.videoHeight });
+              setNaturalTick(t => t + 1);
+            }}
+          />}
           {!active && (
             <span className="absolute inset-0 flex items-center justify-center">
               <span
@@ -5701,16 +5468,8 @@ const ViewerSlide = memo(function ViewerSlide({
           <p className="mb-3 flex items-center gap-2 text-sm font-medium">
             <FileText size={16} /> {media.name}
           </p>
-          <audio
-            // Neighbour prefetch, same gated rule as the video slide.
-            src={active || (near && neighboursReady) ? media.url : undefined}
-            controls={active}
-            autoPlay={active}
-            preload={active || (near && neighboursReady) ? "auto" : "none"}
-            onCanPlay={() => { if (active) onMediaReady(key); }}
-            onError={() => { if (active) onMediaReady(key); }}
-            className="w-full"
-          />
+          {active && original.src && <audio src={original.src} controls autoPlay className="w-full"
+            onLoadedData={e => setShown(e.currentTarget.src)} onError={original.fail} />}
         </div>
       )}
       {(media.kind === "file" || !media.url) &&
@@ -5724,24 +5483,14 @@ const ViewerSlide = memo(function ViewerSlide({
             <p className="flex items-center gap-2 px-4 py-3 text-sm font-medium">
               <FileText size={16} style={{ color: "var(--accent)" }} />
               <span className="min-w-0 truncate">{media.name}</span>
-              <button
-                type="button"
-                aria-label={`下载文件 ${media.name}`}
-                onClick={() => {
-                  if (media.url) void downloadMediaFile(media.url, media.name);
-                }}
-                className="ml-auto shrink-0 rounded-full px-3.5 py-1.5 text-xs font-semibold text-white"
-                style={{ background: "var(--accent)" }}
-              >
-                下载文件
-              </button>
+              {downloadButton}
             </p>
-            {isTextDoc(media) ? (
-              <TextDocView url={media.url} name={media.name} />
+            {!original.blob ? <FileText size={52} className="m-auto" /> : isTextDoc(media) ? (
+              <TextDocView blob={original.blob} name={media.name} />
             ) : (
               <iframe
                 title={media.name}
-                src={media.url}
+                src={original.src || undefined}
                 className="min-h-0 w-full flex-1"
                 style={{ border: 0, background: "#fff" }}
               />
@@ -5759,6 +5508,7 @@ const ViewerSlide = memo(function ViewerSlide({
             <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
               {media.url ? "此格式不支持预览" : "附件暂不可用"}
             </p>
+            {media.url && downloadButton}
           </div>
         ))}
     </div>
@@ -5803,47 +5553,12 @@ function MediaViewer({
   const [zoom, setZoom] = useState<ViewerZoom>(VIEWER_ZOOM_IDENTITY);
   const [zoomAnim, setZoomAnim] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(true);
-  const [originalState, setOriginalState] = useState<{
-    key: string;
-    loading: boolean;
-    failed: boolean;
-  }>({ key: "", loading: false, failed: false });
-
   const rootRef = useRef<HTMLDivElement>(null);
   const slideEls = useRef(new Map<string, HTMLElement>());
   const registerEl = useCallback((key: string, el: HTMLElement | null) => {
     if (el) slideEls.current.set(key, el);
     else slideEls.current.delete(key);
   }, []);
-  const onOriginalState = useCallback(
-    (key: string, loading: boolean, failed: boolean) => {
-      setOriginalState((prev) =>
-        prev.key === key && prev.loading === loading && prev.failed === failed
-          ? prev
-          : { key, loading, failed },
-      );
-    },
-    [],
-  );
-  // Neighbour gating (CEO, 2026-12-15): video/audio neighbours hold
-  // their source until the current item can play (or errors out —
-  // a broken current must not starve its neighbours forever). For
-  // an image current, the gate is its original-load report above.
-  const [mediaReadyKey, setMediaReadyKey] = useState("");
-  const onMediaReady = useCallback((key: string) => {
-    setMediaReadyKey((prev) => (prev === key ? prev : key));
-  }, []);
-  const neighboursReady =
-    current.kind === "image"
-      ? originalState.key === currentKey && !originalState.loading
-      : mediaReadyKey === currentKey;
-  // Only the failure side still rides this report (it feeds the
-  // filename bar's 「原图加载失败」 note). The loading pill itself is
-  // rendered by the active slide from its own state — see
-  // ViewerSlide (2026-12-15 rework).
-  const originalFailed =
-    originalState.key === currentKey && originalState.failed;
-
   // Live mirror for the window-level gesture handlers.
   const liveRef = useRef({ index, zoom, drag, current, carousel, closing });
   liveRef.current = { index, zoom, drag, current, carousel, closing };
@@ -6497,12 +6212,9 @@ function MediaViewer({
               media={m}
               active={i === index}
               near={Math.abs(i - index) <= 1}
-              neighboursReady={neighboursReady}
               zoom={i === index && m.kind === "image" ? zoom : null}
               zoomAnim={zoomAnim}
               registerEl={registerEl}
-              onOriginalState={onOriginalState}
-              onMediaReady={onMediaReady}
             />
           ))}
         </div>
@@ -6589,7 +6301,6 @@ function MediaViewer({
         {current.kind !== "file" && current.url && (
           <p className="max-w-full truncate text-xs text-white/70">
             {current.name}
-            {originalFailed ? "（原图加载失败，当前显示小图）" : ""}
           </p>
         )}
       </div>
@@ -11989,6 +11700,17 @@ export function App() {
       );
   }, [allMessages, deletedMessageIds]);
   visibleMessagesRef.current = visibleMessages;
+  // Preserve the gallery order from open time, but allow renewed signatures
+  // and newly available size metadata to reach live downloads and retries.
+  const liveViewer = useMemo(() => {
+    if (!viewer) return null;
+    const byKey = new Map<string, Media>();
+    for (const { media } of visibleMessages) {
+      if (media?.blobKey && media.url) byKey.set(media.blobKey, media);
+    }
+    const refresh = (media: Media) => media.blobKey ? byKey.get(media.blobKey) ?? media : media;
+    return { media: refresh(viewer), gallery: viewerGallery?.map(refresh) };
+  }, [viewer, viewerGallery, visibleMessages]);
   useLayoutEffect(() => {
     let oldest = Infinity;
     for (const message of allMessages) if (message.id > 0) oldest = Math.min(oldest, message.id);
@@ -13749,7 +13471,7 @@ export function App() {
                               src={p.previewUrl}
                               alt=""
                               className="h-14 w-14 rounded-xl object-cover"
-                              style={{ border: "1px solid var(--border)", background: "#d3d3d8" }}
+                              style={{ border: "1px solid var(--border)" }}
                             />
                           </button>
                         ) : p.kind === "video" ? (
@@ -14020,10 +13742,10 @@ export function App() {
           expandOrigin={expandOrigins.task ?? null}
         />
       )}
-      {viewer && (
+      {liveViewer && (
         <MediaViewer
-          media={viewer}
-          galleryItems={viewerGallery}
+          media={liveViewer.media}
+          galleryItems={liveViewer.gallery}
           onClose={closeViewer}
           closing={closingOverlays.has("viewer")}
           expandOrigin={expandOrigins.viewer ?? null}
