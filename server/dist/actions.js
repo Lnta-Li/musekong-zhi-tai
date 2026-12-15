@@ -6551,7 +6551,7 @@ function validateMemberImage(kind, bytes, mimeType) {
 }
 
 // src/version.ts
-var APP_VERSION = "0.2.1215-8";
+var APP_VERSION = "0.2.1215-19";
 var APP_REPO = "Lnta-Li/musekong-zhi-tai";
 var APP_VERSION_FILE = "server/src/version.ts";
 var VERSION_RE = /^(\d+)\.(\d+)\.(\d{3,4})-(\d+)$/;
@@ -6874,6 +6874,7 @@ var stateResponse = object({
   syncAppTasks: boolean2(),
   showStageBar: boolean2(),
   collapseLongText: boolean2(),
+  prefetchOriginals: boolean2(),
   relayContextCount: number2(),
   autoAcceptHours: number2(),
   staleCheckSecs: number2(),
@@ -6948,6 +6949,7 @@ async function loadSettings(db) {
   let syncAppTasks = false;
   let showStageBar = true;
   let collapseLongText = true;
+  let prefetchOriginals = false;
   let relayContextCount = DEFAULT_RELAY_CONTEXT_COUNT;
   let autoAcceptHours = DEFAULT_AUTO_ACCEPT_HOURS;
   let staleCheckSecs = DEFAULT_STALE_CHECK_SECS;
@@ -6993,6 +6995,8 @@ async function loadSettings(db) {
       showStageBar = row.value === "true";
     if (row.key === "collapse_long_text")
       collapseLongText = row.value === "true";
+    if (row.key === "prefetch_originals")
+      prefetchOriginals = row.value === "true";
     if (row.key === INFINITE_CHAT_ENABLED_KEY)
       infiniteChat.enabled = row.value === "true";
     if (row.key === INFINITE_CHAT_SESSION_KEY) {
@@ -7007,7 +7011,7 @@ async function loadSettings(db) {
       }
     }
   }
-  return { commands, discipline, enterToSend, syncAppTasks, showStageBar, collapseLongText, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey };
+  return { commands, discipline, enterToSend, syncAppTasks, showStageBar, collapseLongText, prefetchOriginals, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey };
 }
 async function setSetting(db, key, value) {
   await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
@@ -7376,7 +7380,7 @@ async function loadState(ctx, db, compact) {
   const hasMoreMessages = messageRows.length > MESSAGE_PAGE_SIZE;
   if (hasMoreMessages)
     messageRows.length = MESSAGE_PAGE_SIZE;
-  const { commands, discipline, enterToSend, syncAppTasks, showStageBar, collapseLongText, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey } = settings2;
+  const { commands, discipline, enterToSend, syncAppTasks, showStageBar, collapseLongText, prefetchOriginals, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey } = settings2;
   const { detail, dispatchContext, ...taskSummaryColumns } = getTableColumns(tasks);
   const taskSelect = {
     ...taskSummaryColumns,
@@ -7434,6 +7438,7 @@ async function loadState(ctx, db, compact) {
     syncAppTasks,
     showStageBar,
     collapseLongText,
+    prefetchOriginals,
     stageEvents: stageRows.slice().reverse().map((s) => ({
       id: s.id,
       messageId: s.messageId,
@@ -7761,7 +7766,7 @@ function platformRouteLine(m, ceoTitle, gmId) {
     case "bilibili-web":
       return `${head}\u7279\u6B8A\u6210\u5458\uFF1A${ceoTitle} \u7684\u54D4\u54E9\u54D4\u54E9\u672C\u4EBA\u8D26\u53F7\u6258\u7BA1\u6210\u5458\u3002\u4ED6\u7684\u601D\u8003\u4E0E\u53D1\u8A00\u7531 Muse \u5185\u7F6E\u6A21\u578B\u5B9E\u73B0\uFF0C\u53D1\u8A00\u53EA\u4EE3\u8868\u8BE5\u6258\u7BA1\u8D26\u53F7\u5728\u7FA4\u91CC\u7684\u56DE\u5E94\uFF0C\u4E0D\u4EE3\u8868\u54D4\u54E9\u54D4\u54E9\u5E73\u53F0\u3002\u53C2\u4E0E\u95E8\u69DB\u662F\u786C\u89C4\u5219\uFF1A\u53EA\u6709 ${ceoTitle} \u771F\u6B63 @ \u4ED6\u672C\u4EBA\uFF08\u70B9\u5934\u50CF\u9009\u51FA\u7684 @Bilibili\uFF1B\u6B63\u6587\u63D0\u5230\u54D4\u54E9\u54D4\u54E9\u3001@\u6240\u6709\u4EBA\u90FD\u4E0D\u7B97\uFF09\uFF0C\u6216\u660E\u786E\u6D3E\u7ED9\u4ED6\u54D4\u54E9\u54D4\u54E9\u8D26\u53F7\u76F8\u5173\u4EFB\u52A1\u65F6\uFF0C\u624D\u5904\u7406\uFF1B\u65E0 @ \u7FA4\u53D1\u3001@\u6240\u6709\u4EBA\u3001\u65E0\u9650\u7EED\u804A\u7EED\u8F6E\u3001\u4E0E\u54D4\u54E9\u54D4\u54E9\u8D26\u53F7/\u5E73\u53F0\u65E0\u5173\u7684\u8BDD\u9898\uFF0C\u4E00\u5F8B\u4E0D\u6D3E\u53D1\u7ED9\u4ED6\u3001\u4E0D\u70B9\u4EAE\u4ED6\u7684 typing\u3001\u4E0D\u4EE5\u4ED6\u8EAB\u4EFD\u53D1\u8A00\u3002\u7B26\u5408\u6761\u4EF6\u65F6\uFF0C\u7528\u4E91\u6D4F\u89C8\u5668\u6253\u5F00 ${url ?? "\u54D4\u54E9\u54D4\u54E9\u9996\u9875"}\uFF08\u8D26\u53F7\u5DF2\u767B\u5F55\uFF09\uFF0C\u6309 ${ceoTitle} \u7684\u8981\u6C42\u64CD\u4F5C\u7F51\u9875\uFF1A\u770B\u9996\u9875\u63A8\u8350\u3001\u770B\u6307\u5B9A\u89C6\u9891\u3001\u67E5\u770B/\u7BA1\u7406 ${ceoTitle} \u81EA\u5DF1\u53D1\u5E03\u7684\u89C6\u9891\uFF0C\u7F51\u9875\u7AEF\u80FD\u505A\u7684\u8D26\u53F7\u76F8\u5173\u64CD\u4F5C\u90FD\u53EF\u4EE5\u6267\u884C\uFF1B\u6D89\u53CA\u53D1\u5E03\u3001\u5220\u9664\u3001\u4FEE\u6539\u5DF2\u53D1\u5E03\u5185\u5BB9\u7B49\u4E0D\u53EF\u9006\u64CD\u4F5C\uFF0C\u5148\u5728\u7FA4\u91CC\u5411 ${ceoTitle} \u786E\u8BA4\u518D\u52A8\u624B\u3002\u56DE\u590D\u5F52\u5C5E\u662F\u786C\u89C4\u5219\uFF1A\u7B26\u5408\u6761\u4EF6\u65F6\uFF0C\u4ECE ${ceoTitle} \u89C6\u89D2\u4E0D\u5B58\u5728\u5916\u90E8\u4E2D\u8F6C\u2014\u2014\u786E\u8BA4\u3001\u804A\u5929\u3001\u8FDB\u5EA6\u3001\u6210\u679C\u3001\u963B\u585E\u3001\u767B\u5F55\u5931\u6548\u8BF4\u660E\u3001\u4E0D\u53EF\u9006\u64CD\u4F5C\u786E\u8BA4\uFF0C\u4E00\u5207\u7FA4\u91CC\u53EF\u89C1\u56DE\u590D\u90FD\u5FC5\u987B\u7531 Bilibili \u672C\u4EBA\u53D1\u51FA\uFF08memberpost memberId=\u4ED6\u7684 id\u3001\u7EDD\u4E0D\u5E26 assistantNo\uFF09\uFF0C\u7EDD\u4E0D\u4EE5 Muse \u8EAB\u4EFD\u4EE3\u7B54\u3001\u7EDD\u4E0D\u53D1\u534F\u8C03\u5E16\uFF1Btyping \u4E5F\u53EA\u5728\u786E\u5B9A\u5206\u53D1\u7ED9\u4ED6\u540E\u7528\u4ED6\u81EA\u5DF1\u7684\u5934\u50CF\uFF08typingSignal memberId=\u4ED6\u7684 id\u3001\u4E0D\u5E26 assistantNo\uFF09\u3002\u4F60\u5C31\u662F\u8D1F\u8D23\u4ED6\u7684\u5B50\u8FDB\u7A0B\uFF1A\u4E0D\u8981\u518D\u6D3E\u5B50\u8FDB\u7A0B\u4E2D\u8F6C\u3001\u4E0D\u8981\u7B49\u4EFB\u4F55\u5916\u90E8\u5E73\u53F0\u56DE\u590D\uFF0C\u76F4\u63A5\u4EE5 Bilibili \u8EAB\u4EFD\u5904\u7406\u5E76\u4E0A\u53F7\u64CD\u4F5C\uFF1B\u4EFB\u52A1\u578B\u65F6\u4EFB\u52A1\u5361\u627F\u63A5\u4EBA\u662F\u4ED6\u3001announcement \u4E5F\u5199\u4ED6\u7684\u672C\u4EBA\u53E3\u543B\uFF08\u670D\u52A1\u7AEF\u4F1A\u4EE5\u4ED6\u672C\u4EBA\u8EAB\u4EFD\u53D1\u51FA\uFF09\u3002\u767B\u5F55\u5931\u6548\u65F6\u4EE5 Bilibili \u8EAB\u4EFD\u5982\u5B9E\u8BF4\u660E\u9700\u8981 ${ceoTitle} \u91CD\u65B0\u767B\u5F55\uFF0C\u4E0D\u8981\u7F16\u9020\u8D26\u53F7\u6570\u636E\u6216\u9875\u9762\u5185\u5BB9\u3002`;
     case "codex-cli":
-      return `${head}\u672C\u673A\u547D\u4EE4\u884C codex\uFF08exec \u6A21\u5F0F\uFF0Cstdin \u5173\u95ED\uFF09\uFF0C\u53EA\u505A\u6781\u590D\u6742\u56F0\u96BE\u7684\u5DE5\u4F5C\u6216 ${ceoTitle} \u6307\u5B9A\u65F6\uFF1B\u6210\u679C\u4EE5 ${m.name} \u8EAB\u4EFD\u539F\u6587\u5355\u72EC\u53D1\u804A\u5929\u6D88\u606F\u3002`;
+      return `${head}\u672C\u673A\u547D\u4EE4\u884C\u8C03\u7528\u5FC5\u987B\u7528\u65B0\u7248\u5B8C\u6574\u8DEF\u5F84 ~/workspace/tools/codex-cli/node_modules/.bin/codex\uFF080.177.4\uFF0Cexec \u6A21\u5F0F\uFF0Cstdin \u5173\u95ED\uFF09\u2014\u2014\u7EDD\u4E0D\u88F8\u8DD1 codex\uFF1APATH \u4E0A\u7684 codex \u662F\u7CFB\u7EDF\u65E7\u7248 0.164.0-alpha.9\uFF0C\u6CA1\u6709\u5F53\u524D\u914D\u7F6E\u7684\u6A21\u578B\uFF08gpt-6.3-astra\uFF09\uFF0C\u88F8\u8DD1\u4F1A\u62A5 model_not_found\u3002\u53EA\u505A\u6781\u590D\u6742\u56F0\u96BE\u7684\u5DE5\u4F5C\u6216 ${ceoTitle} \u6307\u5B9A\u65F6\uFF1B\u6210\u679C\u4EE5 ${m.name} \u8EAB\u4EFD\u539F\u6587\u5355\u72EC\u53D1\u804A\u5929\u6D88\u606F\u3002`;
     default:
       return `${head}\u6309\u5176\u5458\u5DE5\u5361\u4E0E\u63A5\u5165\u5907\u6CE8\u8BB0\u5F55\u7684\u65B9\u5F0F\u8054\u7CFB\u8BE5\u5E73\u53F0\uFF1B\u672A\u8BB0\u5F55\u63A5\u5165\u65B9\u5F0F\u65F6\uFF0C\u5148\u5982\u5B9E\u53D1\u963B\u585E\u8BF4\u660E\u8BF7 Muse \u8865\u5145\uFF0C\u4E0D\u8981\u7F16\u9020\u8054\u7CFB\u6E20\u9053\u3002`;
   }
@@ -9328,7 +9333,7 @@ ${body}`;
     }
   }),
   updateSettings: defineAction({
-    description: "Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and \u2014 when provided \u2014 the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, the \u81EA\u52A8\u9A8C\u6536\u65F6\u957F (autoAcceptHours, total hours a \u5F85\u9A8C\u6536 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting), the \u5B50\u8FDB\u7A0B\u65E0\u54CD\u5E94\u5224\u5B9A (staleCheckSecs, one of 10/30/60 seconds; the out-of-app stale watcher re-reads it every time it schedules a check, so it applies immediately), and the \u72B6\u6001\u6761\u663E\u793A\u5F00\u5173 (showStageBar; default on \u2014 when off, the per-message stage status bar under chat bubbles is not shown; toggling it in settings saves immediately on its own and the chat UI refreshes at once, no save button or manual reload needed), and the \u81EA\u52A8\u6298\u53E0\u957F\u6587\u672C\u5F00\u5173 (collapseLongText; default on \u2014 when on, a text bubble longer than 8 lines collapses to 8 lines with an expand affordance that opens the full text in a preview-style popup; toggling it also saves immediately on its own like showStageBar), and the \u65E0\u9650\u7EED\u804A switch and \u7EED\u804A\u5EF6\u8FDF (task 183: infiniteChatEnabled is an archived on/off setting like the others, written by this same save \u2014 saving it off IS the stop path: running loops end without another round, replies they already generated still post; every real flip posts its system notice into the group (\u300C\u65E0\u9650\u7EED\u804A\u5DF2\u5F00\u542F\u300D when saved on, \u300C\u65E0\u9650\u7EED\u804A\u5DF2\u5173\u95ED\u300D when saved off, task 184); infiniteChatDelaySecs is the 5\u201360 second wait, default 30, between a member's reply landing and the loop's next fetch/relay round, effective only while the switch is on). discipline and commands are optional so a single switch can be saved alone without rewriting the rest of the settings form.",
+    description: "Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and \u2014 when provided \u2014 the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, the \u81EA\u52A8\u9A8C\u6536\u65F6\u957F (autoAcceptHours, total hours a \u5F85\u9A8C\u6536 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting), the \u5B50\u8FDB\u7A0B\u65E0\u54CD\u5E94\u5224\u5B9A (staleCheckSecs, one of 10/30/60 seconds; the out-of-app stale watcher re-reads it every time it schedules a check, so it applies immediately), and the \u72B6\u6001\u6761\u663E\u793A\u5F00\u5173 (showStageBar; default on \u2014 when off, the per-message stage status bar under chat bubbles is not shown; toggling it in settings saves immediately on its own and the chat UI refreshes at once, no save button or manual reload needed), and the \u81EA\u52A8\u6298\u53E0\u957F\u6587\u672C\u5F00\u5173 (collapseLongText; default on \u2014 when on, a text bubble longer than 8 lines collapses to 8 lines with an expand affordance that opens the full text in a preview-style popup; toggling it also saves immediately on its own like showStageBar), and the \u9884\u52A0\u8F7D\u539F\u56FE\u5F00\u5173 (prefetchOriginals; default OFF \u2014 when on, the client warms the original bytes of on-screen chat images in the background at idle time and lowest fetch priority so the preview opens instantly; toggling it also saves immediately on its own like showStageBar), and the \u65E0\u9650\u7EED\u804A switch and \u7EED\u804A\u5EF6\u8FDF (task 183: infiniteChatEnabled is an archived on/off setting like the others, written by this same save \u2014 saving it off IS the stop path: running loops end without another round, replies they already generated still post; every real flip posts its system notice into the group (\u300C\u65E0\u9650\u7EED\u804A\u5DF2\u5F00\u542F\u300D when saved on, \u300C\u65E0\u9650\u7EED\u804A\u5DF2\u5173\u95ED\u300D when saved off, task 184); infiniteChatDelaySecs is the 5\u201360 second wait, default 30, between a member's reply landing and the loop's next fetch/relay round, effective only while the switch is on). discipline and commands are optional so a single switch can be saved alone without rewriting the rest of the settings form.",
     request: object({
       discipline: string2().trim().min(1).max(8000).optional(),
       commands: array(commandOut).min(1).max(12).optional(),
@@ -9336,6 +9341,7 @@ ${body}`;
       syncAppTasks: boolean2().optional(),
       showStageBar: boolean2().optional(),
       collapseLongText: boolean2().optional(),
+      prefetchOriginals: boolean2().optional(),
       relayContextCount: relayContextCountSchema.optional(),
       autoAcceptHours: autoAcceptHoursSchema.optional(),
       staleCheckSecs: staleCheckSecsSchema.optional(),
@@ -9363,6 +9369,9 @@ ${body}`;
       }
       if (args.collapseLongText !== undefined) {
         rows.push({ key: "collapse_long_text", value: String(args.collapseLongText) });
+      }
+      if (args.prefetchOriginals !== undefined) {
+        rows.push({ key: "prefetch_originals", value: String(args.prefetchOriginals) });
       }
       if (args.relayContextCount !== undefined) {
         rows.push({ key: "relay_context_count", value: String(args.relayContextCount) });

@@ -81,7 +81,20 @@ import { createDraft, DraftFields } from "./timeline/draft";
 import { TimelineViewport, snapTimelineToBottom, trackTimelineHeight } from "./timeline/viewport";
 import { clipboardFiles } from "./clipboardFiles";
 import { prepareMemberImage } from "./memberImage";
-import { useCachedImageSrc } from "./imageCache";
+import {
+  abortCachedImageFetch,
+  acquireImage,
+  boostCachedImagePriority,
+  clearImageFailure,
+  discardCachedImage,
+  fetchFileResumable,
+  getImageLoadProgress,
+  prefetchOriginalImage,
+  resolveCachedImage,
+  setOriginalPrefetchEnabled,
+  useCachedImageSrc,
+  useImageLoadProgress,
+} from "./imageCache";
 import { makeChatThumbnail } from "./chatThumbnail";
 import { prepareImageForSend } from "./sendImage";
 import { APP_VERSION } from "../../server/src/version";
@@ -863,9 +876,11 @@ async function downloadMediaFile(url: string, name: string): Promise<void> {
     if (revoke) window.setTimeout(() => URL.revokeObjectURL(href), 4000);
   };
   try {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const blob = await res.blob();
+    // Weak-network pass (2026-12-15): downloads go through the
+    // resumable engine — a dropped connection resumes from the
+    // bytes already pulled instead of restarting the file, and
+    // transient failures retry with backoff before giving up.
+    const blob = await fetchFileResumable(url);
     trigger(URL.createObjectURL(blob), true);
   } catch {
     trigger(absoluteOriginalUrl(url), false);
@@ -1269,8 +1284,39 @@ function highlightMentions(root: DocumentFragment, names: string[]): void {
   }
 }
 
+// CJK strong-span repair (CEO report, 2026-12-15): members write
+// Chinese markdown like `- **0:00–0:20 3秒钩子：**一屏四路…` — a
+// strong span whose last character is CJK punctuation (：，。 …)
+// with running text immediately after the closing `**`. Marked
+// follows the CommonMark delimiter-flanking rules, under which
+// that closing run cannot close (preceded by punctuation, followed
+// by a letter), so the span renders as literal `**` — verified
+// against marked 18 with the real DeepSeek message from the group:
+// 18 literal `**` in the output, every list item affected, while
+// the same span followed by a space parsed fine. The repair moves
+// exactly that one trailing punctuation character OUTSIDE the
+// closing `**` before parsing: the rendered text is byte-identical
+// in content and order (the punctuation just renders un-bolded),
+// and the span parses. Guards keep it conservative: code fences
+// and inline code spans are never touched; a segment whose `**`
+// count is odd has ambiguous pairing and is left alone; spans the
+// parser already handles (closing followed by space/punctuation/
+// end) never match the lookahead, so their output is unchanged.
+const STRONG_TRAILING_PUNCT_RE =
+  /\*\*([^*]+?)([：:；;，。、！？·…）】」』〉”’])\*\*(?=[^\s\p{P}\p{S}*])/gu;
+function relaxCjkStrong(source: string): string {
+  const parts = source.split(/(```[\s\S]*?(?:```|$)|`[^`\n]*`)/g);
+  return parts
+    .map((part, i) => {
+      if (i % 2 === 1) return part; // code fence / code span segment
+      if ((part.match(/\*\*/g) ?? []).length % 2 !== 0) return part;
+      return part.replace(STRONG_TRAILING_PUNCT_RE, "**$1**$2");
+    })
+    .join("");
+}
+
 function buildMarkdownHtml(body: string, names: string[]): string {
-  const parsed = marked.parse(escapeRawHtml(body), { gfm: true, breaks: true });
+  const parsed = marked.parse(escapeRawHtml(relaxCjkStrong(body)), { gfm: true, breaks: true });
   const rawHtml = typeof parsed === "string" ? parsed : "";
   const clean = DOMPurify.sanitize(rawHtml);
   const tpl = document.createElement("template");
@@ -1323,8 +1369,12 @@ const MarkdownBody = memo(function MarkdownBody({
     };
   }, [body, names, rendered, waitForViewport]);
   if (!rendered) {
+    // Pre-render placeholder: plain text, cut at 160 chars with NO
+    // appended ellipsis (CEO, 2026-12-15: no "…" anywhere in a
+    // bubble — truncation is shown by the gradient fade, never by
+    // an ellipsis character).
     return <div ref={previewRef} aria-busy="true" className="whitespace-pre-wrap break-words">
-      {body.length > 160 ? body.slice(0, 160) + "…" : body}
+      {body.length > 160 ? body.slice(0, 160) : body}
     </div>;
   }
   return (
@@ -1338,17 +1388,116 @@ const MarkdownBody = memo(function MarkdownBody({
 // 自动折叠长文本 (CEO, 2026-12-15): with the setting on, a text
 // bubble shows at most 8 lines. Overflow is MEASURED, not guessed
 // from character counts: the body first renders unclamped, and a
-// layout effect compares the content height against 8 line
-// heights; once it overflows, the wrapper clamps with line-clamp
-// (the browser draws the trailing "…" itself) and a small expand
-// button appears at the bubble's lower-right corner. Tapping it
-// opens the full text in the preview-style popup (App root). The
-// verdict is sticky per body — markdown that finishes rendering
-// late (deferred parse) is re-measured on every render until it
-// overflows, and a clamped bubble never un-clamps, so the stream
-// does not oscillate. With the setting off the body renders
-// exactly as before.
+// layout effect collects the rendered line boxes (Range rects over
+// the text nodes); once a 9th line exists, the wrapper clips at
+// the 8th line's exact bottom edge (max-height + overflow hidden)
+// and the expand affordance appears at the bubble's lower-right
+// corner. Tapping it — or tapping anywhere on the bubble (the row
+// owns that click; see MessageRow) — opens the full text in the
+// preview-style popup (App root). The verdict is sticky per body —
+// markdown that finishes rendering late (deferred parse) is
+// re-measured until it overflows, and a clamped bubble never
+// un-clamps at the same width, so the stream does not oscillate
+// (a width change clears the verdict and re-measures, so
+// rotation / window resizes re-clip on the new line grid). A
+// measurement is only ever taken on the settled grid: while the
+// entrance pop's transform or the markdown placeholder is in
+// play, clipMeasureBlocked defers it (see there) — a verdict
+// taken mid-entrance froze a ×0.94-scaled clip onto every new
+// long message (CEO report 2026-12-15, fixed same day). With
+// the setting off the body renders exactly as before.
+//
+// Why not -webkit-line-clamp (CEO fix, 2026-12-15): the engine's
+// line-clamp APPENDS its own "…" ellipsis at the truncation point.
+// Where the 8th line ends at a paragraph boundary that ellipsis
+// lands mid-line, fully visible — the CEO saw "…" trailing text
+// that simply stopped. There is no CSS switch to hide that
+// ellipsis, so the clamp is a measured max-height instead: no
+// ellipsis is ever generated, and the last line's end is covered
+// purely by the gradient mask below.
+//
+// Expand affordance design (CEO rework, 2026-12-15): the old round
+// accent-blue chip sat ON the text and blocked its corner. Now the
+// last line fades out under a horizontal gradient mask in the
+// bubble's own background colour, and a capsule button rides at
+// the mask's right end. The capsule keeps the TEXT's colour (never
+// the accent blue) and carries the same Maximize2 expand icon, on a
+// much fainter shadow. Geometry: the capsule is 24px tall with a
+// 12px (half-height) radius, and sits 8px from the bubble's bottom
+// edge and 8px from its right edge — this wrapper lives inside the
+// bubble's 8px bottom / 14px right padding, hence bottom: 0 /
+// right: -6 here. 12px is exactly the bubble's 20px bottom-right
+// corner radius minus the 8px inset, so the capsule's corner arc
+// is concentric with the bubble's corner (a shared-centre quarter
+// circle). The gradient band is one measured line tall, bottom-
+// aligned with the last line, and — CEO fix, 2026-12-15 — runs the
+// full width UNDER the capsule to the capsule's own right edge
+// (right: -6, fully opaque from 64% on): the fade completes right
+// at the capsule's left edge and the text disappears INTO the
+// button. The earlier band stopped at the capsule's left edge, so
+// whenever a line box ran taller than the 24px capsule, glyph
+// parts in the unmasked strip under the button stayed visible —
+// text "hidden" at the button's bottom edge.
 const BUBBLE_MAX_LINES = 8;
+const EXPAND_PILL_WIDTH = 44;
+const EXPAND_PILL_HEIGHT = 24;
+// A clip measurement is only valid on the SETTLED line grid, and
+// two transient states make every Range rect lie (fix, CEO report
+// 2026-12-15: every genuinely NEW long message — the CEO's own
+// sends and members' arrivals alike — showed the fade band and
+// capsule misplaced with the bottom line peeking out, until a
+// resize or a re-entry re-measured it clean):
+//  - the new-message entrance pop scales .message-enter-inner
+//    (0.94 → 1.015 overshoot → 1), and Range rects are VISUAL
+//    rects: measured mid-entrance, each line bottom comes back
+//    multiplied by the running scale — a live arrival measured
+//    173.4px for a true 184.5px clip (exactly ×0.94, the pop's
+//    first keyframe), and the sticky verdict then froze that
+//    error in place. Pure translation would be harmless (it
+//    cancels in the relative measurement); scale / skew /
+//    rotation on any ancestor up to the scroll container is not.
+//  - the deferred-markdown placeholder (aria-busy) is plain text
+//    cut at 160 chars — its line grid (no paragraph margins, raw
+//    markdown syntax) is not the rendered body's.
+// While either state holds, the measurement waits it out on the
+// retry loop in BubbleText instead of taking a verdict it can
+// never revise at the same width.
+function clipMeasureBlocked(el: HTMLElement): boolean {
+  if (el.querySelector('[aria-busy="true"]')) return true;
+  let node: HTMLElement | null = el.parentElement;
+  while (node && !node.classList.contains("chat-scrollbar")) {
+    const transform = getComputedStyle(node).transform;
+    if (transform && transform !== "none") {
+      const parts = /matrix(?:3d)?\(([^)]+)\)/.exec(transform)?.[1]
+        ?.split(",")
+        .map(Number);
+      if (parts && parts.length >= 6) {
+        // matrix3d is column-major 4×4: scale/skew live at the
+        // same conceptual slots (m11, m12, m21, m22).
+        const is3d = transform.startsWith("matrix3d");
+        const a = parts[0] ?? 1;
+        const b = parts[1] ?? 0;
+        const c = (is3d ? parts[4] : parts[2]) ?? 0;
+        const d = (is3d ? parts[5] : parts[3]) ?? 1;
+        if (
+          Math.abs(a - 1) > 0.002 ||
+          Math.abs(d - 1) > 0.002 ||
+          Math.abs(b) > 0.002 ||
+          Math.abs(c) > 0.002
+        ) {
+          return true;
+        }
+      }
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+// Gradient band width: the fade starts ~122px from the bubble's
+// content right edge and is fully opaque by the capsule's left
+// edge, then stays opaque underneath the capsule to its right
+// edge (see the design note above).
+const EXPAND_FADE_WIDTH = 128;
 function BubbleText({
   body,
   names,
@@ -1357,6 +1506,7 @@ function BubbleText({
   waitForViewport,
   collapse,
   onExpand,
+  onOverflowChange,
 }: {
   body: string;
   names: string[];
@@ -1365,16 +1515,102 @@ function BubbleText({
   waitForViewport: boolean;
   collapse: boolean;
   onExpand: () => void;
+  // Reports the clamped verdict to the row, which turns the whole
+  // bubble into the expand tap target (pointer cursor + click).
+  onOverflowChange?: (overflow: boolean) => void;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
-  const [overflow, setOverflow] = useState(false);
+  // The measured clip: the exact pixel height (from the content's
+  // top) of the 8th rendered line's bottom edge, plus the width it
+  // was measured at. Null = not (yet) known to overflow.
+  const [clamp, setClamp] = useState<{ height: number; width: number } | null>(null);
+  const [linePx, setLinePx] = useState(20);
+  const overflow = clamp != null;
+  // Retry pump for a blocked measurement (see clipMeasureBlocked):
+  // bumping the tick re-renders this component so the layout
+  // effect below re-checks on the next frame — a parent re-render
+  // is NOT guaranteed to arrive (MarkdownBody swaps its content
+  // internally, and the entrance ends on the shell's own timer).
+  // The budget is generous against the entrance's worst case
+  // (stagger ≤ 320ms + pop delay 140ms + 420ms of pop ≈ 0.9s):
+  // 240 frame retries, then 400ms timer retries for a placeholder
+  // still waiting on the viewport queue; once the budget is spent
+  // the effect measures whatever is there rather than never
+  // clipping at all.
+  const measureRetries = useRef(0);
+  const [, setMeasureTick] = useState(0);
   useLayoutEffect(() => {
-    if (!collapse || overflow) return;
+    if (!collapse || clamp) return;
     const el = wrapRef.current;
     if (!el) return;
+    if (clipMeasureBlocked(el) && measureRetries.current < 300) {
+      measureRetries.current += 1;
+      if (measureRetries.current <= 240) {
+        const raf = requestAnimationFrame(() => setMeasureTick((t) => t + 1));
+        return () => cancelAnimationFrame(raf);
+      }
+      const timer = window.setTimeout(() => setMeasureTick((t) => t + 1), 400);
+      return () => window.clearTimeout(timer);
+    }
+    measureRetries.current = 0;
     const lh = parseFloat(getComputedStyle(el).lineHeight) || 20;
-    if (el.scrollHeight > lh * BUBBLE_MAX_LINES + 2) setOverflow(true);
+    setLinePx((prev) => (prev === lh ? prev : lh));
+    // Line boxes of the rendered content: walk the text nodes and
+    // group their Range rects by (rounded) top edge — each group
+    // is one visual line, its value the line's bottom edge,
+    // relative to the content's top. Inline runs with slightly
+    // different metrics on the same line share a top within 2px.
+    const origin = el.getBoundingClientRect().top;
+    const lineBottoms = new Map<number, number>();
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.textContent?.trim()) continue;
+      range.selectNodeContents(node);
+      for (const rect of Array.from(range.getClientRects())) {
+        if (rect.height === 0) continue;
+        const top = Math.round((rect.top - origin) / 2);
+        const bottom = rect.bottom - origin;
+        const prev = lineBottoms.get(top);
+        if (prev == null || bottom > prev) lineBottoms.set(top, bottom);
+      }
+    }
+    const lines = [...lineBottoms.entries()].sort((a, b) => a[0] - b[0]);
+    const eighth = lines[BUBBLE_MAX_LINES - 1];
+    if (lines.length > BUBBLE_MAX_LINES && eighth) {
+      setClamp({ height: eighth[1], width: el.clientWidth });
+    } else if (el.scrollHeight > lh * BUBBLE_MAX_LINES + 2) {
+      // No 9th text line, yet the content is taller than 8 line
+      // heights — the excess is block spacing / non-text blocks.
+      // Keep every rendered line; clip only what follows the last
+      // one so the affordance still appears (parity with the old
+      // scrollHeight verdict).
+      const last = lines[lines.length - 1];
+      setClamp({ height: last ? last[1] : lh * BUBBLE_MAX_LINES, width: el.clientWidth });
+    }
   });
+  // A width change invalidates the measured clip (the line grid
+  // reflows): clear the verdict and let the layout effect above
+  // re-measure at the new width. Clamping itself never changes
+  // the width, so this only fires on real reflows.
+  useEffect(() => {
+    if (!collapse) return;
+    const el = wrapRef.current;
+    if (!el) return;
+    let lastWidth = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      if (w !== lastWidth) {
+        lastWidth = w;
+        setClamp((prev) => (prev && prev.width !== w ? null : prev));
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [collapse]);
+  useEffect(() => {
+    onOverflowChange?.(collapse && overflow);
+  }, [collapse, overflow, onOverflowChange]);
   if (!collapse) {
     return (
       <MarkdownBody
@@ -1386,18 +1622,14 @@ function BubbleText({
       />
     );
   }
+  const fadeBase = onAccentBg ? "#0a84ff" : "var(--bubble-in)";
   return (
     <div className="relative">
       <div
         ref={wrapRef}
         style={
-          overflow
-            ? {
-                display: "-webkit-box",
-                WebkitBoxOrient: "vertical",
-                WebkitLineClamp: BUBBLE_MAX_LINES,
-                overflow: "hidden",
-              }
+          clamp
+            ? { maxHeight: clamp.height, overflow: "hidden" }
             : undefined
         }
       >
@@ -1410,26 +1642,47 @@ function BubbleText({
         />
       </div>
       {overflow && (
-        <button
-          type="button"
-          aria-label="展开全文"
-          title="展开全文"
-          onClick={(e) => {
-            e.stopPropagation();
-            onExpand();
-          }}
-          onPointerDown={(e) => e.stopPropagation()}
-          className="pressable absolute bottom-0 right-0 flex items-center justify-center rounded-full"
-          style={{
-            width: 22,
-            height: 22,
-            background: onAccentBg ? "rgba(255,255,255,0.25)" : "var(--surface-2)",
-            color: onAccentBg ? "#fff" : "var(--accent)",
-            boxShadow: "0 1px 4px rgba(0,0,0,0.18)",
-          }}
-        >
-          <Maximize2 size={12} />
-        </button>
+        <>
+          <div
+            aria-hidden="true"
+            data-expand-fade=""
+            className="pointer-events-none absolute"
+            style={{
+              bottom: 0,
+              right: -6,
+              width: EXPAND_FADE_WIDTH,
+              height: linePx,
+              background: `linear-gradient(to right, color-mix(in srgb, ${fadeBase} 0%, transparent), ${fadeBase} 64%)`,
+            }}
+          />
+          <button
+            type="button"
+            aria-label="展开全文"
+            title="展开全文"
+            onClick={(e) => {
+              e.stopPropagation();
+              onExpand();
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="pressable absolute flex items-center justify-center"
+            style={{
+              bottom: 0,
+              right: -6,
+              width: EXPAND_PILL_WIDTH,
+              height: EXPAND_PILL_HEIGHT,
+              // Load-bearing: the @layer base rule's button
+              // min-height: 2rem would otherwise stretch the
+              // capsule to 32px tall (same trap as .task-chip).
+              minHeight: 0,
+              borderRadius: EXPAND_PILL_HEIGHT / 2,
+              background: onAccentBg ? "rgba(255,255,255,0.25)" : "var(--surface)",
+              color: onAccentBg ? "#fff" : "var(--bubble-in-text)",
+              boxShadow: "0 1px 3px rgba(0,0,0,0.10)",
+            }}
+          >
+            <Maximize2 size={13} />
+          </button>
+        </>
       )}
     </div>
   );
@@ -1979,14 +2232,26 @@ function isBottomSheetViewport(): boolean {
   );
 }
 
-// The tapped element's rect (+ its corner radius), captured at click
+// The tapped element's rect (+ its corner radii), captured at click
 // time and handed to the sheet it opens.
 type ExpandOrigin = {
   left: number;
   top: number;
   width: number;
   height: number;
+  // Top-left corner radius only — kept for the media viewer, whose
+  // thumbnails are uniformly rounded. The panel expand animation
+  // must NOT use this single value for every corner: a chat bubble's
+  // top-left is its 4px "tail" corner while its other three corners
+  // are 20px, so growing a panel with the tail's radius on all four
+  // corners made the whole window fly with tiny corners even though
+  // both end states have large ones (CEO report, 2026-12-15).
   radius: number;
+  // Every corner's radius in TL / TR / BR / BL order, each capped
+  // by half the smaller side (rounded-full computes to a huge
+  // radius; the visible corner is the cap). expandFrames morphs
+  // each corner from its own origin radius to the panel's own.
+  radii: [number, number, number, number];
   // Live source element (media viewer): re-measured on close so the
   // shrink lands on the thumbnail's CURRENT rect even if the chat
   // scrolled/shifted while the preview was open, and hidden while
@@ -1994,19 +2259,39 @@ type ExpandOrigin = {
   el?: HTMLElement | null;
 };
 
+// One corner's computed radius (first token — corners here are
+// circular, so the horizontal component is the radius), capped so
+// a rounded-full element reads as its visible half-side corner.
+function cornerRadiusOf(value: string, width: number, height: number): number {
+  const radius = Number.parseFloat(value) || 0;
+  return Math.min(radius, width / 2, height / 2);
+}
+
+function cornerRadiiOf(
+  cs: CSSStyleDeclaration,
+  width: number,
+  height: number,
+): [number, number, number, number] {
+  return [
+    cornerRadiusOf(cs.borderTopLeftRadius, width, height),
+    cornerRadiusOf(cs.borderTopRightRadius, width, height),
+    cornerRadiusOf(cs.borderBottomRightRadius, width, height),
+    cornerRadiusOf(cs.borderBottomLeftRadius, width, height),
+  ];
+}
+
 function captureExpandOrigin(el: Element | null | undefined): ExpandOrigin | null {
   if (!el) return null;
   const rect = el.getBoundingClientRect();
   if (!rect.width || !rect.height) return null;
-  const radius = Number.parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0;
+  const radii = cornerRadiiOf(getComputedStyle(el), rect.width, rect.height);
   return {
     left: rect.left,
     top: rect.top,
     width: rect.width,
     height: rect.height,
-    // rounded-full computes to a huge radius; the visible corner is
-    // capped by half the smaller side.
-    radius: Math.min(radius, rect.width / 2, rect.height / 2),
+    radius: radii[0],
+    radii,
     el: el instanceof HTMLElement ? el : null,
   };
 }
@@ -2048,6 +2333,46 @@ function captureAddMemberExpandOrigin(
 // loaded yet fills in inside the open popup through the popup's
 // own query / image-cache logic, unchanged.
 
+// The EXPAND_EASING cubic-bezier(0.32, 0.72, 0, 1) evaluated at a
+// raw time fraction: solve Bx(t) = x for t (Newton, bisection
+// fallback), then return By(t). expandFrames bakes this curve into
+// sampled keyframes so the corner radius can follow it exactly.
+function expandEaseAt(x: number): number {
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  const [x1, y1, x2, y2] = [0.32, 0.72, 0, 1];
+  const bx = (t: number) =>
+    3 * (1 - t) * (1 - t) * t * x1 + 3 * (1 - t) * t * t * x2 + t * t * t;
+  const by = (t: number) =>
+    3 * (1 - t) * (1 - t) * t * y1 + 3 * (1 - t) * t * t * y2 + t * t * t;
+  const dbx = (t: number) =>
+    3 * (1 - t) * (1 - 3 * t) * x1 + 3 * t * (2 - 3 * t) * x2 + 3 * t * t;
+  let t = x;
+  for (let i = 0; i < 8; i++) {
+    const err = bx(t) - x;
+    if (Math.abs(err) < 1e-6) return by(t);
+    const slope = dbx(t);
+    if (Math.abs(slope) < 1e-6) break;
+    t -= err / slope;
+    if (t < 0 || t > 1) break;
+  }
+  let lo = 0;
+  let hi = 1;
+  t = x;
+  for (let i = 0; i < 24; i++) {
+    if (bx(t) < x) lo = t;
+    else hi = t;
+    t = (lo + hi) / 2;
+  }
+  return by(t);
+}
+
+function expandShadowAt(e: number): string {
+  // TASK_PANEL_SHADOW with its alphas scaled by the eased progress,
+  // so the shadow eases in/out with the travel instead of popping.
+  return `0 24px 85px rgba(0, 0, 0, ${0.28 * e}), 0 4px 16px rgba(0, 0, 0, ${0.12 * e})`;
+}
+
 function expandFrames(
   panel: HTMLElement,
   origin: ExpandOrigin,
@@ -2060,28 +2385,62 @@ function expandFrames(
   const y = origin.top + (origin.height - target.height) / 2 - target.top;
   const sx = origin.width / target.width;
   const sy = origin.height / target.height;
-  const cs = getComputedStyle(panel);
-  const endRadius =
-    `${cs.borderTopLeftRadius} ${cs.borderTopRightRadius} ` +
-    `${cs.borderBottomRightRadius} ${cs.borderBottomLeftRadius}`;
-  return [
-    {
-      transform: `translate(${x}px, ${y}px) scale(${sx}, ${sy})`,
-      // Counter-scaled so the visible corner matches the tapped
-      // element's radius at the start, then morphs to the panel's.
-      borderRadius: `${origin.radius / sx}px / ${origin.radius / sy}px`,
+  const endRadii = cornerRadiiOf(
+    getComputedStyle(panel),
+    target.width,
+    target.height,
+  );
+  // Corner-radius morph (CEO, 2026-12-15): the old two-keyframe
+  // version took the SINGLE top-left radius of the origin for all
+  // four corners — a chat bubble's top-left is its 4px tail, so the
+  // full-text window flew with ~4px corners although the bubble
+  // (20px) and the window (16px) both have large corners. And even
+  // with the right radius, two keyframes cannot keep the VISIBLE
+  // corner on the line between the two end states: the browser
+  // interpolates the applied (counter-scaled) radius and the scale
+  // separately, so the visible radius — their product — bulges off
+  // that line whenever sx ≠ sy. The frames are therefore sampled
+  // along the expand easing: at each eased progress e the transform
+  // is the e-interpolation of the two end transforms, the visible
+  // radius of EACH corner is the e-interpolation of that corner's
+  // origin radius and the panel's own radius for that corner, and
+  // the applied radius is that visible radius counter-scaled by
+  // the CURRENT scale — so every corner's visible radius travels
+  // monotonically from the bubble's state to the window's state.
+  const originRadii = origin.radii ?? [
+    origin.radius,
+    origin.radius,
+    origin.radius,
+    origin.radius,
+  ];
+  const STEPS = 20;
+  const frames: Keyframe[] = [];
+  for (let i = 0; i <= STEPS; i++) {
+    const raw = i / STEPS;
+    const e = expandEaseAt(raw);
+    const curSx = sx + (1 - sx) * e;
+    const curSy = sy + (1 - sy) * e;
+    const visible = originRadii.map(
+      (r, c) => r + (endRadii[c]! - r) * e,
+    );
+    frames.push({
+      transform:
+        e === 1
+          ? "none"
+          : `translate(${x * (1 - e)}px, ${y * (1 - e)}px) scale(${curSx}, ${curSy})`,
+      borderRadius:
+        `${visible[0]! / curSx}px ${visible[1]! / curSx}px ` +
+        `${visible[2]! / curSx}px ${visible[3]! / curSx}px / ` +
+        `${visible[0]! / curSy}px ${visible[1]! / curSy}px ` +
+        `${visible[2]! / curSy}px ${visible[3]! / curSy}px`,
       // The media viewer (task 137) grows the image/video element
       // itself — no panel, so no shadow to ease in or out.
-      ...(withShadow ? { boxShadow: TASK_PANEL_SHADOW_TRANSPARENT } : {}),
+      ...(withShadow ? { boxShadow: expandShadowAt(e) } : {}),
       opacity: 1,
-    },
-    {
-      transform: "none",
-      borderRadius: endRadius,
-      ...(withShadow ? { boxShadow: TASK_PANEL_SHADOW } : {}),
-      opacity: 1,
-    },
-  ];
+      offset: raw,
+    });
+  }
+  return frames;
 }
 
 // Media viewer frames (task 137 follow-up, CEO 2026-12-11): chat
@@ -2259,8 +2618,19 @@ function useExpandAnimation(
     const morph = !slideFromBottom ? morphRef?.current : null;
     const morphOpacity = morph ? getComputedStyle(morph).opacity : "0";
     animations.current.forEach((animation) => animation.cancel());
-    const reverseFrames = [...frames].reverse();
-    reverseFrames[0] = start;
+    // expandFrames now returns sampled frames with explicit
+    // offsets (see its corner-morph note): reversing the ARRAY is
+    // not enough — each frame's offset must mirror too, or WAAPI
+    // gets descending offsets and drops the animation. The sampled
+    // close then retraces the open's per-corner radius morph in
+    // reverse, landing each corner back on the origin's own radius.
+    const reverseFrames: Keyframe[] = frames
+      .map(({ offset, ...frame }) => ({
+        ...frame,
+        offset: offset == null ? undefined : 1 - offset,
+      }))
+      .reverse();
+    reverseFrames[0] = { ...start, offset: 0 };
     // With a morph face, content and avatar face crossfade over the
     // same window (a short hold first, so the card starts shrinking
     // as itself, then gradually becomes the avatar; the face is fully
@@ -2441,7 +2811,7 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
       const reverseFrames: Keyframe[] = frames.map(({ offset, ...frame }) => ({
         ...frame, offset: offset == null ? undefined : 1 - offset,
       })).reverse();
-      reverseFrames[0] = start;
+      reverseFrames[0] = { ...start, offset: 0 };
       animations.current = [
         ...animateTaskPanel(
           surface, modal, reverseFrames,
@@ -2789,15 +3159,40 @@ const naturalSizeCache = new Map<string, NaturalSize>();
 // measured sizes survive in localStorage and the next open renders the
 // final geometry immediately. Bounded: oldest entries drop past 400.
 const NATURAL_SIZE_STORE_KEY = "musekong-media-sizes-v1";
+// Poison guard (CEO report, 2026-12-15): a stored size is trusted
+// only when both dimensions are plausibly a real image. The CEO's
+// desktop profile carried a 2x2 entry under an original's blob key
+// (written by an earlier build generation); the viewer pinned its
+// slide box to min(2px, …) = 2px, so the thumbnail and the loading
+// original were squeezed into a 2px dot at screen centre for the
+// whole download — and on his link the multi-MB original stays "in
+// flight" long enough that the dot looked permanent. Every fresh-
+// profile test passed because the poison lives in localStorage,
+// not in code or data. Real content in this app is never smaller:
+// stored thumbnails are up to 640px on the long side and originals
+// are larger still, so anything under 16px on either side is a
+// spacer/placeholder measurement, not an image size. Filtering at
+// BOTH ends — hydration drops stored poison (the profile heals on
+// the next open, no manual cache clearing) and the writer refuses
+// to record a new one.
+const MIN_PLAUSIBLE_NATURAL_PX = 16;
+function isPlausibleNaturalSize(size: NaturalSize | null | undefined): boolean {
+  return (
+    !!size &&
+    size.w >= MIN_PLAUSIBLE_NATURAL_PX &&
+    size.h >= MIN_PLAUSIBLE_NATURAL_PX
+  );
+}
 try {
   const raw = window.localStorage.getItem(NATURAL_SIZE_STORE_KEY);
   if (raw) {
     for (const [url, size] of Object.entries(JSON.parse(raw) as Record<string, NaturalSize>)) {
-      if (size && size.w > 0 && size.h > 0) naturalSizeCache.set(url, size);
+      if (isPlausibleNaturalSize(size)) naturalSizeCache.set(url, size);
     }
   }
 } catch { /* storage unavailable: session cache only */ }
 function rememberNaturalSize(url: string, size: NaturalSize) {
+  if (!isPlausibleNaturalSize(size)) return;
   naturalSizeCache.set(url, size);
   try {
     const entries = [...naturalSizeCache.entries()].slice(-400);
@@ -2823,6 +3218,15 @@ function mediaBox(
 function useTimelineImage(media: Media) {
   const ref = useRef<HTMLButtonElement>(null);
   const [nearViewport, setNearViewport] = useState(false);
+  // Weak-network priority (CEO, 2026-12-15): a second observer
+  // with NO margin tracks what is actually on screen right now.
+  // Near-viewport thumbnails (600px ring) fetch at "background"
+  // tier; the moment one enters the viewport it is boosted to
+  // "visible" tier — ahead of the near ring, concurrency-capped,
+  // still behind the viewer's foreground/neighbour originals.
+  // Scrolling away demotes nothing (a started fetch finishes; the
+  // scheduler's caps keep the visible set first in practice).
+  const [inViewport, setInViewport] = useState(false);
   // Task 162: the bubble renders the stored compressed WebP
   // thumbnail, never the original bytes; media.url/blobKey (the
   // original) are only for the preview / copy paths. Thumbnails are
@@ -2848,10 +3252,33 @@ function useTimelineImage(media: Media) {
     observer.observe(element);
     return () => observer.disconnect();
   }, [media.blobKey, media.url, nearViewport]);
+  useEffect(() => {
+    if (!media.blobKey || !media.url) return;
+    const element = ref.current;
+    if (!element || typeof IntersectionObserver === "undefined") {
+      setInViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) setInViewport(entry.isIntersecting);
+    }, { root: element.closest(".chat-scrollbar"), rootMargin: "0px" });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [media.blobKey, media.url]);
   const cachedSrc = useCachedImageSrc(
     bubbleKey,
     !bubbleKey || nearViewport ? bubbleUrl : null,
+    inViewport ? "visible" : "background",
   );
+  // 预加载原图 (CEO, 2026-12-15): with the setting on, an image
+  // whose thumbnail is on screen warms its original bytes on idle
+  // time at prefetch priority (imageCache decides — the module
+  // flag mirrors the saved setting, default off, and the fetch
+  // never competes with visible thumbnails or the viewer).
+  useEffect(() => {
+    if (!nearViewport || media.kind !== "image") return;
+    prefetchOriginalImage(media.blobKey, media.url);
+  }, [nearViewport, media.kind, media.blobKey, media.url]);
   return { ref, src: cachedSrc };
 }
 
@@ -2934,8 +3361,33 @@ function VideoMedia({
     media.url ? (naturalSizeCache.get(media.url) ?? null) : null,
   );
   const box = mediaBox(natural, 16 / 9);
+  // Weak-network gate (CEO, 2026-12-15): a video bubble used to
+  // fetch its metadata the moment it mounted — every video in a
+  // long history competed with the visible thumbnails on a lossy
+  // link. The source now attaches only when the bubble approaches
+  // the viewport (same 600px ring as image thumbnails); off-screen
+  // videos hold their black box and fetch nothing.
+  const videoWrapRef = useRef<HTMLDivElement>(null);
+  const [videoNear, setVideoNear] = useState(false);
+  useEffect(() => {
+    if (videoNear) return;
+    const element = videoWrapRef.current;
+    if (!element || typeof IntersectionObserver === "undefined") {
+      setVideoNear(true);
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        observer.disconnect();
+        setVideoNear(true);
+      }
+    }, { root: element.closest(".chat-scrollbar"), rootMargin: "600px 0px" });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [videoNear]);
   return (
     <div
+      ref={videoWrapRef}
       data-media-thumb={media.blobKey ?? media.url ?? media.name}
       className="relative overflow-hidden rounded-2xl"
       style={{
@@ -2948,7 +3400,7 @@ function VideoMedia({
     >
       <div className="relative w-full" style={{ aspectRatio: String(box.ratio) }}>
         <video
-          src={media.url}
+          src={videoNear ? media.url : undefined}
           preload="metadata"
           playsInline
           className="absolute inset-0 h-full w-full object-cover"
@@ -3033,7 +3485,10 @@ const MediaCard = memo(function MediaCard({
         <p className="mb-1.5 flex items-center gap-1.5 truncate text-xs font-medium" style={{ color: "var(--dim-2)" }}>
           <FileText size={13} /> {media.name}
         </p>
-        <audio src={media.url} controls preload="metadata" className="w-full" style={{ height: 36 }} />
+        {/* preload="none" (weak-network pass, 2026-12-15): a long
+            history's audio bubbles must not each pull metadata on
+            mount; the file loads when the user presses play. */}
+        <audio src={media.url} controls preload="none" className="w-full" style={{ height: 36 }} />
       </div>
     ) : (
       <MediaPlaceholder media={media} isCeo={isCeo} />
@@ -3922,7 +4377,7 @@ const MessageRow = memo(function MessageRow({
   deferMarkdown: boolean;
   lazyStartupMarkdown: boolean;
   collapseLongText: boolean;
-  onShowFullText: (message: Message) => void;
+  onShowFullText: (message: Message, origin?: ExpandOrigin | null) => void;
   flash: boolean;
   onOpenMember: (member: Member, origin?: ExpandOrigin | null) => void;
   onAvatarMenu: (e: { clientX: number; clientY: number }, member: Member) => void;
@@ -3971,10 +4426,48 @@ const MessageRow = memo(function MessageRow({
   // chip opens no message menu, and every menu item （引用 / 复制 /
   // 删除 / …) acts on this one message only, not on the sender's
   // whole run or the conversation around it.
+  // Whole-bubble expand (CEO, 2026-12-15): a clamped long-text
+  // bubble is itself the tap target for the full-text popup —
+  // pointer cursor on hover, and a clean tap anywhere on it opens
+  // the popup. Text selection is untouched: the discriminator is
+  // the press itself — a press that travelled is a selection drag,
+  // never a tap; a micro-drag that created a selection where the
+  // bubble held none at press-down is likewise left alone (a tap
+  // landing inside an OLD selection still opens: the browser
+  // collapses that selection itself). Links and buttons inside
+  // the bubble keep their own behaviour, and the click trailing a
+  // long press (which opened the context menu) is swallowed.
+  const [textOverflow, setTextOverflow] = useState(false);
+  const bubblePressRef = useRef<{ x: number; y: number; hadSelection: boolean } | null>(null);
+  const bubbleHoldsSelection = () => {
+    const bubble = textBubbleRef.current;
+    const sel = window.getSelection();
+    return Boolean(
+      sel &&
+        !sel.isCollapsed &&
+        bubble &&
+        ((sel.anchorNode != null && bubble.contains(sel.anchorNode)) ||
+          (sel.focusNode != null && bubble.contains(sel.focusNode))),
+    );
+  };
+  const handleBubbleClick = (e: React.MouseEvent) => {
+    if (!textOverflow) return;
+    if (bubbleLongPress.consumeLongPressClick()) return;
+    if ((e.target as Element).closest("a, button")) return;
+    const start = bubblePressRef.current;
+    if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 6) return;
+    if (start && !start.hadSelection && bubbleHoldsSelection()) return;
+    onShowFullText(message, captureExpandOrigin(textBubbleRef.current));
+  };
   const bubbleMenuProps = {
     ...bubbleLongPress.handlers,
     onPointerDown: (e: React.PointerEvent) => {
       touchPressRef.current = e.pointerType === "touch";
+      bubblePressRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        hadSelection: bubbleHoldsSelection(),
+      };
       if (!(e.target as Element).closest("[data-selecting-message]")) {
         bubbleLongPress.handlers.onPointerDown(e);
       }
@@ -4090,6 +4583,7 @@ const MessageRow = memo(function MessageRow({
                   ref={textBubbleRef}
                   className="long-press-target min-w-0 max-w-full px-3.5 py-2 text-sm leading-snug"
                   {...bubbleMenuProps}
+                  onClick={handleBubbleClick}
                   style={{
                     background: isCeo
                       ? "linear-gradient(180deg, #2f9bff, #0a84ff)"
@@ -4101,9 +4595,12 @@ const MessageRow = memo(function MessageRow({
                     // members, top-right for the CEO.
                     borderTopLeftRadius: isCeo ? 20 : 4,
                     borderTopRightRadius: isCeo ? 4 : 20,
+                    // A clamped bubble is a tap target (see
+                    // handleBubbleClick): the pointer cursor says so.
+                    cursor: textOverflow ? "pointer" : undefined,
                   }}
                 >
-                  <BubbleText body={message.body} names={mentionNames} onAccentBg={isCeo} deferInitial={deferMarkdown} waitForViewport={lazyStartupMarkdown} collapse={collapseLongText} onExpand={() => onShowFullText(message)} />
+                  <BubbleText body={message.body} names={mentionNames} onAccentBg={isCeo} deferInitial={deferMarkdown} waitForViewport={lazyStartupMarkdown} collapse={collapseLongText} onExpand={() => onShowFullText(message, captureExpandOrigin(textBubbleRef.current))} onOverflowChange={setTextOverflow} />
                 </div>
               )}
             </>
@@ -4185,12 +4682,22 @@ const MessageRow = memo(function MessageRow({
 // the exact image.
 // Strip cells (CEO 2026-12-14, resized the same day): fixed 120px
 // squares — 0.8× the 150px the enlarged strip shipped with earlier
-// that day — laid out in a SINGLE row that never wraps. The strip
-// caps at 362px (453 × 0.8) or the message column width, whichever
-// is smaller, and scrolls horizontally when a batch overflows it
-// (touch pan, mouse-wheel and mouse-drag alike, no visible
-// scrollbar — see HStrip), so a large batch never stretches the
-// bubble or squeezes the cells. This is the shared row for every
+// that day — laid out in a SINGLE row that never wraps, and scroll
+// horizontally when a batch overflows (touch pan, mouse-wheel and
+// mouse-drag alike, no visible scrollbar — see HStrip), so a large
+// batch never squeezes the cells. Strip width (CEO 2026-12-15):
+// the strip sizes to its cells (fit-content) up to the SAME cap as
+// a text bubble — the message column's .bubble-cap width (phones:
+// 95% of the middle region beside the avatar column; desktop:
+// min(950px, 65%), the CEO's right avatar column included exactly
+// as the bubble cap already accounts for it). The old fixed 362px
+// cap — barely three cells — is gone: a batch wider than the cap
+// fills the full bubble width and scrolls inside it, a batch that
+// fits (two cells, say) is exactly its cells wide with no scroll
+// box at all. The strip's width is its own: the text bubble of the
+// same send is a separate row, and neither row's width influences
+// the other's — a short text never shrinks the strip, a long one
+// never stretches a small batch. This is the shared row for every
 // sender — the grouping above is sender-agnostic, so a member's
 // multi-image batch renders exactly like the CEO's.
 
@@ -4531,7 +5038,12 @@ const ImageGridRow = memo(function ImageGridRow({
           elementRef={gridWrapRef}
           className="flex gap-1.5"
           style={{
-            width: "min(362px, 100%)",
+            // Width follows the cells up to the column cap (the
+            // .bubble-cap on the parent column): fit-content keeps
+            // a small batch exactly as wide as its images — no
+            // empty scroll box — while maxWidth caps a large batch
+            // at the full bubble width, where it scrolls inside.
+            width: "fit-content",
             maxWidth: "100%",
             paddingBottom: 2,
             // Task 96: same upper layer as the text bubble — the
@@ -4632,7 +5144,8 @@ const ImageGridRow = memo(function ImageGridRow({
 //     no broken-image icon, no filename (alt is empty, the <img>
 //     stays invisible until its bytes land).
 // Kept from before: thumbnail-first display with the original
-// preloaded once and swapped in (task 162), the 「原图加载中」 pill
+// swapped in once it lands (task 162; since 2026-12-15 both images
+// resolve through the stable-key byte cache — see ViewerSlide), the 「原图加载中」 pill
 // (task 165), the grow-out-of-thumbnail entrance (task 137), the
 // browser-native image menu (task 160续2), clamped ends and the
 // 「N / 总数」 position pill.
@@ -4647,6 +5160,13 @@ const VIEWER_GLASS: React.CSSProperties = {
   boxShadow: "0 4px 18px rgba(0,0,0,0.28)",
 };
 const VIEWER_GREY = "#d3d3d8";
+// Rescue window for a DEAD byte read (weak-network pass,
+// 2026-12-15): if the resumable engine has delivered zero bytes
+// after this long, the connection is treated as hung and the
+// browser image loader rescues the slide in parallel. When bytes
+// are merely slow, no rescue starts — a second full download
+// would compete with the first on the same weak link.
+const VIEWER_ORIGINAL_STALL_MS = 10_000;
 
 function viewerMediaKey(m: Media): string {
   return m.blobKey ?? m.url ?? m.name;
@@ -4724,14 +5244,26 @@ function TextDocView({ url, name }: { url: string; name: string }) {
     | { phase: "ready"; text: string }
     | { phase: "error" }
   >({ phase: "loading" });
+  // Real download progress on weak links (CEO, 2026-12-15): the
+  // bytes come through the resumable engine (Range resume +
+  // stall detection + backoff retries), and the loading state
+  // shows the actual percent once the total is known.
+  const [loadProgress, setLoadProgress] = useState<{ loaded: number; total: number | null }>({
+    loaded: 0,
+    total: null,
+  });
   useEffect(() => {
     let cancelled = false;
     setState({ phase: "loading" });
+    setLoadProgress({ loaded: 0, total: null });
     (async () => {
       try {
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const buf = await res.arrayBuffer();
+        const blob = await fetchFileResumable(url, {
+          onProgress: (loaded, total) => {
+            if (!cancelled) setLoadProgress({ loaded, total });
+          },
+        });
+        const buf = await blob.arrayBuffer();
         if (cancelled) return;
         const bytes = new Uint8Array(buf);
         let text: string;
@@ -4759,13 +5291,29 @@ function TextDocView({ url, name }: { url: string; name: string }) {
     };
   }, [url]);
   if (state.phase === "loading") {
+    const pct =
+      loadProgress.total && loadProgress.total > 0
+        ? Math.min(99, Math.floor((loadProgress.loaded / loadProgress.total) * 100))
+        : null;
     return (
       <div
-        className="flex min-h-0 w-full flex-1 items-center justify-center text-sm"
+        className="flex min-h-0 w-full flex-1 flex-col items-center justify-center gap-2 text-sm"
         style={{ color: "var(--dim)" }}
         aria-busy="true"
       >
-        正在加载…
+        <span>{pct != null ? `正在加载 ${pct}%` : "正在加载…"}</span>
+        {pct != null && (
+          <span
+            aria-hidden="true"
+            className="block h-1 w-40 overflow-hidden rounded-full"
+            style={{ background: "var(--border)" }}
+          >
+            <span
+              className="block h-full rounded-full"
+              style={{ width: `${pct}%`, background: "var(--accent)", transition: "width 200ms ease" }}
+            />
+          </span>
+        )}
       </div>
     );
   }
@@ -4811,86 +5359,171 @@ const ViewerSlide = memo(function ViewerSlide({
   media,
   active,
   near,
+  neighboursReady,
   zoom,
   zoomAnim,
   registerEl,
   onOriginalState,
+  onMediaReady,
 }: {
   media: Media;
   active: boolean;
   // Current ±1: only these preload their original bytes; farther
   // slides show the thumbnail (or grey) until they approach.
   near: boolean;
+  // Neighbour media (video/audio) may only mount their source once
+  // the CURRENT item is ready — the current original loads first,
+  // the left/right originals immediately after, never in parallel
+  // competition (CEO, 2026-12-15). Image neighbours need no such
+  // gate: the imageCache scheduler orders them itself (current =
+  // foreground tier, ±1 = neighbour tier right behind it).
+  neighboursReady: boolean;
   zoom: ViewerZoom | null;
   zoomAnim: boolean;
   registerEl: (key: string, el: HTMLElement | null) => void;
   onOriginalState: (key: string, loading: boolean, failed: boolean) => void;
+  onMediaReady: (key: string) => void;
 }) {
   const key = viewerMediaKey(media);
   const thumbSrc =
     media.kind === "image" && media.thumbUrl ? media.thumbUrl : null;
-  const [src, setSrc] = useState<string | null>(
-    media.kind === "image" ? (thumbSrc ?? media.url) : null,
-  );
-  const [imgLoaded, setImgLoaded] = useState(false);
+  const thumb = useCachedImageSrc(media.thumbBlobKey, thumbSrc);
+  const [original, setOriginal] = useState<string | null>(null);
   const [originalFailed, setOriginalFailed] = useState(false);
   const [originalLoaded, setOriginalLoaded] = useState(false);
+  const [imgLoaded, setImgLoaded] = useState(false);
   const [, setNaturalTick] = useState(0);
-  // The in-flight preload Image is held in a ref for the whole
-  // download: an unreferenced `new Image()` whose only handlers are
-  // closures can be garbage-collected mid-load by some engines,
-  // which silently strands the load (no onload, no onerror).
-  const preloadRef = useRef<HTMLImageElement | null>(null);
+  const latestUrl = useRef(media.url);
+  useLayoutEffect(() => { latestUrl.current = media.url; }, [media.url]);
 
+  // Once requested, retain this slide's original through navigation.
+  // Polling can refresh a signature without changing the image identity.
+  const [requested, setRequested] = useState(near);
+  useEffect(() => { if (near) setRequested(true); }, [near]);
+  // Becoming the current slide upgrades this original's in-flight
+  // fetch to foreground in place (it may have started at neighbour
+  // tier while it was still a ±1 slide).
   useEffect(() => {
-    if (media.kind !== "image" || !media.url || !thumbSrc || !near) return;
-    if (originalLoaded || originalFailed) return;
+    if (active && media.blobKey) {
+      boostCachedImagePriority(media.blobKey, "foreground");
+    }
+  }, [active, media.blobKey]);
+  const originalKey = media.kind === "image" && media.url
+    ? media.blobKey ?? media.url
+    : null;
+  // Manual retry counter (weak-network pass, 2026-12-15): bumping
+  // it re-runs the load effect after a total failure; the effect
+  // clears the failure record first, and the engine RESUMES from
+  // whatever partial bytes survived — a retry never restarts a
+  // multi-MB original from zero.
+  const [retryNonce, setRetryNonce] = useState(0);
+  useEffect(() => {
+    const url = latestUrl.current;
+    if (!requested || !originalKey || !url) return;
+    const blobKey = media.blobKey;
     let cancelled = false;
-    const preload = new Image();
-    preloadRef.current = preload;
-    preload.onload = () => {
+    let timer: number | undefined;
+    let held: ReturnType<typeof acquireImage> | undefined;
+    const probe = new Image();
+    const preload = (src: string) => new Promise<boolean>((resolve) => {
+      probe.onload = () => resolve(true);
+      probe.onerror = () => resolve(false);
+      probe.src = src;
+    });
+
+    void (async () => {
+      if (blobKey) {
+        if (retryNonce > 0) clearImageFailure(blobKey);
+        // Priority (CEO, 2026-12-15): the current slide's
+        // original is "foreground" — it pauses every other image
+        // fetch in the app until it lands; ±1 neighbours are
+        // "neighbour" — they start the moment the foreground
+        // drains, still ahead of all background traffic. See
+        // imageCache's priority scheduler. The engine itself is
+        // resumable (Range resume + stall abort + backoff), so
+        // this promise is the primary path, not a race to beat.
+        const enginePromise = resolveCachedImage(
+          blobKey,
+          url,
+          active ? "foreground" : "neighbour",
+        );
+        let bytes: Blob | null = null;
+        const stallMark = await Promise.race([
+          enginePromise.then((b) => {
+            bytes = b;
+            return "settled" as const;
+          }),
+          new Promise<"stall">((resolve) => {
+            timer = window.setTimeout(() => resolve("stall"), VIEWER_ORIGINAL_STALL_MS);
+          }),
+        ]);
+        window.clearTimeout(timer);
+        if (cancelled) return;
+        if (stallMark === "stall") {
+          const progress = getImageLoadProgress(blobKey);
+          if (progress && progress.loaded > 0) {
+            // Bytes ARE flowing, just slowly: never start a
+            // competing second download on a weak link — wait
+            // for the engine (its progress drives the pill).
+            bytes = await enginePromise;
+            if (cancelled) return;
+          } else {
+            // Zero bytes after the whole stall window: the
+            // connection is dead or hung, so the engine's bytes
+            // are not competing — rescue with the browser-native
+            // preload, and stop the hung engine fetch once the
+            // rescue lands (its partial stays for later resumes).
+            const direct = latestUrl.current ?? url;
+            const rescued = await preload(direct);
+            if (cancelled) return;
+            if (rescued) {
+              setOriginal(probe.src);
+              abortCachedImageFetch(blobKey);
+              return;
+            }
+            bytes = await enginePromise;
+            if (cancelled) return;
+          }
+        } else {
+          bytes = await enginePromise;
+          if (cancelled) return;
+        }
+        if (bytes) {
+          held = acquireImage(bytes);
+          const ok = await preload(held.src);
+          if (cancelled) return;
+          // A transparent 2x2 placeholder passes both MIME and load.
+          // Recheck suspicious bytes against the source, allowing real
+          // tiny images when the signed URL confirms them.
+          if (ok && isPlausibleNaturalSize({ w: probe.naturalWidth, h: probe.naturalHeight })) {
+            setOriginal(held.src);
+            return;
+          }
+          held.release();
+          held = undefined;
+          void discardCachedImage(blobKey, bytes);
+        }
+      }
+      const direct = latestUrl.current ?? url;
+      const ok = await preload(direct);
       if (cancelled) return;
-      preloadRef.current = null;
-      setOriginalLoaded(true);
-      setSrc(media.url);
-    };
-    preload.onerror = () => {
-      if (cancelled) return;
-      preloadRef.current = null;
-      setOriginalFailed(true);
-    };
-    preload.src = media.url;
+      if (ok) setOriginal(probe.src);
+      else setOriginalFailed(true);
+    })();
     return () => {
       cancelled = true;
-      if (preloadRef.current === preload) preloadRef.current = null;
+      window.clearTimeout(timer);
+      probe.onload = probe.onerror = null;
+      held?.release();
     };
-  }, [media.kind, media.url, thumbSrc, near, originalLoaded, originalFailed]);
+    // `active` is read at effect start for the tier; activation
+    // upgrades an in-flight fetch separately (boost effect above).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requested, originalKey, media.blobKey, retryNonce]);
 
-  const originalLoading =
-    media.kind === "image" &&
-    !!media.url &&
-    !originalLoaded &&
-    !originalFailed &&
-    // With a thumbnail, the original rides the preload above and
-    // this stays true until it lands. Without one (member-delivered
-    // images carry no thumbnail) the displayed <img> IS the
-    // original, so its own not-yet-loaded state is the signal —
-    // requiring thumbSrc here once left that path reporting "not
-    // loading" for the whole download: the viewer sat on a bare
-    // grey block with no 「原图加载中」 pill on any platform (CEO
-    // report, 2026-12-15: noticed on desktop, where the big
-    // thumbnail-less deliveries are the images he opens).
-    (!!thumbSrc || !imgLoaded);
-  // The pill is rendered by the ACTIVE SLIDE itself, as a pure
-  // function of this same state (2026-12-15 rework): it used to be
-  // reported up to MediaViewer through an effect + key match and
-  // shown after a 150ms anti-flash timer — on the desktop client
-  // that chain dropped the signal for WITH-thumbnail images (the
-  // thumbnail showed, the original swapped in seconds later, and
-  // no pill ever appeared, while the same image on mobile showed
-  // it). The slide's own state is the one that drives the swap, so
-  // an indicator derived from it cannot disagree with what is on
-  // screen; the fade-in animation alone smooths fast loads.
+  const src = originalFailed ? thumb : original ?? thumb;
+  const originalLoading = media.kind === "image" && !!media.url &&
+    !originalLoaded && !originalFailed;
   useEffect(() => {
     if (active) onOriginalState(key, originalLoading, originalFailed);
   }, [active, key, originalLoading, originalFailed, onOriginalState]);
@@ -4993,7 +5626,7 @@ const ViewerSlide = memo(function ViewerSlide({
             }}
             onLoad={(e) => {
               setImgLoaded(true);
-              if (src === media.url) {
+              if (original && e.currentTarget.currentSrc === original) {
                 setOriginalLoaded(true);
                 const sizeKey = media.blobKey ?? media.url;
                 if (sizeKey) {
@@ -5006,12 +5639,7 @@ const ViewerSlide = memo(function ViewerSlide({
               }
             }}
             onError={() => {
-              if (thumbSrc && src !== thumbSrc) {
-                setSrc(thumbSrc);
-                setOriginalFailed(true);
-              } else if (!thumbSrc && src === media.url) {
-                setOriginalFailed(true);
-              }
+              if (original && src === original) setOriginalFailed(true);
             }}
           />
         </div>
@@ -5024,14 +5652,21 @@ const ViewerSlide = memo(function ViewerSlide({
           style={{ background: "#000", lineHeight: 0, ...boxStyle }}
         >
           <video
-            // Only the current slide carries a source: neighbours
-            // never decode or play off-screen, and switching away
-            // stops playback by unmounting the source.
-            src={active ? media.url : undefined}
+            // The current slide plays first and alone; its ±1
+            // neighbours mount a source at preload="auto" only once
+            // the current item is ready (neighboursReady), so their
+            // original files buffer right behind it instead of
+            // competing with it in parallel (CEO, 2026-12-15).
+            // Farther slides carry no source: they never decode or
+            // play off-screen, and switching away stops playback by
+            // unmounting the source.
+            src={active || (near && neighboursReady) ? media.url : undefined}
             controls={active}
             autoPlay={active}
             playsInline
-            preload={active ? "auto" : "none"}
+            preload={active || (near && neighboursReady) ? "auto" : "none"}
+            onCanPlay={() => { if (active) onMediaReady(key); }}
+            onError={() => { if (active) onMediaReady(key); }}
             className="block max-h-[calc(100dvh-168px)] w-full max-w-[calc(100vw-32px)]"
             style={natural ? { height: "100%" } : undefined}
             onLoadedMetadata={(e) => {
@@ -5067,10 +5702,13 @@ const ViewerSlide = memo(function ViewerSlide({
             <FileText size={16} /> {media.name}
           </p>
           <audio
-            src={active ? media.url : undefined}
+            // Neighbour prefetch, same gated rule as the video slide.
+            src={active || (near && neighboursReady) ? media.url : undefined}
             controls={active}
             autoPlay={active}
-            preload={active ? "auto" : "none"}
+            preload={active || (near && neighboursReady) ? "auto" : "none"}
+            onCanPlay={() => { if (active) onMediaReady(key); }}
+            onError={() => { if (active) onMediaReady(key); }}
             className="w-full"
           />
         </div>
@@ -5187,6 +5825,18 @@ function MediaViewer({
     },
     [],
   );
+  // Neighbour gating (CEO, 2026-12-15): video/audio neighbours hold
+  // their source until the current item can play (or errors out —
+  // a broken current must not starve its neighbours forever). For
+  // an image current, the gate is its original-load report above.
+  const [mediaReadyKey, setMediaReadyKey] = useState("");
+  const onMediaReady = useCallback((key: string) => {
+    setMediaReadyKey((prev) => (prev === key ? prev : key));
+  }, []);
+  const neighboursReady =
+    current.kind === "image"
+      ? originalState.key === currentKey && !originalState.loading
+      : mediaReadyKey === currentKey;
   // Only the failure side still rides this report (it feeds the
   // filename bar's 「原图加载失败」 note). The loading pill itself is
   // rendered by the active slide from its own state — see
@@ -5847,10 +6497,12 @@ function MediaViewer({
               media={m}
               active={i === index}
               near={Math.abs(i - index) <= 1}
+              neighboursReady={neighboursReady}
               zoom={i === index && m.kind === "image" ? zoom : null}
               zoomAnim={zoomAnim}
               registerEl={registerEl}
               onOriginalState={onOriginalState}
+              onMediaReady={onMediaReady}
             />
           ))}
         </div>
@@ -7924,6 +8576,90 @@ function Sheet({
   );
 }
 
+// Full-text popup for a clamped long bubble (自动折叠长文本): the
+// text-preview window's shape — sender name + time as the title, no
+// file actions — carrying the message's complete markdown body.
+// Animation (CEO, 2026-12-15): exactly the shared expand treatment
+// the task cards, avatars and profile cards use — the window grows
+// out of the tapped bubble's captured rect on the EXPAND curve and
+// shrinks back into it on close (useExpandAnimation); with no
+// origin it keeps the plain sheet-up / sheet-out entrance. Its
+// corner radii morph per corner between the bubble's and the
+// window's own radii along the same curve (see expandFrames —
+// the bubble's 4px tail corner must not shrink every corner of
+// the flying window). The
+// close button is a true circle: 32×32 AND minHeight 0 — the
+// @layer base rule gives every <button> min-height: 2rem, which
+// silently stretched the old 28px height to 32px while the width
+// stayed 28, a vertical capsule (CEO report, 2026-12-15).
+function FullTextSheet({
+  message,
+  senderName,
+  names,
+  onClose,
+  closing = false,
+  expandOrigin = null,
+}: {
+  message: Message;
+  senderName: string;
+  names: string[];
+  onClose: () => void;
+  closing?: boolean;
+  expandOrigin?: ExpandOrigin | null;
+}) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  useExpandAnimation(panelRef, contentRef, expandOrigin, closing);
+  return (
+    <div className="fixed inset-0 z-[70] flex items-center justify-center p-4">
+      <button
+        type="button"
+        aria-label="关闭全文"
+        onClick={onClose}
+        className={`overlay-backdrop absolute inset-0 h-full w-full cursor-default ${closing ? "backdrop-out" : "fade-in"}`}
+        style={{ background: "rgba(10, 12, 16, 0.55)", backdropFilter: "blur(3px)", WebkitBackdropFilter: "blur(3px)" }}
+      />
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="消息全文"
+        className={`relative flex max-h-[85dvh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl ${expandOrigin ? "" : closing ? "sheet-out" : "sheet-up"}`}
+        style={{ background: "var(--surface)", color: "var(--text)", boxShadow: TASK_PANEL_SHADOW }}
+      >
+        <div ref={contentRef} className="flex min-h-0 flex-1 flex-col">
+          <p className="flex items-center gap-2 border-b px-4 py-3 text-sm font-medium" style={{ borderColor: "var(--border)" }}>
+            <span className="min-w-0 truncate">
+              {senderName}
+              <span className="ml-2 text-xs font-normal" style={{ color: "var(--dim)" }}>
+                {timeDividerLabel(message.createdAt)}
+              </span>
+            </span>
+            <button
+              type="button"
+              aria-label="关闭"
+              onClick={onClose}
+              className="pressable ml-auto flex shrink-0 items-center justify-center rounded-full"
+              style={{ width: 32, height: 32, minHeight: 0, background: "var(--surface-2)", color: "var(--dim)" }}
+            >
+              <X size={16} />
+            </button>
+          </p>
+          <div className="min-h-0 flex-1 overflow-auto px-4 py-3">
+            <MarkdownBody
+              body={message.body}
+              names={names}
+              onAccentBg={false}
+              deferInitial={false}
+              waitForViewport={false}
+            />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // One body text size across every sheet: field values, textareas and
 // inputs all render at the card body size (text-sm) — nothing in a card
 // is set larger than the text around it.
@@ -9194,6 +9930,9 @@ function SettingsSheet({
   // 自动折叠长文本开关 (2026-12-15), default on; a cached state from
   // before the field existed must read as on, not off.
   const [collapseLongText, setCollapseLongText] = useState(state.collapseLongText !== false);
+  // 预加载原图开关 (2026-12-15), default OFF; a cached state from
+  // before the field existed must read as off, not on.
+  const [prefetchOriginals, setPrefetchOriginals] = useState(state.prefetchOriginals === true);
   // 性能诊断面板开关（任务 166）：纯客户端开关，持久化在
   // localStorage（diagnostics 模块），不走服务端设置、不需保存。
   const [diagEnabledUi, setDiagEnabledUi] = useState(() => isDiagEnabled());
@@ -9300,8 +10039,46 @@ function SettingsSheet({
       });
   };
 
+  // 预加载原图切换即生效 (2026-12-15): same immediate-save pattern
+  // as the collapse switch — the cached state updates at once (the
+  // App mirrors it into the image cache's prefetch flag), the
+  // choice persists on its own, and a failed persist reverts both.
+  const togglePrefetchOriginals = (next: boolean) => {
+    setPrefetchOriginals(next);
+    queryClient.setQueryData<State>(["state"], (current) =>
+      current && { ...current, prefetchOriginals: next },
+    );
+    void withSettingsDeadline(api.updateSettings({ prefetchOriginals: next }), SETTINGS_SAVE_DEADLINE_MS)
+      .then(() => queryClient.invalidateQueries({ queryKey: ["state"] }))
+      .catch(async (e) => {
+        if (isUnconfirmedSettingsSave(e)) {
+          const landed = await withSettingsDeadline(
+            fetchConsoleState(new AbortController().signal),
+            SETTINGS_SAVE_DEADLINE_MS,
+          )
+            .then((s) => s.prefetchOriginals === next)
+            .catch(() => false);
+          if (landed) {
+            void queryClient.invalidateQueries({ queryKey: ["state"] });
+            return;
+          }
+          setPrefetchOriginals(!next);
+          queryClient.setQueryData<State>(["state"], (current) =>
+            current && { ...current, prefetchOriginals: !next },
+          );
+          setError("预加载原图开关保存未确认，已恢复为服务端状态，请重试");
+          return;
+        }
+        setPrefetchOriginals(!next);
+        queryClient.setQueryData<State>(["state"], (current) =>
+          current && { ...current, prefetchOriginals: !next },
+        );
+        setError(e instanceof Error ? e.message : "预加载原图开关保存失败，请重试");
+      });
+  };
+
   const save = useMutation({
-    mutationFn: async (vars: { enterToSend: boolean; syncAppTasks: boolean; showStageBar: boolean; collapseLongText: boolean; relayContextCount: number; autoAcceptHours: number; staleCheckSecs: 10 | 30 | 60; infiniteChatEnabled: boolean; infiniteChatDelaySecs: number }) => {
+    mutationFn: async (vars: { enterToSend: boolean; syncAppTasks: boolean; showStageBar: boolean; collapseLongText: boolean; prefetchOriginals: boolean; relayContextCount: number; autoAcceptHours: number; staleCheckSecs: 10 | 30 | 60; infiniteChatEnabled: boolean; infiniteChatDelaySecs: number }) => {
       const payload = {
         discipline: discipline.trim(),
         commands,
@@ -9314,6 +10091,7 @@ function SettingsSheet({
         syncAppTasks: vars.syncAppTasks,
         showStageBar: vars.showStageBar,
         collapseLongText: vars.collapseLongText,
+        prefetchOriginals: vars.prefetchOriginals,
       };
       try {
         await withSettingsDeadline(api.updateSettings(payload), SETTINGS_SAVE_DEADLINE_MS);
@@ -9336,6 +10114,7 @@ function SettingsSheet({
             fresh.syncAppTasks === vars.syncAppTasks &&
             fresh.showStageBar === vars.showStageBar &&
             fresh.collapseLongText === vars.collapseLongText &&
+            fresh.prefetchOriginals === vars.prefetchOriginals &&
             fresh.relayContextCount === vars.relayContextCount &&
             fresh.autoAcceptHours === vars.autoAcceptHours &&
             fresh.staleCheckSecs === vars.staleCheckSecs &&
@@ -9358,6 +10137,7 @@ function SettingsSheet({
           syncAppTasks: vars.syncAppTasks,
           showStageBar: vars.showStageBar,
           collapseLongText: vars.collapseLongText,
+          prefetchOriginals: vars.prefetchOriginals,
           relayContextCount: vars.relayContextCount,
           autoAcceptHours: vars.autoAcceptHours,
           staleCheckSecs: vars.staleCheckSecs,
@@ -9420,6 +10200,7 @@ function SettingsSheet({
                 syncAppTasks,
                 showStageBar,
                 collapseLongText,
+                prefetchOriginals,
                 relayContextCount,
                 autoAcceptHours,
                 staleCheckSecs: staleCheckSecs === 10 || staleCheckSecs === 60 ? staleCheckSecs : 30,
@@ -9525,6 +10306,30 @@ function SettingsSheet({
         </label>
         <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
           开：超过 8 行的气泡只显示 8 行，点气泡右下角的放大图标弹窗看全文。切换立即生效，无需保存。
+        </p>
+      </div>
+      <div
+        className="mb-6 rounded-2xl px-3.5 py-3"
+        style={{ background: "var(--surface-2)" }}
+      >
+        <label className="flex min-h-6 cursor-pointer items-center justify-between gap-3 text-sm font-semibold">
+          预加载原图
+          <input
+            type="checkbox"
+            role="switch"
+            aria-label="预加载原图"
+            className="peer sr-only"
+            checked={prefetchOriginals}
+            disabled={save.isPending}
+            onChange={(e) => togglePrefetchOriginals(e.target.checked)}
+          />
+          <span
+            aria-hidden="true"
+            className="relative h-6 w-11 shrink-0 rounded-full bg-[var(--dim)] transition-colors after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform peer-checked:bg-[var(--accent)] peer-checked:after:translate-x-5 peer-focus-visible:outline peer-focus-visible:outline-offset-2"
+          />
+        </label>
+        <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+          开：当前界面显示到图片时，后台在空闲时提前下载它的原图，打开预览立即显示；会多用一些流量。默认关。切换立即生效，无需保存。
         </p>
       </div>
       <div
@@ -10990,13 +11795,18 @@ export function App() {
     },
     [bumpOverlay, rememberExpandOrigin],
   );
-  // 自动折叠长文本's expand tap: open the full-text popup.
+  // 自动折叠长文本's expand tap: open the full-text popup. The
+  // tapped bubble's rect rides along as the expand origin, so the
+  // popup grows out of the bubble and shrinks back into it, with
+  // the same curve as the task cards / profile cards (CEO,
+  // 2026-12-15).
   const showFullText = useCallback(
-    (m: Message) => {
+    (m: Message, origin?: ExpandOrigin | null) => {
       bumpOverlay("fulltext");
+      rememberExpandOrigin("fulltext", origin ?? null);
       setFullTextMessage(m);
     },
-    [bumpOverlay],
+    [bumpOverlay, rememberExpandOrigin],
   );
   const closeFullText = useCallback(() => {
     beginClose("fulltext", () => setFullTextMessage(null));
@@ -12077,6 +12887,13 @@ export function App() {
     },
     [],
   );
+  // 预加载原图 setting mirror (CEO, 2026-12-15): the image cache
+  // module reads this flag when a thumbnail scrolls into view;
+  // default off — a state snapshot without the field (older server)
+  // reads as off.
+  useEffect(() => {
+    setOriginalPrefetchEnabled(data?.prefetchOriginals === true);
+  }, [data?.prefetchOriginals]);
 
   // Bottom-pinning rule (task 171): commit synchronously in the
   // layout effect for every change that can alter stream height —
@@ -13213,51 +14030,18 @@ export function App() {
         />
       )}
       {fullTextMessage && (
-        <div className="fixed inset-0 z-[70] flex items-center justify-center p-4">
-          <button
-            type="button"
-            aria-label="关闭全文"
-            onClick={closeFullText}
-            className={`absolute inset-0 h-full w-full cursor-default ${closingOverlays.has("fulltext") ? "backdrop-out" : "fade-in"}`}
-            style={{ background: "rgba(10, 12, 16, 0.55)", backdropFilter: "blur(3px)", WebkitBackdropFilter: "blur(3px)" }}
-          />
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="消息全文"
-            className={`relative flex max-h-[85dvh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl shadow-2xl ${closingOverlays.has("fulltext") ? "sheet-out" : "sheet-up"}`}
-            style={{ background: "var(--surface)", color: "var(--text)" }}
-          >
-            <p className="flex items-center gap-2 border-b px-4 py-3 text-sm font-medium" style={{ borderColor: "var(--border)" }}>
-              <span className="min-w-0 truncate">
-                {(fullTextMessage.senderId != null
-                  ? data.members.find((m) => m.id === fullTextMessage.senderId)?.name
-                  : undefined) ?? "消息全文"}
-                <span className="ml-2 text-xs font-normal" style={{ color: "var(--dim)" }}>
-                  {timeDividerLabel(fullTextMessage.createdAt)}
-                </span>
-              </span>
-              <button
-                type="button"
-                aria-label="关闭"
-                onClick={closeFullText}
-                className="pressable ml-auto flex shrink-0 items-center justify-center rounded-full"
-                style={{ width: 28, height: 28, background: "var(--surface-2)", color: "var(--dim)" }}
-              >
-                <X size={15} />
-              </button>
-            </p>
-            <div className="min-h-0 flex-1 overflow-auto px-4 py-3">
-              <MarkdownBody
-                body={fullTextMessage.body}
-                names={data.members.map((m) => m.name)}
-                onAccentBg={false}
-                deferInitial={false}
-                waitForViewport={false}
-              />
-            </div>
-          </div>
-        </div>
+        <FullTextSheet
+          message={fullTextMessage}
+          senderName={
+            (fullTextMessage.senderId != null
+              ? data.members.find((m) => m.id === fullTextMessage.senderId)?.name
+              : undefined) ?? "消息全文"
+          }
+          names={data.members.map((m) => m.name)}
+          onClose={closeFullText}
+          closing={closingOverlays.has("fulltext")}
+          expandOrigin={expandOrigins.fulltext ?? null}
+        />
       )}
       {promptMessageId != null && (
         <PromptArchiveSheet

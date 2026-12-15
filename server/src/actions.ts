@@ -221,6 +221,14 @@ blobKey: z.string().optional(),
 // by backfillMissingThumbnails, not by any on-open pass.
 thumbUrl: z.string().optional(),
 thumbBlobKey: z.string().optional(),
+// Original file size in bytes (weak-network progress, 2026-12-15):
+// the viewer shows REAL download progress — it needs the total
+// before (and while) the bytes flow, not just the Content-Length
+// of a response that may stall before its headers arrive. Filled
+// from ctx.blobs.head in composeMessages; null when the metadata
+// lookup fails (the client then falls back to the response's own
+// Content-Length / Content-Range total once the download starts).
+sizeBytes: z.number().nullable().optional(),
 });
 
 const mentionsOut = z.object({
@@ -512,6 +520,12 @@ showStageBar: z.boolean(),
 // collapse to at most 8 lines with an expand affordance that opens
 // the full text in a preview-style popup. Default on.
 collapseLongText: z.boolean(),
+// 预加载原图 (CEO, 2026-12-15): whether the client warms the
+// original bytes of on-screen chat images in the background (idle
+// time, lowest fetch priority) so opening the preview is instant.
+// Default OFF — it spends bandwidth on originals the CEO may never
+// open; he opts in from the settings sheet.
+prefetchOriginals: z.boolean(),
 relayContextCount: z.number(),
 // 自动验收时长 in total hours (task 99): how long a 待验收 task may
 // sit before it is auto-accepted; 0 = auto-acceptance off.
@@ -666,6 +680,7 @@ enterToSend: boolean;
 syncAppTasks: boolean;
 showStageBar: boolean;
 collapseLongText: boolean;
+prefetchOriginals: boolean;
 relayContextCount: number;
 autoAcceptHours: number;
 staleCheckSecs: number;
@@ -687,6 +702,10 @@ let showStageBar = true;
 // always wins; only an install that never saved the setting folds
 // long bubbles, matching the behaviour the setting was added for.
 let collapseLongText = true;
+// 「预加载原图」defaults to OFF (CEO, 2026-12-15): a stored row
+// always wins; only an install that never saved the setting keeps
+// the bandwidth-saving behaviour.
+let prefetchOriginals = false;
 let relayContextCount = DEFAULT_RELAY_CONTEXT_COUNT;
 let autoAcceptHours = DEFAULT_AUTO_ACCEPT_HOURS;
 let staleCheckSecs = DEFAULT_STALE_CHECK_SECS;
@@ -729,6 +748,7 @@ if (row.key === "enter_to_send") enterToSend = row.value === "true";
 if (row.key === "sync_app_tasks") syncAppTasks = row.value === "true";
 if (row.key === "show_stage_bar") showStageBar = row.value === "true";
 if (row.key === "collapse_long_text") collapseLongText = row.value === "true";
+if (row.key === "prefetch_originals") prefetchOriginals = row.value === "true";
 if (row.key === INFINITE_CHAT_ENABLED_KEY) infiniteChat.enabled = row.value === "true";
 if (row.key === INFINITE_CHAT_SESSION_KEY) {
 const parsed = Number(row.value);
@@ -744,7 +764,7 @@ Math.max(INFINITE_CHAT_DELAY_MIN_SECS, Math.trunc(parsed)),
 }
 }
 }
-return { commands, discipline, enterToSend, syncAppTasks, showStageBar, collapseLongText, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey };
+return { commands, discipline, enterToSend, syncAppTasks, showStageBar, collapseLongText, prefetchOriginals, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey };
 }
 
 /** Upserts one settings row by key. */
@@ -1294,6 +1314,26 @@ async function resolveBlobUrls(ctx: Ctx, keys: (string | null)[]) {
 const messageBlobKeys = (rows: MessageRow[]) =>
   rows.flatMap(row => row.mediaKind ? [row.mediaBlobKey, row.mediaThumbBlobKey] : []);
 
+// Original sizes for the client's real download progress (see
+// mediaOut.sizeBytes). Same bounded-concurrency metadata pattern
+// as resolveBlobUrls; only original keys are probed, never thumbs.
+async function resolveBlobSizes(ctx: Ctx, keys: (string | null)[]) {
+  const unique = [...new Set(keys.filter((key): key is string => Boolean(key)))];
+  const sizes = new Map<string, number>();
+  const concurrency = 8;
+  for (let offset = 0; offset < unique.length; offset += concurrency) {
+    await Promise.all(unique.slice(offset, offset + concurrency).map(async (key) => {
+      try {
+        const head = await ctx.blobs.head(key);
+        if (head && typeof head.sizeBytes === "number") sizes.set(key, head.sizeBytes);
+      } catch {
+        // Unknown size: the client falls back to response headers.
+      }
+    }));
+  }
+  return sizes;
+}
+
 /**
  * Composes raw message rows into the wire shape (media URLs, quote
  * links, task-card display times, stream order). Shared by loadState
@@ -1377,12 +1417,14 @@ const orderedRows = streamRows
 .sort((a, b) => displayTimeOf(a) - displayTimeOf(b) || a.id - b.id);
 
 const urls = blobUrls ?? await resolveBlobUrls(ctx, messageBlobKeys(orderedRows));
+const sizes = await resolveBlobSizes(ctx, orderedRows.map((r) => r.mediaBlobKey));
 const messages: StateResponse["messages"] = [];
 for (const r of orderedRows) {
 const media: z.infer<typeof mediaOut> | null = r.mediaBlobKey && r.mediaKind
   ? {
       kind: r.mediaKind, name: r.mediaName, mime: r.mediaMime,
       url: urls.get(r.mediaBlobKey) ?? "", blobKey: r.mediaBlobKey,
+      sizeBytes: sizes.get(r.mediaBlobKey) ?? null,
       ...(r.mediaThumbBlobKey
         ? { thumbUrl: urls.get(r.mediaThumbBlobKey) ?? "", thumbBlobKey: r.mediaThumbBlobKey }
         : {}),
@@ -1460,7 +1502,7 @@ const [memberRows, quotaRows, messageRows, typingRows, escalationRows, settings,
   ]);
 const hasMoreMessages = messageRows.length > MESSAGE_PAGE_SIZE;
 if (hasMoreMessages) messageRows.length = MESSAGE_PAGE_SIZE;
-const { commands, discipline, enterToSend, syncAppTasks, showStageBar, collapseLongText, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey } = settings;
+const { commands, discipline, enterToSend, syncAppTasks, showStageBar, collapseLongText, prefetchOriginals, relayContextCount, autoAcceptHours, staleCheckSecs, infiniteChat, assistantAvatarBlobKey } = settings;
 
 // Phase 2: the two reads that depend on the message window.
 // Tasks (compact): only what the client can actually show — the
@@ -1553,6 +1595,7 @@ enterToSend,
 syncAppTasks,
 showStageBar,
 collapseLongText,
+prefetchOriginals,
 stageEvents: stageRows
 .slice()
 .reverse()
@@ -2215,7 +2258,7 @@ function platformRouteLine(m: MemberRouteRow, ceoTitle: string, gmId: number): s
     case "bilibili-web":
       return `${head}特殊成员：${ceoTitle} 的哔哩哔哩本人账号托管成员。他的思考与发言由 Muse 内置模型实现，发言只代表该托管账号在群里的回应，不代表哔哩哔哩平台。参与门槛是硬规则：只有 ${ceoTitle} 真正 @ 他本人（点头像选出的 @Bilibili；正文提到哔哩哔哩、@所有人都不算），或明确派给他哔哩哔哩账号相关任务时，才处理；无 @ 群发、@所有人、无限续聊续轮、与哔哩哔哩账号/平台无关的话题，一律不派发给他、不点亮他的 typing、不以他身份发言。符合条件时，用云浏览器打开 ${url ?? "哔哩哔哩首页"}（账号已登录），按 ${ceoTitle} 的要求操作网页：看首页推荐、看指定视频、查看/管理 ${ceoTitle} 自己发布的视频，网页端能做的账号相关操作都可以执行；涉及发布、删除、修改已发布内容等不可逆操作，先在群里向 ${ceoTitle} 确认再动手。回复归属是硬规则：符合条件时，从 ${ceoTitle} 视角不存在外部中转——确认、聊天、进度、成果、阻塞、登录失效说明、不可逆操作确认，一切群里可见回复都必须由 Bilibili 本人发出（memberpost memberId=他的 id、绝不带 assistantNo），绝不以 Muse 身份代答、绝不发协调帖；typing 也只在确定分发给他后用他自己的头像（typingSignal memberId=他的 id、不带 assistantNo）。你就是负责他的子进程：不要再派子进程中转、不要等任何外部平台回复，直接以 Bilibili 身份处理并上号操作；任务型时任务卡承接人是他、announcement 也写他的本人口吻（服务端会以他本人身份发出）。登录失效时以 Bilibili 身份如实说明需要 ${ceoTitle} 重新登录，不要编造账号数据或页面内容。`;
     case "codex-cli":
-      return `${head}本机命令行 codex（exec 模式，stdin 关闭），只做极复杂困难的工作或 ${ceoTitle} 指定时；成果以 ${m.name} 身份原文单独发聊天消息。`;
+      return `${head}本机命令行调用必须用新版完整路径 ~/workspace/tools/codex-cli/node_modules/.bin/codex（0.177.4，exec 模式，stdin 关闭）——绝不裸跑 codex：PATH 上的 codex 是系统旧版 0.164.0-alpha.9，没有当前配置的模型（gpt-6.3-astra），裸跑会报 model_not_found。只做极复杂困难的工作或 ${ceoTitle} 指定时；成果以 ${m.name} 身份原文单独发聊天消息。`;
     default:
       return `${head}按其员工卡与接入备注记录的方式联系该平台；未记录接入方式时，先如实发阻塞说明请 Muse 补充，不要编造联系渠道。`;
   }
@@ -4730,7 +4773,7 @@ return { ok: true as const};
 
 updateSettings: defineAction({
 description:
-"Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and — when provided — the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, the 自动验收时长 (autoAcceptHours, total hours a 待验收 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting), the 子进程无响应判定 (staleCheckSecs, one of 10/30/60 seconds; the out-of-app stale watcher re-reads it every time it schedules a check, so it applies immediately), and the 状态条显示开关 (showStageBar; default on — when off, the per-message stage status bar under chat bubbles is not shown; toggling it in settings saves immediately on its own and the chat UI refreshes at once, no save button or manual reload needed), and the 自动折叠长文本开关 (collapseLongText; default on — when on, a text bubble longer than 8 lines collapses to 8 lines with an expand affordance that opens the full text in a preview-style popup; toggling it also saves immediately on its own like showStageBar), and the 无限续聊 switch and 续聊延迟 (task 183: infiniteChatEnabled is an archived on/off setting like the others, written by this same save — saving it off IS the stop path: running loops end without another round, replies they already generated still post; every real flip posts its system notice into the group (「无限续聊已开启」 when saved on, 「无限续聊已关闭」 when saved off, task 184); infiniteChatDelaySecs is the 5–60 second wait, default 30, between a member's reply landing and the loop's next fetch/relay round, effective only while the switch is on). discipline and commands are optional so a single switch can be saved alone without rewriting the rest of the settings form.",
+"Saves the CEO-edited console settings: the relay discipline text, the member command set (tokens, names, kinds, descriptions), and — when provided — the Enter-to-send preference, the sync-App-tasks preference, the number of recent messages included in relay packages, the 自动验收时长 (autoAcceptHours, total hours a 待验收 task may sit before it is auto-accepted; 0 disables auto-acceptance; applies immediately to cards already counting down, whose deadline is start + current setting), the 子进程无响应判定 (staleCheckSecs, one of 10/30/60 seconds; the out-of-app stale watcher re-reads it every time it schedules a check, so it applies immediately), and the 状态条显示开关 (showStageBar; default on — when off, the per-message stage status bar under chat bubbles is not shown; toggling it in settings saves immediately on its own and the chat UI refreshes at once, no save button or manual reload needed), and the 自动折叠长文本开关 (collapseLongText; default on — when on, a text bubble longer than 8 lines collapses to 8 lines with an expand affordance that opens the full text in a preview-style popup; toggling it also saves immediately on its own like showStageBar), and the 预加载原图开关 (prefetchOriginals; default OFF — when on, the client warms the original bytes of on-screen chat images in the background at idle time and lowest fetch priority so the preview opens instantly; toggling it also saves immediately on its own like showStageBar), and the 无限续聊 switch and 续聊延迟 (task 183: infiniteChatEnabled is an archived on/off setting like the others, written by this same save — saving it off IS the stop path: running loops end without another round, replies they already generated still post; every real flip posts its system notice into the group (「无限续聊已开启」 when saved on, 「无限续聊已关闭」 when saved off, task 184); infiniteChatDelaySecs is the 5–60 second wait, default 30, between a member's reply landing and the loop's next fetch/relay round, effective only while the switch is on). discipline and commands are optional so a single switch can be saved alone without rewriting the rest of the settings form.",
 request: z.object({
 discipline: z.string().trim().min(1).max(8000).optional(),
 commands: z.array(commandOut).min(1).max(12).optional(),
@@ -4738,6 +4781,7 @@ enterToSend: z.boolean().optional(),
 syncAppTasks: z.boolean().optional(),
 showStageBar: z.boolean().optional(),
 collapseLongText: z.boolean().optional(),
+prefetchOriginals: z.boolean().optional(),
 relayContextCount: relayContextCountSchema.optional(),
 autoAcceptHours: autoAcceptHoursSchema.optional(),
 staleCheckSecs: staleCheckSecsSchema.optional(),
@@ -4775,6 +4819,9 @@ rows.push({ key: "show_stage_bar", value: String(args.showStageBar) });
 }
 if (args.collapseLongText !== undefined) {
 rows.push({ key: "collapse_long_text", value: String(args.collapseLongText) });
+}
+if (args.prefetchOriginals !== undefined) {
+rows.push({ key: "prefetch_originals", value: String(args.prefetchOriginals) });
 }
 if (args.relayContextCount !== undefined) {
 rows.push({ key: "relay_context_count", value: String(args.relayContextCount) });

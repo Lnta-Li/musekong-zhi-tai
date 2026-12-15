@@ -4,10 +4,18 @@
 //     grouping exclusion) — render as ONE horizontal thumbnail strip
 //     above the caption, and the viewer switches prev/next inside
 //     the batch.
-//  2. 自动折叠长文本 (default on): a >8-line bubble collapses with an
-//     展开全文 button; the popup is the text-preview style window
-//     titled with the sender's name, shows the FULL text, and has
-//     no 「打开文件」 anywhere.
+//  2. 自动折叠长文本 (default on): a >8-line bubble collapses; the
+//     expand affordance is a text-coloured CAPSULE (wider than tall)
+//     inset equally from the bubble's bottom and right edges, the
+//     bubble shows the pointer cursor, a drag still selects text
+//     without opening anything, a clean tap anywhere on the bubble
+//     opens the popup (text-preview style window titled with the
+//     sender's name, FULL text, circular close button, no
+//     「打开文件」 anywhere), and the capsule opens it too.
+//     The clip is a measured max-height — never -webkit-line-clamp,
+//     whose built-in "…" ellipsis the CEO banned — and the gradient
+//     fade band runs under the capsule to its right edge, so no
+//     glyph parts peek out beneath the button.
 //  3. MD preview: a .md file renders formatted Markdown (an <h1>,
 //     no raw "#" in a <pre>) and its header offers 「下载文件」, not
 //     「打开文件」.
@@ -147,47 +155,133 @@ async function run(browser, label, viewportOpts) {
   await page.getByText('三张图合并发送的说明文字').waitFor();
   console.log(`ok ${label}: batch strip renders as one thumbnail row above the caption`);
 
-  // 1b. Viewer switching inside the batch.
+  // 1b. Viewer switching inside the batch. Since the byte-cache
+  // rework (v0.2.1215-9) the slide <img> carries a blob: URL, so
+  // the current item is identified by the viewer's filename bar
+  // plus the landed original's natural width — the old src-text
+  // assertion can never match a blob: URL again.
+  const waitCurrent = (name) => page.waitForFunction((n) => {
+    const names = document.body.innerText.match(/strip-\d\.png/g);
+    const img = document.querySelector('[data-viewer-current] img');
+    return names && names[names.length - 1] === n && img && img.complete && img.naturalWidth >= 400;
+  }, name, { timeout: 10000 });
   await page.locator('.chat-scrollbar').getByRole('button', { name: '查看图片 strip-2.png' }).click();
   await page.getByRole('button', { name: '关闭预览' }).waitFor();
-  const currentSrc = () => page.evaluate(() => {
-    const img = document.querySelector('[data-viewer-current] img');
-    return img ? img.getAttribute('src') || '' : '';
-  });
-  await page.waitForFunction(() => {
-    const img = document.querySelector('[data-viewer-current] img');
-    return img && (img.getAttribute('src') || '').includes('strip-2');
-  }, null, { timeout: 10000 });
+  await waitCurrent('strip-2.png');
   // Let the viewer's expand animation settle: mid-animation the
   // growing image still covers the nav buttons' hit area.
   await page.waitForTimeout(1500);
   await page.getByRole('button', { name: '下一张' }).click();
-  await page.waitForFunction(() => {
-    const img = document.querySelector('[data-viewer-current] img');
-    return img && (img.getAttribute('src') || '').includes('strip-3');
-  }, null, { timeout: 10000 });
+  await waitCurrent('strip-3.png');
   await page.waitForTimeout(600);
   await page.getByRole('button', { name: '上一张' }).click();
-  await page.waitForFunction(() => {
-    const img = document.querySelector('[data-viewer-current] img');
-    return img && (img.getAttribute('src') || '').includes('strip-2');
-  }, null, { timeout: 10000 });
-  assert.ok((await currentSrc()).includes('strip-2'), `${label}: prev returns to strip-2`);
+  await waitCurrent('strip-2.png');
   await page.waitForTimeout(600);
   await page.locator('button[aria-label="关闭"]').click();
   console.log(`ok ${label}: viewer switches prev/next inside the batch`);
 
-  // 2. Long-text collapse + full-text popup.
+  // 2. Long-text collapse + full-text popup (2026-12-15 rework).
   const expandBtn = page.getByRole('button', { name: '展开全文' }).first();
   await expandBtn.waitFor();
-  await expandBtn.click();
+  const readGeom = () => expandBtn.evaluate((btn) => {
+    const bubble = btn.closest('.long-press-target');
+    const b = bubble.getBoundingClientRect();
+    const p = btn.getBoundingClientRect();
+    const fade = bubble.querySelector('[data-expand-fade]');
+    const f = fade ? fade.getBoundingClientRect() : null;
+    const clampEl = fade ? fade.parentElement.children[0] : null;
+    return {
+      pillW: p.width, pillH: p.height,
+      pill: { left: p.left, right: p.right, top: p.top, bottom: p.bottom },
+      rightGap: b.right - p.right, bottomGap: b.bottom - p.bottom,
+      pillColor: getComputedStyle(btn).color,
+      textColor: getComputedStyle(bubble).color,
+      cursor: getComputedStyle(bubble).cursor,
+      fullText: bubble.textContent.includes('长文本第20行'),
+      fade: f ? { left: f.left, right: f.right, top: f.top, bottom: f.bottom, width: f.width, height: f.height } : null,
+      lineClamp: clampEl ? getComputedStyle(clampEl).webkitLineClamp : null,
+      clampMaxH: clampEl ? clampEl.style.maxHeight : null,
+      clampClip: clampEl ? { sh: clampEl.scrollHeight, ch: clampEl.clientHeight } : null,
+      bubble: { x: b.x, y: b.y, width: b.width, height: b.height },
+    };
+  });
+  // The viewer's close scrolls the chat to its thumbnail and the
+  // stream may re-anchor afterwards; the bubble may also still be
+  // in its plain-text preview until the deferred markdown swap
+  // lands (that swap replaces the text nodes and would kill a
+  // selection mid-drag). Wait for the FULL body to be in the DOM
+  // and the rect to sit still before trusting the coordinates.
+  let geom = await readGeom();
+  for (let i = 0; i < 40; i++) {
+    await page.waitForTimeout(150);
+    const next = await readGeom();
+    const still = Math.abs(next.bubble.x - geom.bubble.x) < 0.5 && Math.abs(next.bubble.y - geom.bubble.y) < 0.5;
+    geom = next;
+    if (still && next.fullText) break;
+  }
+  assert.ok(geom.fullText, `${label}: long bubble finished rendering its full body`);
+  assert.ok(geom.pillW > geom.pillH, `${label}: expand affordance is a capsule, not a round chip (${geom.pillW}x${geom.pillH})`);
+  assert.ok(Math.abs(geom.pillH - 24) <= 1, `${label}: capsule is exactly 24 tall (the base button min-height must not stretch it): ${geom.pillH}`);
+  assert.ok(Math.abs(geom.rightGap - geom.bottomGap) < 1.5, `${label}: capsule inset is equal on the right and bottom (concentric corner): ${geom.rightGap}/${geom.bottomGap}`);
+  assert.equal(geom.pillColor, geom.textColor, `${label}: capsule colour matches the bubble text colour`);
+  assert.equal(geom.cursor, 'pointer', `${label}: clamped bubble shows the pointer cursor`);
+  // No-ellipsis contract (CEO, 2026-12-15): the clip is a measured
+  // max-height, NOT -webkit-line-clamp — the engine's line-clamp
+  // appends its own "…" at the truncation point, which used to
+  // surface mid-line after paragraph boundaries.
+  assert.equal(geom.lineClamp, 'none', `${label}: clamp must not use -webkit-line-clamp (engine ellipsis): got ${geom.lineClamp}`);
+  assert.ok(geom.clampMaxH, `${label}: clamp clips by a measured max-height`);
+  assert.ok(geom.clampClip && geom.clampClip.sh > geom.clampClip.ch,
+    `${label}: clamped content actually overflows its clip (${JSON.stringify(geom.clampClip)})`);
+  // Fade-into-the-button contract (CEO, 2026-12-15): the gradient
+  // band runs UNDER the capsule all the way to the capsule's right
+  // edge, bottom-aligned with it — no unmasked strip remains under
+  // the button where glyph parts could peek out.
+  assert.ok(geom.fade, `${label}: gradient fade band is rendered`);
+  assert.ok(Math.abs(geom.fade.right - geom.pill.right) <= 1.5,
+    `${label}: fade reaches the capsule's right edge (runs underneath it): fade ${geom.fade.right} vs pill ${geom.pill.right}`);
+  assert.ok(geom.fade.left < geom.pill.left,
+    `${label}: fade starts left of the capsule and tucks into it: fade ${geom.fade.left} vs pill ${geom.pill.left}`);
+  assert.ok(Math.abs(geom.fade.bottom - geom.pill.bottom) <= 1.5,
+    `${label}: fade bottom-aligns with the capsule / last line: fade ${geom.fade.bottom} vs pill ${geom.pill.bottom}`);
+  assert.ok(geom.fade.width >= 120,
+    `${label}: fade band sits right, up against the button (width ${geom.fade.width})`);
+  // A drag across the text still selects it and opens nothing. The
+  // settle mirrors 1b's viewer-animation wait: right after the
+  // viewer closes, the stream's re-anchor churn can still replace
+  // the bubble's text nodes once, which would kill a selection
+  // started inside that window — let it finish first.
+  await page.waitForTimeout(1500);
+  geom = await readGeom();
+  const bx = geom.bubble.x, by = geom.bubble.y;
+  await page.mouse.move(bx + 24, by + 12);
+  await page.mouse.down();
+  await page.mouse.move(bx + 190, by + 12, { steps: 12 });
+  await page.mouse.up();
+  const selLen = await page.evaluate(() => window.getSelection()?.toString().length ?? 0);
+  assert.ok(selLen > 0, `${label}: drag still selects bubble text (got ${selLen} chars)`);
+  assert.equal(await page.getByRole('dialog', { name: '消息全文' }).count(), 0, `${label}: drag-select does not open the popup`);
+  // A clean tap anywhere on the bubble opens the full text.
+  await page.mouse.click(bx + 30, by + 12);
   const dialog = page.getByRole('dialog', { name: '消息全文' });
   await dialog.waitFor();
   assert.ok((await dialog.textContent()).includes('成员'), `${label}: popup title carries the sender name`);
   assert.ok((await dialog.textContent()).includes('长文本第20行'), `${label}: popup shows the full text to the last line`);
   assert.equal(await page.getByText('打开文件').count(), 0, `${label}: no 打开文件 anywhere`);
+  // The popup grows out of the bubble on the shared expand curve;
+  // measure the close button only once that animation has landed,
+  // or the panel's in-flight non-uniform scale distorts the box.
+  await page.waitForTimeout(700);
+  const closeBox = await dialog.getByRole('button', { name: '关闭' }).boundingBox();
+  assert.ok(closeBox && Math.abs(closeBox.width - closeBox.height) <= 1, `${label}: popup close button is a circle (${closeBox && closeBox.width}x${closeBox && closeBox.height})`);
   await dialog.getByRole('button', { name: '关闭' }).click();
-  console.log(`ok ${label}: long bubble collapses, popup shows full text under the sender's name`);
+  await dialog.waitFor({ state: 'detached' });
+  // The capsule opens it too.
+  await expandBtn.click();
+  await dialog.waitFor();
+  await dialog.getByRole('button', { name: '关闭' }).click();
+  await dialog.waitFor({ state: 'detached' });
+  console.log(`ok ${label}: long bubble collapses (capsule + whole-bubble tap, drag-select intact), popup shows full text under the sender's name`);
 
   // 3. MD preview renders + download button.
   await page.locator('.chat-scrollbar').getByRole('button', { name: '说明.md 点按打开' }).click();
