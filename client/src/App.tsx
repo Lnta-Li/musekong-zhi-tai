@@ -11250,6 +11250,38 @@ export function App() {
   // Optimistic rows use negative keys until their server IDs arrive.
   const tempSeqRef = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // Composer overlap (CEO, 2026-12-16, task 220 follow-up): the
+  // message stream extends behind the composer down to the input
+  // field's vertical center, so the gradient mask's bottom edge —
+  // its last fully opaque row — sits exactly on that center line
+  // and messages fade out by the time they reach it, instead of
+  // disappearing above the composer. The overlap is the measured
+  // distance from the composer's top edge to the textarea's
+  // vertical center (27px for the single-line field: 8px form
+  // padding + half of 38px); it tracks multi-line growth and the
+  // quote/attachment rows stacking above the field.
+  const [composerOverlap, setComposerOverlap] = useState(27);
+  const bindComposer = useCallback((element: HTMLDivElement | null) => {
+    if (!element) return;
+    const measure = () => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      const overlap =
+        ta.getBoundingClientRect().top +
+        ta.getBoundingClientRect().height / 2 -
+        element.getBoundingClientRect().top;
+      if (overlap > 0) {
+        setComposerOverlap((prev) =>
+          Math.abs(prev - overlap) > 0.5 ? overlap : prev,
+        );
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(element);
+    return () => ro.disconnect();
+  }, []);
   // Off-screen twin used only to measure the composer's content
   // height (see autosizeComposer, task 173).
   const composerMirrorRef = useRef<HTMLTextAreaElement | null>(null);
@@ -13123,8 +13155,16 @@ export function App() {
           onDrop={onFileDrop}
         >
           <>
-              {/* Keep the picker and message scroller in separate layers. */}
-              <div className="relative isolate min-h-0 flex-1">
+              {/* Keep the picker and message scroller in separate layers.
+                  The negative bottom margin extends this layer behind
+                  the composer down to the input's vertical center
+                  (composerOverlap) without moving the composer: the
+                  stream renders under the input's upper half and the
+                  gradient mask fades it out by the center line. */}
+              <div
+                className="relative isolate min-h-0 flex-1"
+                style={{ marginBottom: -composerOverlap }}
+              >
                 {sidebarCollapsed && (
                   <button
                     type="button"
@@ -13191,10 +13231,37 @@ export function App() {
                         onShowFullText={showFullText}
                         collapseLongText={data.collapseLongText !== false}
                       />
-                      <div className="h-2" />
+                      {/* Bottom clearance for the composer's gradient
+                          mask (CEO, 2026-12-16): the stream's bottom
+                          edge is the input's vertical center, so the
+                          clearance is the composer overlap plus a
+                          13px gap — scrolled to the bottom, the last
+                          row rests 13px above the composer's top
+                          edge, clear of the fade. */}
+                      <div style={{ height: composerOverlap + 13 }} />
                     </div>
                   </div>
                 </div>
+                {/* Gradient mask over the composer (CEO, 2026-12-16):
+                    the composer's old background bar (solid tint +
+                    top border) is gone; messages fade into the
+                    window background through this scrim as they pass
+                    behind the input. This layer's bottom edge is the
+                    input field's vertical center (see
+                    composerOverlap), so the mask's last fully opaque
+                    row sits exactly on that center line — the fade
+                    completes there, not above the composer. Purely
+                    visual — pointer-events none, below the pills
+                    (z-10/20), the @ picker (z-30) and the drawer
+                    toggle; the composer itself paints above it. */}
+                <div
+                  aria-hidden
+                  className="pointer-events-none absolute inset-x-0 bottom-0 z-[5] h-14"
+                  style={{
+                    background:
+                      "linear-gradient(to bottom, transparent 0%, color-mix(in srgb, var(--window-bg) 42%, transparent) 42%, color-mix(in srgb, var(--window-bg) 84%, transparent) 74%, var(--window-bg) 100%)",
+                  }}
+                />
                 {/* New-message pill (task 66): floats at the message
                     area's lower right, above the composer, below every
                     popup and the drawer. Shown while the reader is
@@ -13226,8 +13293,14 @@ export function App() {
                         : "最新消息，点按回到底部"
                     }
                     onClick={() => jumpToLatest(true)}
-                    className="fade-in pressable absolute bottom-3 right-3 z-10 flex items-center gap-1.5 rounded-full py-2 pl-3 pr-3.5 text-sm font-medium shadow-lg"
-                    style={{ background: "var(--accent)", color: "var(--on-accent)" }}
+                    className="fade-in pressable absolute right-3 z-10 flex items-center gap-1.5 rounded-full py-2 pl-3 pr-3.5 text-sm font-medium shadow-lg"
+                    style={{
+                      // This layer's bottom is the input's center;
+                      // lift the pill back above the composer top.
+                      bottom: composerOverlap + 12,
+                      background: "var(--accent)",
+                      color: "var(--on-accent)",
+                    }}
                   >
                     <ArrowDown size={15} strokeWidth={2.5} />
                     {unreadPillCount > 0 && awayFromBottom
@@ -13236,7 +13309,13 @@ export function App() {
                   </button>
                 )}
                 {atOpen && (
-                  <div className="pointer-events-none absolute inset-0 z-30 flex items-end px-3 pb-2">
+                  <div
+                    className="pointer-events-none absolute inset-0 z-30 flex items-end px-3"
+                    // Bottom padding lifts the picker above the
+                    // composer top (this layer ends at the input's
+                    // vertical center).
+                    style={{ paddingBottom: composerOverlap + 8 }}
+                  >
                     {/* Dismiss on click so the shield owns the whole tap. */}
                     <div
                       aria-hidden
@@ -13328,16 +13407,14 @@ export function App() {
                 )}
               </div>
 
-              {/* Composer */}
-              <div
-                className="relative shrink-0 pb-safe"
-                style={{
-                  background: "var(--header-bg)",
-                  backdropFilter: "blur(18px)",
-                  WebkitBackdropFilter: "blur(18px)",
-                  borderTop: "1px solid var(--border)",
-                }}
-              >
+              {/* Composer. No background bar (CEO, 2026-12-16): the
+                  old tinted, blurred frame with its top border is
+                  cancelled — the input floats directly on the window
+                  background, and the gradient mask (above) fades
+                  messages into it, completing at the input's
+                  vertical center. bindComposer measures that center
+                  for the message layer's overlap. */}
+              <div ref={bindComposer} className="relative shrink-0 pb-safe">
                 {/* Drop overlay (CEO, 2026-12-15): while a file drag
                     hovers the chat column, the composer itself becomes
                     the drop target. The veil covers the composer box
