@@ -11257,10 +11257,16 @@ export function App() {
   // and messages fade out by the time they reach it, instead of
   // disappearing above the composer. The overlap is the measured
   // distance from the composer's top edge to the textarea's
-  // vertical center (27px for the single-line field: 8px form
-  // padding + half of 38px); it tracks multi-line growth and the
+  // vertical center (30.5px for the single-line field: 8px form
+  // padding + half of 45px); it tracks multi-line growth and the
   // quote/attachment rows stacking above the field.
-  const [composerOverlap, setComposerOverlap] = useState(27);
+  const [composerOverlap, setComposerOverlap] = useState(30.5);
+  // Full composer height (CEO, 2026-12-16, task 220 follow-up): the
+  // progressive blur must run all the way to the window's bottom
+  // edge, not stop at the input's center, so the message layer
+  // extends behind the whole composer. Measured alongside the
+  // overlap; ~61px single-line (45px field + 16px form padding).
+  const [composerHeight, setComposerHeight] = useState(61);
   const bindComposer = useCallback((element: HTMLDivElement | null) => {
     if (!element) return;
     const measure = () => {
@@ -11273,6 +11279,12 @@ export function App() {
       if (overlap > 0) {
         setComposerOverlap((prev) =>
           Math.abs(prev - overlap) > 0.5 ? overlap : prev,
+        );
+      }
+      const height = element.getBoundingClientRect().height;
+      if (height > 0) {
+        setComposerHeight((prev) =>
+          Math.abs(prev - height) > 0.5 ? height : prev,
         );
       }
     };
@@ -13157,13 +13169,15 @@ export function App() {
           <>
               {/* Keep the picker and message scroller in separate layers.
                   The negative bottom margin extends this layer behind
-                  the composer down to the input's vertical center
-                  (composerOverlap) without moving the composer: the
-                  stream renders under the input's upper half and the
-                  gradient mask fades it out by the center line. */}
+                  the whole composer down to the window's bottom edge
+                  (composerHeight) without moving the composer: the
+                  stream renders under the input and the progressive
+                  blur below covers it all the way down (CEO,
+                  2026-12-16: stopping at the input's center left the
+                  lower half unblurred). */}
               <div
                 className="relative isolate min-h-0 flex-1"
-                style={{ marginBottom: -composerOverlap }}
+                style={{ marginBottom: -composerHeight }}
               >
                 {sidebarCollapsed && (
                   <button
@@ -13231,37 +13245,108 @@ export function App() {
                         onShowFullText={showFullText}
                         collapseLongText={data.collapseLongText !== false}
                       />
-                      {/* Bottom clearance for the composer's gradient
-                          mask (CEO, 2026-12-16): the stream's bottom
-                          edge is the input's vertical center, so the
-                          clearance is the composer overlap plus a
-                          13px gap — scrolled to the bottom, the last
-                          row rests 13px above the composer's top
-                          edge, clear of the fade. */}
-                      <div style={{ height: composerOverlap + 13 }} />
+                      {/* Bottom clearance for the composer's blur
+                          (CEO, 2026-12-16): the stream's bottom edge
+                          is the window's bottom, so the clearance is
+                          the full composer height plus a 13px gap —
+                          scrolled to the bottom, the last row rests
+                          13px above the composer's top edge, clear
+                          of the blur. */}
+                      <div style={{ height: composerHeight + 13 }} />
                     </div>
                   </div>
                 </div>
-                {/* Gradient mask over the composer (CEO, 2026-12-16):
-                    the composer's old background bar (solid tint +
-                    top border) is gone; messages fade into the
-                    window background through this scrim as they pass
-                    behind the input. This layer's bottom edge is the
-                    input field's vertical center (see
-                    composerOverlap), so the mask's last fully opaque
-                    row sits exactly on that center line — the fade
-                    completes there, not above the composer. Purely
-                    visual — pointer-events none, below the pills
-                    (z-10/20), the @ picker (z-30) and the drawer
-                    toggle; the composer itself paints above it. */}
+                {/* Progressive blur over the composer (CEO,
+                    2026-12-16, task 220): iOS 26 scroll-edge style —
+                    messages blur more and more as they pass behind
+                    the input, with a low-opacity color scrim (the
+                    pre-blur gradient, brought back at reduced
+                    strength: 0 at the top to ~30% at the bottom)
+                    layered over the blur. Eight stacked
+                    backdrop-filter layers, each masked to one band
+                    of the 56px ramp with feathered edges, radii
+                    stepping down from strongest (anchored at the
+                    input's vertical center — see composerOverlap)
+                    to near-zero at the top, so the blur fades out
+                    continuously with no visible seams. Below the
+                    center line the strongest layer holds all the
+                    way to the window's bottom edge (CEO follow-up:
+                    the blur must reach the bottom, not stop at the
+                    center), so the zone is 56px plus the tail from
+                    the center to the bottom. Fixed 8 layers (not
+                    per-row) for performance; purely visual —
+                    pointer-events none, below the pills (z-10/20),
+                    the @ picker (z-30) and the drawer toggle; the
+                    composer itself paints above it. */}
                 <div
                   aria-hidden
-                  className="pointer-events-none absolute inset-x-0 bottom-0 z-[5] h-14"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 z-[5]"
                   style={{
-                    background:
-                      "linear-gradient(to bottom, transparent 0%, color-mix(in srgb, var(--window-bg) 42%, transparent) 42%, color-mix(in srgb, var(--window-bg) 84%, transparent) 74%, var(--window-bg) 100%)",
+                    height: 56 + Math.max(0, composerHeight - composerOverlap),
                   }}
-                />
+                >
+                  {[12.8, 6.4, 3.2, 1.6, 0.8, 0.4, 0.2, 0.1].map((radius, i) => {
+                    // i=0 is the bottom band (strongest blur), i=7 the
+                    // top band (0.1px). Band heights (CEO, 2026-12-16):
+                    // the top band is 15px tall and the other seven
+                    // share the remaining 41px of the SAME 56px ramp
+                    // equally (41/7 ≈ 5.86px each), so the near-clear
+                    // zone at the top stretches while the total height
+                    // is unchanged. Band 0 is anchored at the input's
+                    // center line (tail px above the bottom edge) and
+                    // extends down to the bottom edge at full strength;
+                    // each higher band feathers out over the band above
+                    // it. Nominal radii double layer by layer
+                    // (CEO, 2026-12-16): top-to-bottom 0.1/0.2/0.4/
+                    // 0.8/1.6/3.2/6.4/12.8px — each band is twice as
+                    // strong as the one above it. Layers stack (each
+                    // blurs the result below it), so the effective
+                    // bottom radius is roughly the root-sum-square
+                    // of all eight ≈14.7px, not the nominal 12.8px.
+                    // Masks feather over 10.5px each side (CEO,
+                    // 2026-12-16) for the hand-off between layers.
+                    const tail = Math.max(0, composerHeight - composerOverlap);
+                    const bandHeights = [
+                      ...Array(7).fill(41 / 7),
+                      15,
+                    ];
+                    const bandStart = bandHeights
+                      .slice(0, i)
+                      .reduce((sum, h) => sum + h, 0);
+                    const bandEnd = bandStart + bandHeights[i];
+                    const feather = 10.5;
+                    const mask =
+                      i === 0
+                        ? `linear-gradient(to top, black 0px, black ${tail + bandEnd}px, transparent ${tail + bandEnd + feather}px)`
+                        : `linear-gradient(to top, transparent ${tail + bandStart - feather}px, black ${tail + bandStart}px, black ${tail + bandEnd}px, transparent ${tail + bandEnd + feather}px)`;
+                    return (
+                      <div
+                        key={radius}
+                        className="absolute inset-0"
+                        style={{
+                          backdropFilter: `blur(${radius}px)`,
+                          WebkitBackdropFilter: `blur(${radius}px)`,
+                          maskImage: mask,
+                          WebkitMaskImage: mask,
+                        }}
+                      />
+                    );
+                  })}
+                  {/* Color scrim over the blur (CEO, 2026-12-16):
+                      the gradient removed in -3, restored at lower
+                      opacity — 0 at the top of the 56px ramp rising
+                      smoothly to ~30% var(--window-bg) at the
+                      input's center line, then holding 30% through
+                      the tail to the bottom edge. Same footprint as
+                      the blur zone; theme-adaptive via the window
+                      background variable. */}
+                  <div
+                    className="absolute inset-0"
+                    style={{
+                      background: `linear-gradient(to top, color-mix(in srgb, var(--window-bg) 30%, transparent) 0px, color-mix(in srgb, var(--window-bg) 30%, transparent) ${Math.max(0, composerHeight - composerOverlap)}px, transparent ${Math.max(0, composerHeight - composerOverlap) + 56}px)`,
+                    }}
+                  />
+                </div>
                 {/* New-message pill (task 66): floats at the message
                     area's lower right, above the composer, below every
                     popup and the drawer. Shown while the reader is
@@ -13295,9 +13380,9 @@ export function App() {
                     onClick={() => jumpToLatest(true)}
                     className="fade-in pressable absolute right-3 z-10 flex items-center gap-1.5 rounded-full py-2 pl-3 pr-3.5 text-sm font-medium shadow-lg"
                     style={{
-                      // This layer's bottom is the input's center;
+                      // This layer's bottom is the window's bottom;
                       // lift the pill back above the composer top.
-                      bottom: composerOverlap + 12,
+                      bottom: composerHeight + 12,
                       background: "var(--accent)",
                       color: "var(--on-accent)",
                     }}
@@ -13312,9 +13397,9 @@ export function App() {
                   <div
                     className="pointer-events-none absolute inset-0 z-30 flex items-end px-3"
                     // Bottom padding lifts the picker above the
-                    // composer top (this layer ends at the input's
-                    // vertical center).
-                    style={{ paddingBottom: composerOverlap + 8 }}
+                    // composer top (this layer ends at the window's
+                    // bottom edge).
+                    style={{ paddingBottom: composerHeight + 8 }}
                   >
                     {/* Dismiss on click so the shield owns the whole tap. */}
                     <div
@@ -13586,7 +13671,7 @@ export function App() {
                   </div>
                 )}
                 <DraftFields store={draftStore}>{(draft) => (
-                <form onSubmit={submit} className="flex items-end gap-2 px-3 pb-2 pt-2">
+                <form onSubmit={submit} className="flex items-end gap-2 px-4 pb-2 pt-2">
                   <input
                     ref={fileInputRef}
                     type="file"
@@ -13610,7 +13695,7 @@ export function App() {
                       type="button"
                       aria-label="添加附件"
                       title="添加附件"
-                      className="pressable absolute bottom-[3px] left-[5px] z-10 flex items-center justify-center rounded-full"
+                      className="pressable absolute bottom-[6.5px] left-[6.5px] z-10 flex items-center justify-center rounded-full"
                       style={{
                         width: 32,
                         height: 32,
@@ -13627,7 +13712,7 @@ export function App() {
                     rows={1}
                     value={draft}
                     placeholder="发消息…"
-                    className="no-scrollbar block max-h-[300px] min-h-[38px] w-full resize-none rounded-[19px] py-2 pl-11 pr-3.5 text-sm outline-none"
+                    className="no-scrollbar block max-h-[300px] min-h-[45px] w-full resize-none rounded-[22.5px] py-[11.5px] pl-11 pr-3.5 text-sm outline-none"
                     style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text)" }}
                     onChange={(e) => {
                       setDraft(e.target.value);
@@ -13739,7 +13824,7 @@ export function App() {
                     aria-label="发送消息"
                     disabled={(!draft.trim() && pendings.length === 0) || send.isPending}
                     className="pressable flex shrink-0 items-center justify-center rounded-full text-white disabled:opacity-30"
-                    style={{ width: 34, height: 34, background: "var(--accent)", marginBottom: 2 }}
+                    style={{ width: 45, height: 45, background: "var(--accent)" }}
                   >
                     <ArrowUp size={19} strokeWidth={2.6} />
                   </button>
