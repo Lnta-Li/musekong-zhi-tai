@@ -663,14 +663,14 @@
       ],
       "format": "esm"
     },
-    "node_modules/drizzle-orm/version.js": {
-      "bytes": 150,
+    "node_modules/drizzle-orm/tracing-utils.js": {
+      "bytes": 113,
       "imports": [
       ],
       "format": "esm"
     },
-    "node_modules/drizzle-orm/tracing-utils.js": {
-      "bytes": 113,
+    "node_modules/drizzle-orm/version.js": {
+      "bytes": 150,
       "imports": [
       ],
       "format": "esm"

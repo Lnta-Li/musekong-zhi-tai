@@ -11735,6 +11735,20 @@ export function App() {
   // (the blur layers transition with the drawer's own timing).
   const drawerProgress = Math.max(0, Math.min(1, 1 - drawerOffset / drawerW));
   const drawerSlideTiming = "0.3s cubic-bezier(0.32, 0.72, 0.24, 1)";
+  // Background zoom-out (CEO, 2026-12-16): while the mobile drawer
+  // opens, the whole background interface (chat column, header,
+  // composer) scales down around the centre of the visible area,
+  // driven by the same drawerProgress — 1 at closed, 0.93 at fully
+  // open (picked inside the CEO's 0.92–0.95 range as the value that
+  // reads clearly without crowding the shrunken UI). Dragging feeds
+  // it in the same render as the finger; on release it transitions
+  // with the drawer's own timing. At progress 0 no transform is set
+  // at all, so the closed state keeps no containing-block side
+  // effects for fixed descendants. The drawer content and the fixed
+  // full-screen blur layer live OUTSIDE the scaled container and
+  // never scale; desktop never opens the drawer, so it is untouched.
+  const DRAWER_BG_MIN_SCALE = 0.93;
+  const drawerBgScale = 1 - (1 - DRAWER_BG_MIN_SCALE) * drawerProgress;
   const drawerGestureThreshold = 10;
   const backdropPressRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
 
@@ -13253,7 +13267,11 @@ export function App() {
   return (
     <div
       className="muse-app fixed inset-0 flex overflow-hidden"
-      style={{ background: "var(--bg)", color: "var(--text)" }}
+      // The window background lives on this fixed, never-scaled root
+      // (CEO, 2026-12-16): only the content layer below scales with
+      // the mobile drawer, so the ring it exposes while shrinking
+      // shows this same --window-bg instead of the black --bg edge.
+      style={{ background: "var(--window-bg)", color: "var(--text)" }}
       onPointerDownCapture={(e) => {
         // Pointer type follows the current gesture on devices with both touch and a mouse.
         document.documentElement.dataset.musePointer = e.pointerType;
@@ -13268,7 +13286,28 @@ export function App() {
       <SafeAreaTopScrim backgroundColor="var(--window-bg)" />
       {/* Full-window layout: sidebar pinned left, chat column fills the
           rest, composer pinned to the chat column's bottom. */}
-      <div className="flex w-full min-w-0" style={{ background: "var(--window-bg)" }}>
+      <div
+        className="flex w-full min-w-0"
+        style={{
+          // No background here: the window background is painted by
+          // the fixed root above and never scales (CEO, 2026-12-16 —
+          // scaling the background left a black ring around the
+          // shrunken interface); only this content layer scales.
+          // Mobile drawer background zoom (see DRAWER_BG_MIN_SCALE):
+          // the content scales around the visible area's centre,
+          // following drawerProgress frame-for-frame — no transform
+          // at all while closed (progress 0), so layout, scroll
+          // position, composer focus and fixed descendants behave
+          // exactly as before. The exposed edge ring shows the
+          // root's fixed --window-bg under the fixed progressive
+          // blur layer, which the drawer container paints above
+          // this element — same colour, no black edge, either theme.
+          transform: drawerProgress > 0 ? `scale(${drawerBgScale})` : undefined,
+          transformOrigin: "center",
+          transition: drawerDrag != null ? "none" : `transform ${drawerSlideTiming}`,
+          willChange: drawerProgress > 0 ? "transform" : undefined,
+        }}
+      >
         {/* Desktop sidebar (collapsible) */}
         <aside
           className="panel-slide hidden shrink-0 overflow-hidden lg:block"
