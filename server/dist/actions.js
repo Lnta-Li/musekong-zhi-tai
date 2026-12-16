@@ -6551,7 +6551,7 @@ function validateMemberImage(kind, bytes, mimeType) {
 }
 
 // src/version.ts
-var APP_VERSION = "0.2.1216-2";
+var APP_VERSION = "0.2.1216-19";
 var APP_REPO = "Lnta-Li/musekong-zhi-tai";
 var APP_VERSION_FILE = "server/src/version.ts";
 var VERSION_RE = /^(\d+)\.(\d+)\.(\d{3,4})-(\d+)$/;

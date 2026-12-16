@@ -2499,7 +2499,16 @@ function useExpandAnimation(
     animations.current = [
       panel.animate(frames, {
         duration: slideFromBottom ? SHEET_SLIDE_OPEN_MS : EXPAND_OPEN_MS,
-        easing: EXPAND_EASING,
+        // expandFrames' sampled keyframes already bake EXPAND_EASING
+        // into their offsets/transforms (see expandEaseAt). Passing
+        // the same easing to WAAPI applied it TWICE: at 25% of the
+        // duration the panel was already ~88% grown, so the open
+        // read as an instant pop (CEO report, 2026-12-16, full-text
+        // popup), while the reversed close — eased the other way —
+        // stayed visible. Linear here lets the baked curve run
+        // exactly once, symmetric with the close below.
+        easing: slideFromBottom ? EXPAND_EASING : "linear",
+        fill: "backwards" as FillMode,
       }),
       ...(!slideFromBottom && contentRef.current
         ? [
@@ -2594,7 +2603,9 @@ function useExpandAnimation(
     animations.current = [
       panel.animate(reverseFrames, {
         duration: slideFromBottom ? SHEET_SLIDE_CLOSE_MS : EXPAND_CLOSE_MS,
-        easing: EXPAND_EASING,
+        // Same double-easing fix as the open above: the sampled
+        // frames carry the curve; WAAPI must not apply it again.
+        easing: slideFromBottom ? EXPAND_EASING : "linear",
         fill: "forwards",
       }),
       ...(!slideFromBottom && contentRef.current
@@ -2679,6 +2690,33 @@ function animateTaskPanel(
   return [panelAnimation, backdropAnimation];
 }
 
+// Panel background morph (CEO, 2026-12-16): the details window
+// grows out of a task card whose background is translucent on the
+// mobile drawer (--surface-2 at 50% + 20px backdrop blur) and
+// solid elsewhere, while the window itself is opaque --surface.
+// Animate backgroundColor between the two states on the same
+// duration/easing as the geometry so the flying window starts as
+// the card's glass and lands as the opaque panel (reverse on
+// close). Colours are resolved to rgba() here because WAAPI
+// cannot interpolate var()/color-mix() keyframe values.
+function themeColorRgba(varName: string, alpha: number): string {
+  const raw = getComputedStyle(document.documentElement)
+    .getPropertyValue(varName)
+    .trim();
+  const hex = /^#([0-9a-f]{6})$/i.exec(raw);
+  if (!hex) return raw;
+  const n = Number.parseInt(hex[1]!, 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
+function taskCardBgRgba(fromSidebar: boolean): string {
+  // Mobile drawer cards are glass (50%); desktop sidebar and chat
+  // cards are solid --surface-2.
+  return themeColorRgba(
+    "--surface-2",
+    fromSidebar && isBottomSheetViewport() ? 0.5 : 1,
+  );
+}
+
 function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: {
   task: Task;
   members: Member[];
@@ -2720,8 +2758,26 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
           (expandOrigin && expandFrames(panel.current!, expandOrigin)) ||
             taskPanelFrames(panel.current!, task.id),
           [{ backdropFilter: "blur(0px)" }, { backdropFilter: `blur(${BACKDROP_BLUR_MAX_PX}px)` }],
-          // iOS-like non-linear ease: quick lift-off, long soft settle.
-          { duration: EXPAND_OPEN_MS, easing: EXPAND_EASING },
+          // iOS-like non-linear ease: quick lift-off, long soft
+          // settle. Sidebar path uses expandFrames' sampled
+          // keyframes, which already bake this easing in — passing
+          // it to WAAPI too double-applied it and the window popped
+          // open (same root cause as the full-text popup, CEO
+          // report 2026-12-16). Chat-card frames are two plain
+          // keyframes and keep the WAAPI easing.
+          {
+            duration: EXPAND_OPEN_MS,
+            easing: expandOrigin ? "linear" : EXPAND_EASING,
+          },
+        ),
+        // Background morph: card glass (50% on the mobile drawer)
+        // → opaque panel, same duration and curve as the geometry.
+        panel.current!.animate(
+          [
+            { backgroundColor: taskCardBgRgba(expandOrigin != null) },
+            { backgroundColor: themeColorRgba("--surface", 1) },
+          ],
+          { duration: EXPAND_OPEN_MS, easing: EXPAND_EASING, fill: "backwards" },
         ),
         // Content fades in once the window is mostly grown, so text
         // doesn't ride the whole scale-up squeezed inside the card.
@@ -2769,7 +2825,21 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
           [{ backdropFilter }, { backdropFilter: "blur(0px)" }],
           // Same curve family as opening, a touch quicker; the
           // reversed frames fade the shadow alpha back to 0 as the
-          // window shrinks into the card.
+          // window shrinks into the card. Linear for the sampled
+          // sidebar frames (easing already baked in), as on open.
+          {
+            duration: EXPAND_CLOSE_MS,
+            easing: expandOrigin ? "linear" : EXPAND_EASING,
+            fill: "forwards",
+          },
+        ),
+        // Background morph in reverse: opaque panel → card glass
+        // (50% on the mobile drawer), synced with the shrink.
+        surface.animate(
+          [
+            { backgroundColor: current.backgroundColor },
+            { backgroundColor: taskCardBgRgba(expandOrigin != null) },
+          ],
           { duration: EXPAND_CLOSE_MS, easing: EXPAND_EASING, fill: "forwards" },
         ),
         body.animate([{ opacity: bodyOpacity }, { opacity: 0 }], { duration: Math.round(120 / 1.5), fill: "forwards" }),
@@ -6627,8 +6697,13 @@ const Sidebar = memo(function Sidebar({
   onReworkTask,
   onOpenTask,
   onOpenTaskBoard,
+  glass = false,
 }: {
   state: Pick<State, "members" | "tasks">;
+  // Mobile drawer only (CEO, 2026-12-16): no solid background — the
+  // content floats over the full-screen horizontal progressive blur.
+  // Desktop keeps the solid window background.
+  glass?: boolean;
   onOpenMember: (m: Member, origin?: ExpandOrigin | null) => void;
   onMemberMenu: (
     e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
@@ -6955,7 +7030,10 @@ const Sidebar = memo(function Sidebar({
   ) : null;
 
   return (
-    <div className="flex h-full flex-col" style={{ background: "var(--window-bg)" }}>
+    <div
+      className="relative flex h-full flex-col"
+      style={{ background: glass ? "transparent" : "var(--window-bg)" }}
+    >
       <div className="flex items-center justify-between px-4 pb-1 pt-4">
         <h2 className="text-xl font-bold">成员</h2>
         <div className="flex items-center gap-1.5">
@@ -7081,7 +7159,29 @@ const Sidebar = memo(function Sidebar({
                   <div
                     key={t.id}
                     className="relative rounded-2xl px-3 py-2.5"
-                    style={{ background: "var(--surface-2)" }}
+                    style={
+                      glass
+                        ? {
+                            // Mobile drawer only (CEO, 2026-12-16):
+                            // translucent card over the progressive
+                            // blur — 50% surface + its own 20px
+                            // backdrop blur. Desktop sidebar and
+                            // chat task cards keep the solid surface.
+                            background:
+                              "color-mix(in srgb, var(--surface-2) 50%, transparent)",
+                            backdropFilter: "blur(20px)",
+                            WebkitBackdropFilter: "blur(20px)",
+                            // Same translucent border as the chat
+                            // task card (CEO, 2026-12-16).
+                            border: "1px solid var(--border)",
+                          }
+                        : {
+                            background: "var(--surface-2)",
+                            // Same translucent border as the chat
+                            // task card (CEO, 2026-12-16).
+                            border: "1px solid var(--border)",
+                          }
+                    }
                   >
                     {/* Task 101: the whole recent-task card opens the
                         task details window, exactly like the chat
@@ -11615,6 +11715,10 @@ export function App() {
     320,
     Math.round((typeof window !== "undefined" ? window.innerWidth : 390) * 0.86),
   );
+  // Full viewport width: the drawer's progressive blur spans the whole
+  // screen (CEO, 2026-12-16), so its bands are laid out over this width,
+  // not over the drawer's own 320px.
+  const viewportW = typeof window !== "undefined" ? window.innerWidth : 390;
   const [drawerOpen, setDrawerOpen] = useState(false);
   // Stays true for one slide-out transition after the drawer closes, so
   // the backdrop/panel fade-and-slide-out is actually visible instead of
@@ -11623,7 +11727,13 @@ export function App() {
   const drawerTimerRef = useRef<number | null>(null);
   const [drawerDrag, setDrawerDrag] = useState<number | null>(null);
   const drawerOffset = drawerDrag ?? (drawerOpen ? 0 : drawerW);
-  const drawerProgress = drawerW > 0 ? 1 - drawerOffset / drawerW : 0;
+  // Open progress 0 (closed) → 1 (fully open): drives the fixed
+  // full-screen progressive blur's radii and colour-overlay opacity,
+  // so blur strength always matches the drawer's actual position —
+  // under the finger while dragging (drawerDrag feeds this in the
+  // same render) and frame-by-frame through the slide animation
+  // (the blur layers transition with the drawer's own timing).
+  const drawerProgress = Math.max(0, Math.min(1, 1 - drawerOffset / drawerW));
   const drawerSlideTiming = "0.3s cubic-bezier(0.32, 0.72, 0.24, 1)";
   const drawerGestureThreshold = 10;
   const backdropPressRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
@@ -13124,6 +13234,21 @@ export function App() {
       onOpenTaskBoard={onOpenTaskBoard}
     />
   );
+  // Mobile drawer instance: same content, no solid background (glass).
+  const mobileSidebar = sidebarState && (
+    <Sidebar
+      state={sidebarState}
+      onOpenMember={showMemberSheet}
+      onMemberMenu={openMemberMenu}
+      onAddMember={onAddMember}
+      onOpenSettings={onOpenSettings}
+      onCollapse={collapseSidebar}
+      onReworkTask={startRework}
+      onOpenTask={openTaskDetails}
+      onOpenTaskBoard={onOpenTaskBoard}
+      glass
+    />
+  );
 
   return (
     <div
@@ -13835,8 +13960,16 @@ export function App() {
         </div>
       </div>
 
-      {/* Mobile sidebar drawer: backdrop blur follows the drag, the panel
-          follows the finger, and it is fully removed from layout on lg. */}
+      {/* Mobile sidebar drawer (CEO, 2026-12-16): no solid panel
+          background and no uniform backdrop blur. A FIXED full-screen
+          layer carries the same 8-layer progressive blur as the
+          composer bottom, rotated horizontal — weakest at the left
+          edge, strongest at the right — plus the 0→30% colour
+          gradient, with every radius scaled by the drawer's open
+          progress (see the layer's own comment). The aside itself
+          keeps its 320px width and position and slides over the
+          blur. Fully removed from layout on lg; desktop sidebar is
+          untouched. */}
       <div
         className="fixed inset-0 z-40 lg:hidden"
         style={{
@@ -13851,8 +13984,6 @@ export function App() {
           className="overlay-backdrop absolute inset-0 h-full w-full cursor-default"
           style={{
             backgroundColor: "transparent",
-            backdropFilter: drawerProgress ? `blur(${BACKDROP_BLUR_MAX_PX * drawerProgress}px)` : "none",
-            transition: drawerDrag != null ? "none" : `backdrop-filter ${drawerSlideTiming}`,
             touchAction: "pan-y",
           }}
           onPointerDown={(e) => {
@@ -13869,13 +14000,80 @@ export function App() {
           onTouchEnd={onSwipeEnd}
           onTouchCancel={onSwipeCancel}
         />
+        {/* Full-screen horizontal progressive blur (CEO spec,
+            2026-12-16): the layer is FIXED over the whole screen —
+            it never translates with the drawer. Its strength is
+            driven by the drawer's open progress (progress =
+            1 − drawerOffset/drawerW, computed from the same state
+            that positions the aside): closed → every radius is 0
+            (no blur at all); fully open → the nominal curve 5 …
+            30px left→right (ease-in curve 5/7/10/13.5/17.5/21.5/
+            25.5/30 — CEO raised the floor 0.5 → 5px 2026-12-16 so
+            even the left edge reads blurred; layers stack, so the
+            effective right-edge radius is roughly the
+            root-sum-square ≈52px, not the nominal 30px).
+            While dragging, drawerDrag feeds drawerOffset directly,
+            so the radii track the finger in the same render. On
+            release / programmatic open-close the aside animates via
+            its CSS transition and each layer's backdrop-filter (and
+            the colour overlay's opacity) transitions with the SAME
+            duration and easing — both are linear in the same eased
+            parameter, so radius = nominal × (1 − offset/drawerW)
+            holds on every frame of the animation. Eight equal bands
+            span the FULL screen width; masks feather across
+            neighbouring bands so no seams show. pointer-events-none
+            throughout, and the wrapping container hides the layer
+            once the drawer is fully closed. */}
+        <div aria-hidden className="pointer-events-none absolute inset-0">
+          {[5, 7, 10, 13.5, 17.5, 21.5, 25.5, 30].map((radius, i) => {
+            const band = viewportW / 8;
+            const feather = band * 1.5;
+            const start = i * band;
+            const end = (i + 1) * band;
+            const mask =
+              i === 7
+                ? `linear-gradient(to right, transparent ${start - feather}px, black ${start}px, black 100%)`
+                : `linear-gradient(to right, transparent ${start - feather}px, black ${start}px, black ${end}px, transparent ${end + feather}px)`;
+            const scaled = radius * drawerProgress;
+            return (
+              <div
+                key={radius}
+                className="absolute inset-0"
+                style={{
+                  backdropFilter: `blur(${scaled}px)`,
+                  WebkitBackdropFilter: `blur(${scaled}px)`,
+                  transition:
+                    drawerDrag != null
+                      ? "none"
+                      : `backdrop-filter ${drawerSlideTiming}, -webkit-backdrop-filter ${drawerSlideTiming}`,
+                  maskImage: mask,
+                  WebkitMaskImage: mask,
+                }}
+              />
+            );
+          })}
+          {/* Colour gradient over the blur: 0% at the weak edge →
+              ~50% window-bg at the strong edge across the full
+              screen width (CEO raised the sidebar cap 30% → 50%
+              2026-12-16; the composer bottom overlay stays ~30%);
+              its opacity scales with the same progress, so closed
+              means no tint either. */}
+          <div
+            className="absolute inset-0"
+            style={{
+              background:
+                "linear-gradient(to right, transparent 0%, color-mix(in srgb, var(--window-bg) 50%, transparent) 100%)",
+              opacity: drawerProgress,
+              transition: drawerDrag != null ? "none" : `opacity ${drawerSlideTiming}`,
+            }}
+          />
+        </div>
         <aside
           className="absolute right-0 top-0 h-full"
           style={{
             width: drawerW,
             transform: `translateX(${drawerOffset}px)`,
             transition: drawerDrag != null ? "none" : `transform ${drawerSlideTiming}`,
-            boxShadow: "-12px 0 32px rgba(0,0,0,0.18)",
             touchAction: "pan-y",
           }}
           onTouchStart={onSwipeStart}
@@ -13883,7 +14081,11 @@ export function App() {
           onTouchEnd={onSwipeEnd}
           onTouchCancel={onSwipeCancel}
         >
-          {sidebar}
+          {/* The progressive blur itself is the fixed full-screen
+              layer just before this aside (strength driven by the
+              drawer's open progress); the aside carries only the
+              content, floating over it. */}
+          <div className="relative h-full">{mobileSidebar}</div>
         </aside>
       </div>
 
