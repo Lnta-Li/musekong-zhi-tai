@@ -218,7 +218,6 @@ const PLATFORM_KIND_LABELS: Record<string, string> = {
   "chatgpt-web": "ChatGPT 网页端",
   "deepseek-web": "DeepSeek 网页端",
   "doubao-web": "豆包网页端",
-  "fal-web": "Fal 网页端",
   "minimax-api": "MiniMax API",
   "codex-cli": "Codex CLI 命令行",
   "bilibili-web": "哔哩哔哩（本人账号托管）",
@@ -1809,7 +1808,7 @@ const TASK_STATUS: Record<Task["status"], { label: string; color: string }> = {
   cancelled: { label: "已取消", color: "var(--dim)" },
 };
 
-// The single status renderer shared by the chat task card and the
+// The single status renderer shared by the sidebar task card and the
 // sidebar recent-task rows, so a task reads identically everywhere:
 // every state keeps its colored dot (the unified status symbol), and
 // 进行中 and 准备中 both animate identically — breathing dot plus
@@ -1936,10 +1935,10 @@ function TaskStatusPill({ status }: { status: Task["status"] }) {
   );
 }
 
-// 返工 button (task 100, CEO 2026-12-11): tapping it quotes the task
-// card in the composer (the quote strip shows 「返工任务 #编号 标题」,
+// 返工 button (task 100, CEO 2026-12-11): tapping it stages the task
+// in the composer (the quote strip shows 「返工任务 #编号 标题」,
 // cancellable like any quote); the CEO types the rework requirements
-// and sends — sendMessage recognizes the task-card quote, flips the
+// and sends — sendMessage recognizes the rework send, flips the
 // task back to 进行中， and the spawned assistant continues the SAME
 // task under its original assistant number with the task's full
 // handling record in its context package. The button itself changes
@@ -1967,7 +1966,7 @@ function ReworkTaskButton({ task, onRework }: {
 
 // The task action row (task 100): status pill first, then 通过 (only
 // while 待验收）, then 返工 — one row, one height, identical on the
-// chat card, in the sidebar recent-task rows and in the task details.
+// the sidebar recent-task rows and in the task details.
 // Task 101: the auto-accept countdown no longer rides on the card —
 // it moved into the task details window (see TaskDetails), so cards
 // stay clean.
@@ -2066,76 +2065,6 @@ function AutoAcceptHint({ task }: { task: Task }) {
       {formatAutoAcceptRemaining(remaining)}
     </span>
   );
-}
-
-// The task card is its own message template with a fixed structure and a
-// small, content-sized footprint: task title, assignee · department, and
-// below them the action row (status pill · 通过 · 返工, task 100). It never carries media (deliverables are
-// separate messages), and its width hugs its content instead of
-// stretching to the bubble cap; only an over-long title truncates, at
-// the card's max width.
-//
-// CEO rule (2026-12-10): the card records only the original command
-// and system status (title / assignee / status). Replies to him — the
-// GM's and every member's — are standalone chat messages, never shown
-// inside the card.
-const TaskCard = memo(function TaskCard({ task, assignee, onOpen, onRework }: {
-  task: Task;
-  assignee: Member | undefined;
-  onOpen: (taskId: number) => void;
-  onRework: (task: Task) => void;
-}) {
-  return (
-    <div
-      data-task-card={task.id}
-      className="task-card-cap relative w-fit overflow-hidden rounded-2xl px-3 py-2.5"
-      style={{
-        background: "var(--surface)",
-        border: "1px solid var(--border)",
-      }}
-    >
-      <button
-        type="button"
-        className="task-card-details-trigger overlay-backdrop absolute inset-0 z-10 w-full rounded-2xl"
-        aria-label={`查看任务详情：${task.title}`}
-        aria-haspopup="dialog"
-        onClick={() => {
-          playTaskCardClickSound();
-          onOpen(task.id);
-        }}
-      />
-      <div className="relative">
-      <p className="min-w-0 truncate text-sm font-semibold">#{task.id} {task.title}</p>
-      <p className="mt-0.5 truncate text-xs" style={{ color: "var(--dim)" }}>
-        {assignee
-          ? `${assignee.name} · ${assignee.department}`
-          : "待分派"}
-      </p>
-      {/* Action row (task 100): the status pill moved off the title
-          line to below the card, sharing one row — and one height —
-          with 通过 (while 待验收） and 返工. Above the card-wide
-          details trigger (z-20), like the 通过 row before it. */}
-      <div className="relative z-20 mt-2">
-        <TaskActionRow task={task} onRework={onRework} />
-      </div>
-      </div>
-    </div>
-  );
-}, (previous, next) =>
-  previous.task === next.task &&
-  previous.onOpen === next.onOpen &&
-  previous.onRework === next.onRework &&
-  // The card shows only the assignee's name/department (and role,
-  // for the assistant identity) — a re-signed avatar URL or a quota
-  // tick on the member object must not re-render every card.
-  previous.assignee?.id === next.assignee?.id &&
-  previous.assignee?.name === next.assignee?.name &&
-  previous.assignee?.department === next.assignee?.department &&
-  previous.assignee?.role === next.assignee?.role,
-);
-
-function taskCardElement(taskId: number) {
-  return document.querySelector<HTMLElement>(`[data-task-card="${taskId}"]`);
 }
 
 // Task-card expand (task 114, CEO 2026-12-11): iOS-icon style — the
@@ -2639,36 +2568,14 @@ function useExpandAnimation(
   }, [closing]);
 }
 
-function taskPanelFrames(panel: HTMLElement, taskId: number): Keyframe[] {
-  const card = taskCardElement(taskId);
-  const source = card?.getBoundingClientRect();
-  const viewport = card?.closest("[data-message-scroll-content]")?.parentElement?.parentElement?.getBoundingClientRect();
-  const target = panel.getBoundingClientRect();
-  if (!source?.width || !source.height ||
-    source.bottom <= Math.max(0, viewport?.top ?? 0) ||
-    source.top >= Math.min(window.innerHeight, viewport?.bottom ?? window.innerHeight)) {
-    // Source card off-screen: no rect to grow from, fade in place —
-    // shadow still eases in with the fade instead of appearing whole.
-    return [
-      { opacity: 0, boxShadow: TASK_PANEL_SHADOW_TRANSPARENT },
-      { opacity: 1, boxShadow: TASK_PANEL_SHADOW },
-    ];
-  }
-
-  const x = source.left + (source.width - target.width) / 2 - target.left;
-  const y = source.top + (source.height - target.height) / 2 - target.top;
-  const sx = source.width / target.width;
-  const sy = source.height / target.height;
+// Details opened without a sidebar origin (task board) fade in
+// place — shadow eases with the fade instead of appearing whole.
+// (The chat-stream card this used to grow from is gone: tasks are
+// sidebar-only, CEO 2026-12-18.)
+function taskPanelFadeFrames(): Keyframe[] {
   return [
-    {
-      transform: `translate(${x}px, ${y}px) scale(${sx}, ${sy})`,
-      // Counter-scaled so the visible corner matches the card's 16px
-      // radius at the start, then morphs to the panel's 26px.
-      borderRadius: `${16 / sx}px / ${16 / sy}px`,
-      boxShadow: TASK_PANEL_SHADOW_TRANSPARENT,
-      opacity: 1,
-    },
-    { transform: "none", borderRadius: "26px", boxShadow: TASK_PANEL_SHADOW, opacity: 1 },
+    { opacity: 0, boxShadow: TASK_PANEL_SHADOW_TRANSPARENT },
+    { opacity: 1, boxShadow: TASK_PANEL_SHADOW },
   ];
 }
 
@@ -2709,8 +2616,8 @@ function themeColorRgba(varName: string, alpha: number): string {
   return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
 }
 function taskCardBgRgba(fromSidebar: boolean): string {
-  // Mobile drawer cards are glass (50%); desktop sidebar and chat
-  // cards are solid --surface-2.
+  // Mobile drawer cards are glass (50%); desktop sidebar cards
+  // are solid --surface-2.
   return themeColorRgba(
     "--surface-2",
     fromSidebar && isBottomSheetViewport() ? 0.5 : 1,
@@ -2723,11 +2630,9 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
   messages: Message[];
   onClose: () => void;
   onRework: (task: Task) => void;
-  // Task 129: rect of the sidebar recent-task card that was tapped.
-  // Sidebar cards carry no data-task-card marker (that is the chat
-  // card's), so taskPanelFrames could not find them and the window
-  // only faded in; with the captured origin it grows out of the
-  // sidebar card and shrinks back into it, like every other card.
+  // Task 129: rect of the sidebar recent-task card that was tapped;
+  // with the captured origin the window grows out of the sidebar
+  // card and shrinks back into it. Without one it fades in place.
   expandOrigin?: ExpandOrigin | null;
 }) {
   const details = useQuery({
@@ -2756,14 +2661,14 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
         ...animateTaskPanel(
           panel.current!, modal,
           (expandOrigin && expandFrames(panel.current!, expandOrigin)) ||
-            taskPanelFrames(panel.current!, task.id),
+            taskPanelFadeFrames(),
           [{ backdropFilter: "blur(0px)" }, { backdropFilter: `blur(${BACKDROP_BLUR_MAX_PX}px)` }],
           // iOS-like non-linear ease: quick lift-off, long soft
           // settle. Sidebar path uses expandFrames' sampled
           // keyframes, which already bake this easing in — passing
           // it to WAAPI too double-applied it and the window popped
           // open (same root cause as the full-text popup, CEO
-          // report 2026-12-16). Chat-card frames are two plain
+          // report 2026-12-16). The fade frames are two plain
           // keyframes and keep the WAAPI easing.
           {
             duration: EXPAND_OPEN_MS,
@@ -2814,7 +2719,7 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
       animations.current.forEach((animation) => animation.cancel());
       const frames =
         (expandOrigin && expandFrames(surface, expandOrigin)) ||
-        taskPanelFrames(surface, task.id);
+        taskPanelFadeFrames();
       const reverseFrames: Keyframe[] = frames.map(({ offset, ...frame }) => ({
         ...frame, offset: offset == null ? undefined : 1 - offset,
       })).reverse();
@@ -2851,12 +2756,6 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
       }
     }
     dialog.current?.close();
-    // Sidebar-opened details return focus to the page as-is; the
-    // chat card's trigger is a different element (possibly off-screen
-    // behind the drawer), so only the chat-card path refocuses it.
-    if (!expandOrigin) {
-      taskCardElement(task.id)?.querySelector<HTMLButtonElement>(".task-card-details-trigger")?.focus({ preventScroll: true });
-    }
     onClose();
   }
 
@@ -2905,7 +2804,7 @@ function TaskDetails({ task, members, onClose, onRework, expandOrigin = null }: 
                 <div><dt>自动验收</dt><dd><AutoAcceptHint task={task} /></dd></div>
               )}
             </dl>
-            {/* Action row (task 100): same strip as the chat card —
+            {/* Action row (task 100):
                 status pill · 通过 · 返工 at one height, under the
                 meta grid. */}
             <div className="mt-3">
@@ -3615,14 +3514,15 @@ function StageJumpDots() {
 // paint, so the bar never flashes at a wrong depth.
 // The same measurement also yields the triggering bubble's own width
 // (task 117, CEO 2026-12-11): the stage bar is exactly as wide as the
-// bubble above it, with a 450px floor — the old fixed 360px bar sat
+// bubble above it, with a 300px floor (CEO 2026-12-18;
+// briefly 220px earlier the same day, originally 450px) — the old fixed 360px bar sat
 // visibly narrower than a wide desktop bubble (and wider than a short
 // one) with no relation to either. For a text/media row the wrapper
 // spans the whole message column, so the bubble width is its widest
 // child's width (widthFromChildren); for the image grid the wrapper
 // IS the content, so its own width is the bubble width. Measuring the
 // bubble itself — not the column — keeps the bar's own width out of
-// the feedback loop: a short bubble leaves the bar at its 450px floor
+// the feedback loop: a short bubble leaves the bar at its 300px floor
 // extending past the bubble, a wide bubble pulls the bar to match it
 // pixel for pixel.
 function useStageTuck(
@@ -3660,7 +3560,7 @@ function useStageTuck(
   }, [enabled, ref, widthFromChildren]);
   const { height, width: bubbleWidth } = size;
   // Short-bubble compact tuck (CEO, 2026-12-11): a single-line bubble
-  // (content ≲ 50px tall) can be much narrower than the 450px-minimum
+  // (content ≲ 50px tall) can be much narrower than the 300px-minimum
   // bar, so the standard half-height tuck leaves a tall, wide,
   // square-cornered strip of the frame exposed to the bubble's left —
   // abrupt against the small bubble. Compact mode tucks only by the
@@ -3701,10 +3601,10 @@ const StageBar = memo(function StageBar({
   const rootRef = useRef<HTMLDivElement>(null);
   // Task 125 (CEO, 2026-12-11): the bar's own rendered width, measured
   // so the top-left corner can tell "exactly as wide as the bubble"
-  // apart from "wider than the bubble" — the 450px floor and the
+  // apart from "wider than the bubble" — the 300px floor and the
   // max-w-full column cap both feed into the rendered width, so the
   // style formula alone cannot decide it (a bubble filling a narrow
-  // column is the same width as the capped bar even below 450px).
+  // column is the same width as the capped bar even below 300px).
   const [barWidth, setBarWidth] = useState<number | null>(null);
   useLayoutEffect(() => {
     const el = rootRef.current;
@@ -4039,15 +3939,15 @@ const StageBar = memo(function StageBar({
   // top-left otherwise peeks out below the bubble's bottom-left arc as
   // a small stray radius, breaking the "extends straight out from
   // under the bubble" read. Only a bar WIDER than its bubble (the
-  // 450px floor extending past a short bubble) keeps the existing
+  // 300px floor extending past a short bubble) keeps the existing
   // rounded top-left. Before the first width measure lands, the
-  // 450px-floor formula is the best guess and matches the common
+  // 300px-floor formula is the best guess and matches the common
   // desktop case, so there is no rounded flash.
   const sameWidthAsBubble =
     bubbleWidth > 0 &&
     (barWidth != null
       ? Math.abs(barWidth - bubbleWidth) <= 1
-      : bubbleWidth >= 450);
+      : bubbleWidth >= 300);
   const topLeftRadius = compact && !sameWidthAsBubble ? 18 : 0;
   return (
     <div
@@ -4055,15 +3955,15 @@ const StageBar = memo(function StageBar({
       className="max-w-full"
       style={{
         // Width (task 117, CEO 2026-12-11): always exactly the
-        // triggering bubble's measured width, floored at 450px — a
+        // triggering bubble's measured width, floored at 300px — a
         // wide desktop bubble gets a bar just as wide, a short one
-        // still gets a readable 450px tab extending past it (the
+        // still gets a readable 300px tab extending past it (the
         // column's items-end/items-start keeps the shared edge
         // flush with the bubble's). max-w-full above still caps the
         // bar at the message column (.bubble-cap), so on a phone or
         // a narrow window the bar stops at the column edge instead
         // of overflowing the chat.
-        width: `max(450px, ${Math.round(bubbleWidth)}px)`,
+        width: `max(300px, ${Math.round(bubbleWidth)}px)`,
         // Tucked overlap (task 96, deepened twice in its acceptance
         // reworks): the bar slides UP under the triggering bubble —
         // the negative top margin pulls it into the bubble's
@@ -4345,8 +4245,6 @@ const MessageRow = memo(function MessageRow({
   isCeo,
   showName,
   showAvatar,
-  task,
-  taskAssignee,
   mentionNames,
   deferMarkdown,
   lazyStartupMarkdown,
@@ -4355,8 +4253,6 @@ const MessageRow = memo(function MessageRow({
   onAvatarMenu,
   onMessageMenu,
   onOpenMedia,
-  onOpenTask,
-  onReworkTask,
   onJumpTo,
   collapseLongText,
   onShowFullText,
@@ -4368,8 +4264,6 @@ const MessageRow = memo(function MessageRow({
   isCeo: boolean;
   showName: boolean;
   showAvatar: boolean;
-  task: Task | undefined;
-  taskAssignee: Member | undefined;
   mentionNames: string[];
   deferMarkdown: boolean;
   lazyStartupMarkdown: boolean;
@@ -4384,14 +4278,12 @@ const MessageRow = memo(function MessageRow({
     selectWord?: () => void,
   ) => void;
   onOpenMedia: (media: Media, origin?: ExpandOrigin | null, gallery?: Media[]) => void;
-  onOpenTask: (taskId: number) => void;
-  onReworkTask: (task: Task) => void;
   onJumpTo: (id: number) => void;
 }) {
   // Resolve the optional word from the original press before opening the menu.
   const textBubbleRef = useRef<HTMLDivElement>(null);
   // Stage-bar tuck (task 96 rework): the bar under this row tucks up
-  // by half of THIS wrapper's measured height (bubble / task card /
+  // by half of THIS wrapper's measured height (bubble /
   // media), so its top edge hides in the content's mid-section.
   const contentWrapRef = useRef<HTMLDivElement>(null);
   const { tuckPx: stageTuck, compact: stageCompact, bubbleWidth: stageBubbleWidth } =
@@ -4417,7 +4309,7 @@ const MessageRow = memo(function MessageRow({
     },
   );
   // Task 141: the menu gestures bind to the single bubble itself —
-  // the text bubble, the media card, or the task card — never to the
+  // the text bubble or the media card — never to the
   // full-width row wrapper around it. Right-clicking / long-pressing
   // the empty space beside a bubble, the sender name, or the quote
   // chip opens no message menu, and every menu item （引用 / 复制 /
@@ -4494,11 +4386,10 @@ const MessageRow = memo(function MessageRow({
       </div>
     );
   }
-  // One message holds exactly one kind of content: an assignment message
-  // is the task card itself (title / assignee / status only); every other
-  // message is a single media item or a single text bubble — media and
-  // text never share a bubble.
-  const isTaskCard = message.kind === "assignment" && task != null;
+  // One message holds exactly one kind of content: a single media
+  // item or a single text bubble — media and text never share a
+  // bubble. (Task cards never render in the stream; tasks live in
+  // the sidebar only, CEO 2026-12-18.)
   // Every row renders under its member's own identity — including
   // rows a Muse subprocess carried: they are Muse's posts, with
   // Muse's avatar, name, department and title (CEO, 2026-12-14).
@@ -4506,7 +4397,7 @@ const MessageRow = memo(function MessageRow({
   const displayDeptTitle = `${sender.department} ${sender.title}`;
   // WeChat-style row: the avatar is pinned at the top of its side, and to
   // its side a vertical column — sender name on top, the message content
-  // (text bubble / task card / media) below it. CEO rows are mirrored on
+  // (text bubble / media) below it. CEO rows are mirrored on
   // the right. The CEO's right-side avatar is hidden ONLY on phones
   // (below lg), where hiding it widens the chat area (see .bubble-cap in
   // theme.css, which reserves only the left avatar column); on desktop
@@ -4523,12 +4414,11 @@ const MessageRow = memo(function MessageRow({
           ) : null}
         </div>
       )}
-      {/* Every message column — text/media bubbles AND the task card —
-          is capped by .bubble-cap: on phones 95% of the middle region
-          (the row content box minus only the LEFT avatar column; CEO
-          rows render no right avatar below lg), on desktop the smaller
-          of 950px and 65% of the chat column width. The task card adds
-          its own 430px ceiling inside the column (.task-card-cap). */}
+      {/* Every message column is capped by .bubble-cap: on phones
+          95% of the middle region (the row content box minus only
+          the LEFT avatar column; CEO rows render no right avatar
+          below lg), on desktop the smaller of 950px and 65% of the
+          chat column width. */}
       <div
         className={`min-w-0 ${isCeo ? "items-end" : "items-start"} bubble-cap flex flex-col`}
       >
@@ -4564,44 +4454,36 @@ const MessageRow = memo(function MessageRow({
             zIndex: 2,
           }}
         >
-          {isTaskCard ? (
-            <div className="long-press-target w-fit max-w-full" {...bubbleMenuProps}>
-              <TaskCard task={task} assignee={taskAssignee} onOpen={onOpenTask} onRework={onReworkTask} />
-            </div>
-          ) : (
-            <>
-              {message.media && (
-                <div className="long-press-target w-fit max-w-full" {...bubbleMenuProps}>
-                  <MediaCard media={message.media} isCeo={isCeo} onOpen={onOpenMedia} />
-                </div>
-              )}
-              {message.body && (
-                <div
-                  ref={textBubbleRef}
-                  className="long-press-target min-w-0 max-w-full px-3.5 py-2 text-sm leading-snug"
-                  {...bubbleMenuProps}
-                  onClick={handleBubbleClick}
-                  style={{
-                    background: isCeo
-                      ? "linear-gradient(180deg, #2f9bff, #0a84ff)"
-                      : "var(--bubble-in)",
-                    color: isCeo ? "#fff" : "var(--bubble-in-text)",
-                    borderRadius: 20,
-                    // The bubble's one small corner (its "tail") sits at
-                    // the top, next to the sender name: top-left for
-                    // members, top-right for the CEO.
-                    borderTopLeftRadius: isCeo ? 20 : 4,
-                    borderTopRightRadius: isCeo ? 4 : 20,
-                    // A clamped bubble is a tap target (see
-                    // handleBubbleClick): the pointer cursor says so.
-                    cursor: textOverflow ? "pointer" : undefined,
-                  }}
-                >
-                  <BubbleText body={message.body} names={mentionNames} onAccentBg={isCeo} deferInitial={deferMarkdown} waitForViewport={lazyStartupMarkdown} collapse={collapseLongText} onExpand={() => onShowFullText(message, captureExpandOrigin(textBubbleRef.current))} onOverflowChange={setTextOverflow} />
-                </div>
-              )}
-            </>
-          )}
+            {message.media && (
+              <div className="long-press-target w-fit max-w-full" {...bubbleMenuProps}>
+                <MediaCard media={message.media} isCeo={isCeo} onOpen={onOpenMedia} />
+              </div>
+            )}
+            {message.body && (
+              <div
+                ref={textBubbleRef}
+                className="long-press-target min-w-0 max-w-full px-3.5 py-2 text-sm leading-snug"
+                {...bubbleMenuProps}
+                onClick={handleBubbleClick}
+                style={{
+                  background: isCeo
+                    ? "linear-gradient(180deg, #2f9bff, #0a84ff)"
+                    : "var(--bubble-in)",
+                  color: isCeo ? "#fff" : "var(--bubble-in-text)",
+                  borderRadius: 20,
+                  // The bubble's one small corner (its "tail") sits at
+                  // the top, next to the sender name: top-left for
+                  // members, top-right for the CEO.
+                  borderTopLeftRadius: isCeo ? 20 : 4,
+                  borderTopRightRadius: isCeo ? 4 : 20,
+                  // A clamped bubble is a tap target (see
+                  // handleBubbleClick): the pointer cursor says so.
+                  cursor: textOverflow ? "pointer" : undefined,
+                }}
+              >
+                <BubbleText body={message.body} names={mentionNames} onAccentBg={isCeo} deferInitial={deferMarkdown} waitForViewport={lazyStartupMarkdown} collapse={collapseLongText} onExpand={() => onShowFullText(message, captureExpandOrigin(textBubbleRef.current))} onOverflowChange={setTextOverflow} />
+              </div>
+            )}
         </div>
         {stageEvents && stageEvents.length > 0 && (
           <StageBar
@@ -4632,14 +4514,6 @@ const MessageRow = memo(function MessageRow({
     if (!previousSender || !nextSender || next.showAvatar || previousSender.role !== nextSender.role) return false;
     if (next.showName && (previousSender.name !== nextSender.name ||
       previousSender.department !== nextSender.department || previousSender.title !== nextSender.title)) return false;
-  }
-  if (
-    previous.taskAssignee?.id === next.taskAssignee?.id &&
-    previous.taskAssignee?.name === next.taskAssignee?.name &&
-    previous.taskAssignee?.department === next.taskAssignee?.department &&
-    previous.taskAssignee?.role === next.taskAssignee?.role
-  ) {
-    previousProps.taskAssignee = nextProps.taskAssignee;
   }
   if (
     previous.message !== next.message &&
@@ -10490,7 +10364,6 @@ const timelineRowStyle = { contain: "layout inline-size" };
 function MessageRowShell({
   rowId,
   messageId,
-  order,
   entering,
   enterDelayMs,
   fromEnd,
@@ -10498,7 +10371,6 @@ function MessageRowShell({
 }: {
   rowId: number;
   messageId: number;
-  order?: string;
   entering: boolean;
   enterDelayMs: number;
   fromEnd: boolean;
@@ -10559,7 +10431,6 @@ function MessageRowShell({
       data-row-id={rowId}
       style={timelineRowStyle}
       data-message-id={messageId}
-      data-message-order={order}
       className={entrance && !entranceDone ? "message-enter" : undefined}
     >
       <div
@@ -10580,16 +10451,15 @@ function MessageRowShell({
 }
 
 const TimelineRows = memo(function TimelineRows({
-  messages, members, tasks, stageEvents, typing, ceoId, rowKeys, flashId,
+  messages, members, stageEvents, typing, ceoId, rowKeys, flashId,
   onOpenMember, onAvatarMenu, onMessageMenu, onOpenMedia,
-  onOpenTask, onReworkTask, onJumpTo, onShowFullText, collapseLongText,
+  onJumpTo, onShowFullText, collapseLongText,
 }: Pick<React.ComponentProps<typeof MessageRow>,
   "onOpenMember" | "onAvatarMenu" | "onMessageMenu" | "onOpenMedia" |
-  "onOpenTask" | "onReworkTask" | "onJumpTo" | "onShowFullText"
+  "onJumpTo" | "onShowFullText"
 > & {
   messages: Message[];
   members: Member[];
-  tasks: Task[];
   stageEvents: StageEvent[];
   typing: TypingSignal[];
   ceoId?: number;
@@ -10621,7 +10491,6 @@ const TimelineRows = memo(function TimelineRows({
     committedNewestId.current = messages.reduce((latest, row) => Math.max(latest, row.id), 0);
   }, [messages]);
   const memberById = useMemo(() => new Map(members.map((member) => [member.id, member])), [members]);
-  const taskById = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
   const namesKey = members.map((member) => member.name).join("\u0000");
   const mentionNames = useMemo(() => ["所有人", ...namesKey.split("\u0000")]
     .filter(Boolean).sort((a, b) => b.length - a.length), [namesKey]);
@@ -10633,209 +10502,6 @@ const TimelineRows = memo(function TimelineRows({
   }, [stageEvents]);
   useLayoutEffect(() => { committedStages.current = stageEventsByMessage; }, [stageEventsByMessage]);
 
-  // Task-card move animation (task 169, CEO 2026-12-13): a status
-  // change bumps the card to the newest position of the stream; the
-  // card used to vanish from its old bubble spot and reappear at the
-  // bottom in one jump. Now the move is a FLIP in stream space: each
-  // commit records every row's layout offset (offsetTop/Left ignore
-  // transforms, so a running flight never pollutes the record), and
-  // when an assignment row's order stamp changes, the card travels
-  // from its old offset to its new one along a gentle curve (a
-  // slight sideways bow and lift mid-flight, soft landing), while
-  // the rows it jumped over glide up to close the gap instead of
-  // snapping. Working in stream space keeps the flight coherent
-  // with whatever the viewport does next — pinning to the bottom or
-  // holding the reading anchor shifts card and stream together.
-  //
-  // Where the old/new spots sit relative to the viewport decides
-  // the treatment (CEO asked for exactly this analysis):
-  // - old visible (new visible or below the fold): the full curve
-  //   flight. Below the fold is the common following-the-bottom
-  //   case — the pin brings the landing spot into view, so the
-  //   whole flight is seen; reading history, the card simply
-  //   glides down out of sight and the gap closes smoothly.
-  // - old above the fold, new visible: no swoop across screens of
-  //   messages the reader never saw it leave — the card arrives at
-  //   its new spot with the new-message pop, and the visible rows
-  //   it jumped over still glide up to close the gap.
-  // - both off-screen: nothing animates. The viewport anchor holds
-  //   the reading position, so the visible stream does not jump,
-  //   and there is no replay waiting when the reader scrolls there.
-  // A catch-up burst (several cards bumped in one poll, returning
-  // to a busy group) animates at most three flights; the rest land
-  // settled rather than piling up. Reduced motion and a hidden
-  // page skip animation entirely. First paint and history pages
-  // have no previous offset record, so they never animate.
-  const rowLayoutRef = useRef<Map<string, { order?: string; top: number; left: number; height: number }>>(new Map());
-  const rowFlightRef = useRef<Map<string, Animation>>(new Map());
-  useLayoutEffect(() => {
-    const content = document.querySelector<HTMLElement>("[data-message-scroll-content]");
-    if (!content) return;
-    const shells = Array.from(content.children).filter(
-      (row): row is HTMLElement => row instanceof HTMLElement && row.dataset.rowId != null,
-    );
-    const current = new Map<string, { order?: string; top: number; left: number; height: number }>();
-    // A row still playing its task-166 entrance has an animated
-    // (near-zero) layout height at capture time; rows below it
-    // would record tops short by its natural height, and a card
-    // landing below a just-arrived progress message would start
-    // its flight that much too high. Correct by the entering
-    // row's inner (natural) height as we walk down the stream.
-    let entranceCorrection = 0;
-    for (const shell of shells) {
-      const inner = shell.querySelector<HTMLElement>(".message-enter-inner");
-      const naturalHeight = inner ? inner.offsetHeight : shell.offsetHeight;
-      current.set(shell.dataset.rowId!, {
-        order: shell.dataset.messageOrder,
-        top: shell.offsetTop + entranceCorrection,
-        left: shell.offsetLeft,
-        height: naturalHeight,
-      });
-      if (shell.classList.contains("message-enter")) {
-        entranceCorrection += Math.max(0, naturalHeight - shell.offsetHeight);
-      }
-    }
-    const previous = rowLayoutRef.current;
-    rowLayoutRef.current = current;
-    if (previous.size === 0 || prefersReducedMotion()) return;
-    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-    const scroller = content.parentElement?.parentElement;
-    if (!scroller) return;
-    const contentRect = content.getBoundingClientRect();
-    const scrollerRect = scroller.getBoundingClientRect();
-    const viewTop = scrollerRect.top;
-    const viewBottom = scrollerRect.top + scroller.clientHeight;
-    // A layout offset's on-screen top right now (before the viewport
-    // reconcile pins/anchors — close enough to judge visibility,
-    // and the flight itself is transform-based so it stays correct
-    // through that reconcile).
-    const screenTop = (top: number) => contentRect.top + top;
-    const intersectsView = (top: number, height: number) =>
-      screenTop(top) + height > viewTop && screenTop(top) < viewBottom;
-    const moved = shells.filter((shell) => {
-      const before = previous.get(shell.dataset.rowId!);
-      const now = current.get(shell.dataset.rowId!)!;
-      return before?.order != null && now.order != null && before.order !== now.order;
-    });
-    let flights = 0;
-    const glided = new Set<string>();
-    for (const shell of moved) {
-      if (flights >= 3) break;
-      const id = shell.dataset.rowId!;
-      const before = previous.get(id)!;
-      const now = current.get(id)!;
-      const dx = before.left - now.left;
-      const dy = before.top - now.top;
-      if (Math.abs(dy) < 8 && Math.abs(dx) < 8) continue;
-      const oldVisible = intersectsView(before.top, before.height);
-      const newVisible = intersectsView(now.top, now.height);
-      if (!oldVisible && !newVisible) continue;
-      flights++;
-      const duration = Math.round(Math.min(780, Math.max(520, 460 + Math.abs(dy) * 0.45)));
-      const easing = "cubic-bezier(0.65, 0, 0.25, 1)";
-      rowFlightRef.current.get(id)?.cancel();
-      if (oldVisible) {
-        // Curve flight: bow a few pixels into the stream and lift
-        // (scale + shadow) mid-flight, then settle exactly on the
-        // new spot — simple, not showy.
-        const bow = dy < 0 ? 16 : -16;
-        shell.style.position = "relative";
-        shell.style.zIndex = "5";
-        shell.style.willChange = "transform";
-        const flight = shell.animate(
-          [
-            { transform: `translate(${dx}px, ${dy}px) scale(1)`, offset: 0 },
-            {
-              transform: `translate(${dx * 0.28 + bow}px, ${dy * 0.42}px) scale(1.02)`,
-              offset: 0.55,
-            },
-            { transform: "translate(0px, 0px) scale(1)", offset: 1 },
-          ],
-          { duration, easing, fill: "backwards" },
-        );
-        rowFlightRef.current.set(id, flight);
-        const card = shell.querySelector<HTMLElement>("[data-task-card]");
-        const lift = card?.animate(
-          [
-            { boxShadow: "0 0 0 rgba(0,0,0,0)" },
-            { boxShadow: "0 14px 34px rgba(0,0,0,0.16)", offset: 0.55 },
-            { boxShadow: "0 0 0 rgba(0,0,0,0)" },
-          ],
-          { duration, easing, fill: "backwards" },
-        );
-        const settle = () => {
-          shell.style.position = "";
-          shell.style.zIndex = "";
-          shell.style.willChange = "";
-          if (rowFlightRef.current.get(id) === flight) rowFlightRef.current.delete(id);
-        };
-        flight.onfinish = settle;
-        flight.oncancel = () => {
-          lift?.cancel();
-          settle();
-        };
-      } else {
-        // Arriving from above the fold: pop in at the new spot,
-        // the same entrance a new message gets (task 166).
-        const inner = shell.querySelector<HTMLElement>(".message-enter-inner");
-        if (inner && typeof inner.animate === "function") {
-          const pop = inner.animate(
-            [
-              { opacity: 0, transform: "translateY(14px) scale(0.94)" },
-              { opacity: 1, transform: "translateY(-2px) scale(1.015)", offset: 0.55 },
-              { transform: "translateY(0px) scale(0.995)", offset: 0.75 },
-              { opacity: 1, transform: "translateY(0px) scale(1)" },
-            ],
-            { duration: 420, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" },
-          );
-          rowFlightRef.current.set(id, pop);
-          pop.onfinish = () => {
-            if (rowFlightRef.current.get(id) === pop) rowFlightRef.current.delete(id);
-          };
-        }
-      }
-      // Rows the card jumped over glide to close the gap. Only rows
-      // strictly between the old and new spots whose own shift
-      // matches the card's height (within tolerance for grouping /
-      // stage-bar changes in the same poll), and only ones the
-      // reader can see — capped so a long jump never animates the
-      // whole stream.
-      const lo = Math.min(before.top, now.top);
-      const hi = Math.max(before.top, now.top);
-      let glideCount = 0;
-      for (const other of shells) {
-        if (glideCount >= 16) break;
-        const otherId = other.dataset.rowId!;
-        if (otherId === id || glided.has(otherId)) continue;
-        const otherBefore = previous.get(otherId);
-        const otherNow = current.get(otherId)!;
-        if (!otherBefore) continue;
-        if (otherNow.top <= lo || otherNow.top >= hi) continue;
-        const shift = otherBefore.top - otherNow.top;
-        if (Math.abs(Math.abs(shift) - before.height) > Math.max(48, before.height * 0.6)) continue;
-        if (!intersectsView(otherBefore.top, otherBefore.height) &&
-            !intersectsView(otherNow.top, otherNow.height)) continue;
-        glided.add(otherId);
-        glideCount++;
-        rowFlightRef.current.get(otherId)?.cancel();
-        const glide = other.animate(
-          [
-            { transform: `translateY(${shift}px)` },
-            { transform: "translateY(0px)" },
-          ],
-          { duration, easing, fill: "backwards" },
-        );
-        rowFlightRef.current.set(otherId, glide);
-        glide.onfinish = () => {
-          if (rowFlightRef.current.get(otherId) === glide) rowFlightRef.current.delete(otherId);
-        };
-      }
-    }
-    // Message commits only: a card's order stamp changes with the
-    // messages array, and recording layout on every stage/typing
-    // render would force layout for nothing (task 166 performance).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages]);
   const items = useMemo(() => {
     const grouped = messages.map((msg, i) => {
       const prev = messages[i - 1];
@@ -10982,7 +10648,6 @@ const TimelineRows = memo(function TimelineRows({
           key={rowKey}
           rowId={rowKey}
           messageId={msg.id}
-          order={msg.kind === "assignment" ? msg.createdAt : undefined}
           entering={enterDelayMs != null}
           enterDelayMs={enterDelayMs ?? 0}
           fromEnd={msg.senderId != null && msg.senderId === ceoId}
@@ -11015,8 +10680,6 @@ const TimelineRows = memo(function TimelineRows({
               isCeo={msg.senderId != null && msg.senderId === ceoId}
               showName={showName}
               showAvatar={showAvatar}
-              task={msg.taskId != null ? taskById.get(msg.taskId) : undefined}
-              taskAssignee={msg.taskId != null ? memberById.get(taskById.get(msg.taskId)?.assigneeId ?? -1) : undefined}
               mentionNames={mentionNames}
               deferMarkdown={msg.id > catchUpFloor}
               lazyStartupMarkdown={startupMarkdown.has(msg.id)}
@@ -11025,8 +10688,6 @@ const TimelineRows = memo(function TimelineRows({
               onAvatarMenu={onAvatarMenu}
               onMessageMenu={onMessageMenu}
               onOpenMedia={onOpenMedia}
-              onOpenTask={onOpenTask}
-              onReworkTask={onReworkTask}
               onJumpTo={onJumpTo}
               collapseLongText={collapseLongText}
               onShowFullText={onShowFullText}
@@ -11673,11 +11334,17 @@ export function App() {
   // its own query / image-cache logic, as before task 174.
   const showMemberSheet = useCallback(
     (m: Member, origin?: ExpandOrigin | null) => {
+      // Removed members (soft removal, 2026-12-16) keep their history
+      // bubbles, but the profile card no longer opens for them.
+      if (m.removedAt) {
+        showToast(`${m.name} 已移出群聊`);
+        return;
+      }
       bumpOverlay("member");
       rememberExpandOrigin("member", origin ?? null);
       setMemberSheet(m);
     },
-    [bumpOverlay, rememberExpandOrigin],
+    [bumpOverlay, rememberExpandOrigin, showToast],
   );
   // Task 129: opening task details records where the tapped card sat
   // (sidebar recent-task cards pass their rect; chat/board cards pass
@@ -11902,6 +11569,8 @@ export function App() {
     const list: AtCandidate[] = [];
     if (q === "" || "所有人".includes(q)) list.push({ id: null, name: "所有人", member: null });
     for (const m of data?.members ?? []) {
+      // Removed members are not mentionable (soft removal, 2026-12-16).
+      if (m.removedAt) continue;
       if (q === "" || m.name.toLowerCase().includes(q)) {
         list.push({ id: m.id, name: m.name, member: m });
       }
@@ -12220,28 +11889,17 @@ export function App() {
       const prev = queryClient.getQueryData<State>(["state"]);
       if (prev && ceo) {
         const files = vars.files ?? [];
-        // Rework sends and quotes of a task card name the task in the
-        // optimistic quote chip (「#编号 标题」), matching what the
-        // server composes for the confirmed row — a card's own body
-        // is empty, so the plain body/media fallback would show
-        // nothing meaningful.
-        const rework = vars.reworkTask ?? null;
-        const reworkCard = rework
-          ? prev.messages.find((m) => m.kind === "assignment" && m.taskId === rework.id)
-          : undefined;
+        // A rework send carries no quote chip: tasks live in the
+        // sidebar only (CEO, 2026-12-18), so there is no stream card
+        // to quote and the confirmed row stores no quote link — the
+        // optimistic row matches. Quoting a task-linked message
+        // still names the task in the chip (「#编号 标题」).
         const snapshotTask =
           vars.quoteSnapshot?.taskId != null
             ? prev.tasks.find((t) => t.id === vars.quoteSnapshot!.taskId) ?? null
             : null;
-        const replyTo: Message["replyTo"] = rework
-          ? {
-              id: reworkCard?.id ?? -rework.id,
-              senderName:
-                (reworkCard &&
-                  prev.members.find((m) => m.id === reworkCard.senderId)?.name) ||
-                "任务",
-              snippet: `#${rework.id} ${rework.title}`,
-            }
+        const replyTo: Message["replyTo"] = vars.reworkTask
+          ? null
           : vars.quoteSnapshot?.replyTo ??
             (vars.quoteSnapshot
               ? {
@@ -12516,8 +12174,10 @@ export function App() {
     if (data) {
       for (const m of data.members) {
         // Exact roster name only (task 127 rework) — prose lookalikes
-        // like @哔哩哔哩 are discussion, not a mention of him.
-        if (body.includes(`@${m.name}`)) mentionIds.add(m.id);
+        // like @哔哩哔哩 are discussion, not a mention of him. Removed
+        // members are skipped: the server resolves mentions the same
+        // way, so a typed @<removed name> stays plain text.
+        if (!m.removedAt && body.includes(`@${m.name}`)) mentionIds.add(m.id);
       }
     }
     const mentions = { all: mentionAll, ids: [...mentionIds] };
@@ -13172,7 +12832,11 @@ export function App() {
 
   /* --------------------------------- render -------------------------------- */
 
-  const sidebarState = useMemo(() => data && { members: data.members, tasks: data.tasks },
+  // The sidebar roster shows current members only: a removed member
+  // (soft removal, 2026-12-16) stays in data.members so history
+  // bubbles and task cards still resolve his name/avatar, but he is
+  // no longer listed, reorderable, or openable from the sidebar.
+  const sidebarState = useMemo(() => data && { members: data.members.filter((m) => !m.removedAt), tasks: data.tasks },
     [data?.members, data?.tasks]);
   const onAddMember = useCallback((origin?: ExpandOrigin | null) => {
     bumpOverlay("add");
@@ -13393,7 +13057,6 @@ export function App() {
                       <TimelineRows
                         messages={visibleMessages}
                         members={data.members}
-                        tasks={data.tasks}
                         stageEvents={data.showStageBar === false ? noStageEvents : data.stageEvents}
                         typing={streamTypingSignals}
                         ceoId={ceo?.id}
@@ -13403,8 +13066,6 @@ export function App() {
                         onAvatarMenu={openAvatarMenu}
                         onMessageMenu={openMessageMenu}
                         onOpenMedia={showViewer}
-                        onOpenTask={openTaskDetails}
-                        onReworkTask={startRework}
                         onJumpTo={jumpTo}
                         onShowFullText={showFullText}
                         collapseLongText={data.collapseLongText !== false}

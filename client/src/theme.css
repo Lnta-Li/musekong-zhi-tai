@@ -817,19 +817,11 @@ html[data-muse-pointer="touch"] :is(.muse-app, .task-details-dialog) {
   }
 }
 
-/* Task cards size to their content up to 430px. The card lives inside
-   the message column, which .bubble-cap already caps (on phones at 95%
-   of the middle region), so the card only needs its own 430px ceiling
-   against the column width. */
-.task-card-cap {
-  max-width: min(430px, 100%);
-}
-
 /* Task action-row chips (task 100): the status pill, the 通过 button
    and the 返工 button share one fixed height — the height the status
    pill has always rendered at — so the row under a task card reads as
-   one aligned strip in the chat stream, the sidebar recent-task rows
-   and the task details alike. Task 101: min-height: 0 is load-bearing —
+   one aligned strip in the sidebar recent-task rows and the
+   task details alike. Task 101: min-height: 0 is load-bearing —
    the @layer base rule gives every <button> min-height: 2rem, which
    silently inflated the two buttons to 32px while the pill (a <span>)
    stayed at 22px; the chip now pins height AND min-height so all

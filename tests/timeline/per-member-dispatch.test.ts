@@ -64,9 +64,16 @@ return true;
 }
 };
 
-// Stored discipline (migration 0047) carries the new rule.
+// Stored discipline carries the dedicated-subprocess rule plus the
+// 2026-12-18 代回边界 / 登录验证原地等待 rules (migrated in by
+// loadSettings when the stored text predates them).
 const settings = await Actions.getConsoleSettings.handler(ctx, {});
 expect(settings.discipline).toContain("成员专属子进程");
+expect(settings.discipline).toContain("代回边界（");
+expect(settings.discipline).toContain("登录验证原地等待（");
+expect(settings.discipline).toContain("任务只进侧边栏（");
+expect(settings.discipline).not.toContain("独立成文");
+expect(settings.discipline.length).toBeLessThanOrEqual(8000);
 
 // 1) The reported shape: one message @'ing three members.
 const [mid] = (await Actions.sendMessage.handler(ctx, {
@@ -96,6 +103,12 @@ const geminiPkg = pkgFor(3);
 expect(geminiPkg).toContain("专门负责成员「Gemini」");
 expect(geminiPkg).toContain("");
 expect(geminiPkg).toContain("Gemini 平台首页");
+expect(geminiPkg).toContain("代回边界");
+expect(geminiPkg).toContain("任务只进侧边栏");
+expect(geminiPkg).not.toContain("建任务卡");
+expect(geminiPkg).toContain("保住当前同一浏览器会话原地等待");
+expect(geminiPkg).not.toContain("独立成文");
+expect(geminiPkg).not.toContain("结束等待");
 expect(geminiPkg).not.toContain("chatgpt.com");
 const chatgptPkg = pkgFor(10);
 expect(chatgptPkg).toContain("专门负责成员「ChatGPT」");
@@ -124,17 +137,38 @@ announcement: "用户总，收到，我来做我这一版：参考主KV出纸袋
 assistantNo: noGemini,
 });
 expect(ownTask.id).toBeGreaterThan(0);
+// 代回边界 + sidebar-only tasks (2026-12-18): Gemini is a language
+// member, so the subprocess-authored announcement is dropped
+// server-side, and creating the task posts NO card into the stream
+// — the task exists in the sidebar list only.
+const ownTaskMsgs = await db
+.select()
+.from(schema.messages)
+.where(eq(schema.messages.taskId, ownTask.id));
+expect(ownTaskMsgs.some((m) => m.body.includes("收到，我来做"))).toBe(false);
+expect(ownTaskMsgs.some((m) => m.kind === "assignment")).toBe(false);
+expect(ownTaskMsgs.length).toBe(0);
 expect(await throws(async () => {
 await Actions.memberPost.handler(ctx, {
 memberId: 10, kind: "chat", body: "替别人写的确认", assistantNo: noGemini,
 });
 })).toBe(true);
+// 代回边界: a numbered post under a language member's id is
+// subprocess-authored impersonation and is refused — even by his
+// own bound handler, and even with an unbound legacy number. The
+// real platform reply relays verbatim with NO assistant number.
+expect(await throws(async () => {
 await Actions.memberPost.handler(ctx, {
 memberId: 3, kind: "chat", body: "我这一版开始做了", assistantNo: noGemini, taskId: ownTask.id,
 });
-// An unbound number keeps the legacy freedom (no archive row).
+})).toBe(true);
+expect(await throws(async () => {
 await Actions.memberPost.handler(ctx, {
 memberId: 10, kind: "chat", body: "旧流程的帖子", assistantNo: 999,
+});
+})).toBe(true);
+await Actions.memberPost.handler(ctx, {
+memberId: 3, kind: "progress", body: "平台真实回复原文：开始生成平面展开图", taskId: ownTask.id,
 });
 // Typing: a bound handler lights only its own member.
 const msgRow = (await db.select().from(schema.messages).where(eq(schema.messages.id, mid!)))[0]!;

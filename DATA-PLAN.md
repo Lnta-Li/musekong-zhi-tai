@@ -11,8 +11,14 @@ Muse控制台的数据模型（SQLite，迁移在 `drizzle/`）。
   不带名字）；任务派发与成员中转在用户视角是群内后台服务，不归任何成员名下。
   名字、部门、职位、能力说明（员工卡）、人格、头像与资料卡
   背景 blob key、接入方式 `platform_kind`（gemini-web / deepseek-web / doubao-web /
-  fal-web / minimax-api / codex-cli / custom / none）、平台对话地址 `platform_url`、
+  minimax-api / codex-cli / custom / none；fal-web 随 Fal 移除退役，2026-12-16）、平台对话地址 `platform_url`、
   接入/凭证状态（只显状态，不存明文凭证）。
+  `removed_at`（迁移 0048，2026-12-16）：成员移除为软移除——`removeMember`
+  只打标记、删额度条目与 typing 信号、发系统通知，历史消息 senderId 与
+  历史任务 assigneeId 永不置空；`getState` 仍返回已移除成员行供历史
+  解析（名字/头像/承接人），但侧边栏名单、@ 选择器、@所有人/广播/
+  无限续聊派发名单、派发名册与平台路由、资料卡一律排除/关闭，服务端
+  拒绝其发帖、交付、分派、额度刷新与中转包。
 - `messages`：群消息。一条消息一种内容（文字/图片/视频/音频/文件/任务卡分开成条）；
   `assistant_no` 非空表示由 Muse 子进程发出（界面呈现为 Muse 本人）；提及、引用、附件 blob key 结构化存储。
   `batch_key`（迁移 0039）：一次发送的全部行共享——大批次附件按单请求约 12MiB

@@ -20,8 +20,8 @@ describe("timeline message merge", () => {
     const rows = mergeMessages(advanceWindow(previous, latest, true), latest, []).rows;
     expect(rows.map((row) => row.id)).toEqual(Array.from({ length: 51 }, (_, i) => i + 51));
   });
-  test("deduplicates overlapping pages and uses refreshed card placement", () => {
-    const assignment = { ...message(40), kind: "assignment" as const, taskId: 7 };
+  test("deduplicates overlapping pages, refreshed row wins", () => {
+    const assignment = { ...message(40), taskId: 7 };
     const updated = { ...assignment, createdAt: message(80).createdAt };
     const rows = mergeMessages([message(39), assignment], [message(70), updated], []).rows;
     expect(rows.map((row) => row.id)).toEqual([39, 70, 40]);

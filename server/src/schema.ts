@@ -4,8 +4,11 @@
 //   members  — group roster: the CEO, Muse (GM), and pulled-in AI tools.
 //   quotas   — per-member quota entries (5h window / weekly window / credits).
 //   tasks    — work items the GM assigns to members; carries live progress.
-//   messages — the group-chat stream (chat, assignment, progress, result,
-//              and system notices such as a member joining the group).
+//   messages — the group-chat stream (chat, progress, result, and
+//              system notices such as a member joining the group).
+//              Historical assignment rows (task cards, pre-2026-12-18)
+//              stay in the table but never render: tasks are
+//              sidebar-only (CEO, 2026-12-18).
 
 import { integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
@@ -46,8 +49,10 @@ export const members = sqliteTable("members", {
   profileNote: text("profile_note").notNull().default(""),
   // How the member's platform is reached (open-install generalization):
   // a kind tag — "gemini-web" / "chatgpt-web" / "deepseek-web" /
-  // "doubao-web" / "fal-web" / "minimax-api" / "codex-cli" /
-  // "bilibili-web" / "custom" / "none" — that
+  // "doubao-web" / "minimax-api" / "codex-cli" /
+  // "bilibili-web" / "custom" / "none" — that ("fal-web" was retired
+  // with Fal's removal, 2026-12-16; a stored row may still carry it,
+  // it simply routes through the generic fallback)
   // selects the generic route instructions the dispatch context package
   // generates for this member, plus the member's own conversation URL
   // on that platform (null = open the platform home and enter its main
@@ -78,6 +83,15 @@ export const members = sqliteTable("members", {
   // getState returns members by sort_order then id; reorderMembers
   // rewrites it to the roster index, addMember appends at the count.
   sortOrder: integer("sort_order").notNull().default(0),
+  // Soft removal (CEO, 2026-12-16): removeMember stamps this instead
+  // of deleting the row, so history keeps its attribution — past
+  // messages keep their sender and past tasks their assignee, and
+  // getState still resolves the member's name/avatar for those rows.
+  // A removed member is excluded from the sidebar roster, the @
+  // picker, @所有人 / no-@ broadcast / infinite-chat dispatch lists,
+  // employee cards and relay routes, and can no longer post, be
+  // dispatched to, or have quotas refreshed. Null = current member.
+  removedAt: integer("removed_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -159,11 +173,9 @@ export const tasks = sqliteTable("tasks", {
     commands: string;
     gmMessage: string;
   }>(),
-  // Display time of this task's card message in the chat stream. Set at
-  // creation and bumped to "now" on every status change, so the card
-  // re-sorts to the newest position of the stream each time its status
-  // moves （接收中 → 进行中 → 已完成）. Null on rows created before this
-  // column existed — readers fall back to the card message's own time.
+  // Legacy (pre-2026-12-18): display time of this task's card message
+  // in the chat stream. Tasks are sidebar-only now — nothing writes
+  // or reads this column; it stays to avoid a destructive migration.
   cardUpdatedAt: integer("card_updated_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
@@ -180,9 +192,7 @@ export const messages = sqliteTable("messages", {
   // chat = 【发言】, question = 【提问】, progress = 【进度】,
   // result = 【成果】, blocked = 【阻塞】, system = centered notice.
   // Member command bodies are stored verbatim — never summarized or edited.
-  // One message holds exactly one kind of content (IM convention): an
-  // assignment message with a task_id and an empty body is the task card
-  // (the client renders only the task's title / assignee / status for it);
+  // One message holds exactly one kind of content (IM convention):
   // media messages carry an empty body, and any wording that accompanied
   // a file or a dispatch is stored as its own separate text message.
   kind: text("kind", {

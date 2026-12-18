@@ -792,7 +792,9 @@ test("Bilibili quiet rule: stored discipline, employee card, prompt gates and ty
     await Actions.sendMessage.handler(ctx, { body: "大家随便聊聊" });
     let now = await Actions.getState.handler(ctx, { compact: true });
     expect(now.typingSignals.some((s) => s.memberId === 3)).toBe(false);
-    expect(prompts.at(-1)).toContain("Bilibili 托管成员除外");
+    expect(prompts.at(-1)).toContain("代回类 Bilibili/MiniMax/飞书除外");
+    expect(prompts.at(-1)).toContain("代回边界");
+    expect(prompts.at(-1)).not.toContain("结束等待");
     expect(prompts.at(-1)).toContain("不代表哔哩哔哩平台");
     expect(prompts.at(-1)).not.toContain("同样直接扮演参与聊天");
     expect(prompts.at(-1)).not.toContain("扮演本人同样循环");
